@@ -13,11 +13,19 @@ use crate::{
     error::ApiError,
     password::hash_password,
     setup::ValidatedAdmin,
-    stalwart::{Domain, StalwartClient, StalwartError, normalize_domain_name},
+    stalwart::{
+        Domain, Mailbox, NewMailbox, StalwartClient, StalwartError, normalize_domain_name,
+        normalize_mailbox_name,
+    },
 };
 
 const DEFAULT_AUDIT_LIMIT: i64 = 25;
 const MAX_AUDIT_LIMIT: i64 = 100;
+const DEFAULT_MAILBOX_QUOTA_MB: u64 = 1024;
+const MAX_MAILBOX_QUOTA_MB: u64 = 102_400;
+const MIN_MAILBOX_PASSWORD_LENGTH: usize = 12;
+const MAX_MAILBOX_PASSWORD_LENGTH: usize = 128;
+const MAX_MAILBOX_DESCRIPTION_LENGTH: usize = 200;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct OverviewResponse {
@@ -91,6 +99,20 @@ pub(crate) struct CreateDomainRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct DomainListResponse {
     items: Vec<Domain>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateMailboxRequest {
+    name: String,
+    domain_id: String,
+    password: String,
+    description: Option<String>,
+    quota_mb: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MailboxListResponse {
+    items: Vec<Mailbox>,
 }
 
 pub(crate) async fn overview(
@@ -321,6 +343,110 @@ pub(crate) async fn create_domain(
     tracing::info!(actor = admin.admin_id, domain_id = %domain.id, "domain created in Stalwart");
 
     Ok((StatusCode::CREATED, Json(domain)))
+}
+
+pub(crate) async fn list_mailboxes(
+    State(state): State<AppState>,
+    _admin: VerifiedAdmin,
+) -> Result<Json<MailboxListResponse>, ApiError> {
+    let client = require_stalwart(&state)?;
+    let items = client.list_mailboxes().await.map_err(map_stalwart_error)?;
+    Ok(Json(MailboxListResponse { items }))
+}
+
+pub(crate) async fn create_mailbox(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    headers: HeaderMap,
+    payload: Result<Json<CreateMailboxRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Mailbox>), ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let CreateMailboxRequest {
+        name,
+        domain_id,
+        password,
+        description,
+        quota_mb,
+    } = payload;
+
+    let name = normalize_mailbox_name(&name).map_err(ApiError::bad_request)?;
+    let domain_id = domain_id.trim().to_owned();
+    if domain_id.is_empty() {
+        return Err(ApiError::bad_request("Choose a domain for the mailbox."));
+    }
+
+    let password_length = password.chars().count();
+    if password_length < MIN_MAILBOX_PASSWORD_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "Mailbox password must be at least {MIN_MAILBOX_PASSWORD_LENGTH} characters."
+        )));
+    }
+    if password_length > MAX_MAILBOX_PASSWORD_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "Mailbox password must be at most {MAX_MAILBOX_PASSWORD_LENGTH} characters."
+        )));
+    }
+    if password.chars().all(char::is_whitespace) {
+        return Err(ApiError::bad_request(
+            "Mailbox password cannot be only whitespace.",
+        ));
+    }
+
+    let quota_mb = quota_mb.unwrap_or(DEFAULT_MAILBOX_QUOTA_MB);
+    if !(1..=MAX_MAILBOX_QUOTA_MB).contains(&quota_mb) {
+        return Err(ApiError::bad_request(format!(
+            "Mailbox quota must be between 1 and {MAX_MAILBOX_QUOTA_MB} MB."
+        )));
+    }
+    let quota_bytes = quota_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(ApiError::internal)?;
+
+    let description = description
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(description) = &description
+        && description.chars().count() > MAX_MAILBOX_DESCRIPTION_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Display name must be at most {MAX_MAILBOX_DESCRIPTION_LENGTH} characters."
+        )));
+    }
+
+    let client = require_stalwart(&state)?;
+    let mailbox = client
+        .create_mailbox(NewMailbox {
+            name: &name,
+            domain_id: &domain_id,
+            password: &password,
+            description: description.as_deref(),
+            quota_bytes,
+        })
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata = json!({ "email": mailbox.email }).to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailbox.created",
+            target_type: "mailbox",
+            target_id: &mailbox.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox.id, "mailbox created in Stalwart");
+
+    Ok((StatusCode::CREATED, Json(mailbox)))
 }
 
 fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {

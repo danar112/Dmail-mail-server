@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add an official Stalwart JMAP management client for listing and creating domains, with architecture/credential validation, redirect blocking, request timeouts, strict response parsing, safe error mapping, and domain-name normalization.
 - Add `GET`/`POST /api/v1/admin/domains` with CSRF enforcement, domain-creation audit logs, `503 stalwart_not_configured` handling, and a `stalwart_configured` flag in the admin overview.
 - Add a Domains section to the admin console for adding and listing Stalwart domains, plus a Stalwart engine status card; verified end-to-end against a local JMAP stub.
+- Extend the Stalwart client with mailbox listing and creation (`x:Account/query/get/set`), excluding administrator and group accounts, with local-part normalization, password rules, quota bounds (default 1024 MB, maximum 102400 MB), and safe error mapping.
+- Add `GET`/`POST /api/v1/admin/mailboxes` with CSRF enforcement, audit logging as `mailbox.created`, and a Mailboxes section in the admin console for creating mailboxes and viewing storage usage.
+- Verify domain and mailbox creation end-to-end in a real browser against a live local Stalwart v1.3.2 server using a management API key.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

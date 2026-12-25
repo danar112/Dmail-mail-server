@@ -67,6 +67,27 @@ pub struct Domain {
     pub created_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Mailbox {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub domain_id: String,
+    pub description: Option<String>,
+    pub used_disk_quota: u64,
+    pub max_disk_quota: Option<u64>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewMailbox<'a> {
+    pub name: &'a str,
+    pub domain_id: &'a str,
+    pub password: &'a str,
+    pub description: Option<&'a str>,
+    pub quota_bytes: u64,
+}
+
 #[derive(Clone)]
 pub struct StalwartClient {
     base_url: String,
@@ -123,7 +144,7 @@ impl StalwartClient {
     /// List all domains known to Stalwart.
     pub async fn list_domains(&self) -> Result<Vec<Domain>, StalwartError> {
         let query = self.call("x:Domain/query", json!({})).await?;
-        let ids = extract_ids(&query)?;
+        let ids = extract_ids(&query, "Domain/query")?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -156,32 +177,11 @@ impl StalwartClient {
             )
             .await?;
 
-        if let Some(error) = payload
-            .get("notCreated")
-            .and_then(|value| value.get("new1"))
-        {
-            let kind = error
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let description = error
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return Err(StalwartError::Rejected { kind, description });
+        if let Some(error) = set_error(&payload, "new1") {
+            return Err(error);
         }
 
-        let id = payload
-            .get("created")
-            .and_then(|value| value.get("new1"))
-            .and_then(|value| value.get("id"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                StalwartError::InvalidResponse("Domain/set returned no created id".to_owned())
-            })?
-            .to_owned();
-
+        let id = created_id(&payload, "new1", "Domain/set")?;
         let get = self.call("x:Domain/get", json!({ "ids": [id] })).await?;
         let domain = get
             .get("list")
@@ -194,6 +194,71 @@ impl StalwartClient {
             })?;
 
         parse_domain(domain)
+    }
+
+    /// List all user mailboxes. Administrator and group accounts are excluded.
+    pub async fn list_mailboxes(&self) -> Result<Vec<Mailbox>, StalwartError> {
+        let query = self.call("x:Account/query", json!({})).await?;
+        let ids = extract_ids(&query, "Account/query")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let get = self.call("x:Account/get", json!({ "ids": ids })).await?;
+        let list = get
+            .get("list")
+            .and_then(Value::as_array)
+            .ok_or_else(|| StalwartError::InvalidResponse("Account/get has no list".to_owned()))?;
+
+        Ok(list.iter().filter_map(parse_mailbox).collect())
+    }
+
+    /// Create a user mailbox in Stalwart and return the stored object.
+    pub async fn create_mailbox(&self, mailbox: NewMailbox<'_>) -> Result<Mailbox, StalwartError> {
+        let mut user = json!({
+            "@type": "User",
+            "name": mailbox.name,
+            "domainId": mailbox.domain_id,
+            "credentials": {
+                "0": { "@type": "Password", "secret": mailbox.password }
+            },
+            "roles": { "@type": "User" },
+            "permissions": { "@type": "Inherit" },
+            "quotas": { "maxDiskQuota": mailbox.quota_bytes },
+            "encryptionAtRest": { "@type": "Disabled" }
+        });
+        if let Some(description) = mailbox.description {
+            user["description"] = json!(description);
+        }
+
+        let payload = self
+            .call(
+                "x:Account/set",
+                json!({
+                    "create": { "u1": user }
+                }),
+            )
+            .await?;
+
+        if let Some(error) = set_error(&payload, "u1") {
+            return Err(error);
+        }
+
+        let id = created_id(&payload, "u1", "Account/set")?;
+        let get = self.call("x:Account/get", json!({ "ids": [id] })).await?;
+        let user = get
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse(
+                    "Account/get returned no object after creation".to_owned(),
+                )
+            })?;
+
+        parse_mailbox(user).ok_or_else(|| {
+            StalwartError::InvalidResponse("created account is not a user mailbox".to_owned())
+        })
     }
 
     async fn call(&self, method: &str, arguments: Value) -> Result<Value, StalwartError> {
@@ -297,16 +362,110 @@ pub fn normalize_domain_name(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
-fn extract_ids(payload: &Value) -> Result<Vec<String>, StalwartError> {
+/// Normalize and validate a mailbox local part.
+pub fn normalize_mailbox_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Err("Enter a mailbox name.".to_owned());
+    }
+    if name.len() > 64 {
+        return Err("Mailbox name must be at most 64 characters.".to_owned());
+    }
+    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return Err("Mailbox name cannot start or end with a dot or contain two dots.".to_owned());
+    }
+    if !name.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    }) {
+        return Err(
+            "Mailbox names may only contain letters, digits, dots, underscores, and hyphens."
+                .to_owned(),
+        );
+    }
+    Ok(name)
+}
+
+fn extract_ids(payload: &Value, method: &str) -> Result<Vec<String>, StalwartError> {
     let ids = payload
         .get("ids")
         .and_then(Value::as_array)
-        .ok_or_else(|| StalwartError::InvalidResponse("Domain/query has no ids".to_owned()))?;
+        .ok_or_else(|| StalwartError::InvalidResponse(format!("{method} has no ids")))?;
 
     Ok(ids
         .iter()
         .filter_map(|value| value.as_str().map(str::to_owned))
         .collect())
+}
+
+fn created_id(payload: &Value, key: &str, method: &str) -> Result<String, StalwartError> {
+    payload
+        .get("created")
+        .and_then(|value| value.get(key))
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| StalwartError::InvalidResponse(format!("{method} returned no created id")))
+}
+
+fn set_error(payload: &Value, key: &str) -> Option<StalwartError> {
+    let error = payload.get("notCreated")?.get(key)?;
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let description = error
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(StalwartError::Rejected { kind, description })
+}
+
+fn parse_mailbox(value: &Value) -> Option<Mailbox> {
+    if value.get("@type").and_then(Value::as_str) != Some("User") {
+        return None;
+    }
+    if value
+        .get("roles")
+        .and_then(|roles| roles.get("@type"))
+        .and_then(Value::as_str)
+        != Some("User")
+    {
+        return None;
+    }
+
+    let id = value.get("id")?.as_str()?.to_owned();
+    let name = value.get("name")?.as_str()?.to_owned();
+    let domain_id = value.get("domainId")?.as_str()?.to_owned();
+    let email = value
+        .get("emailAddress")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{name}@?"));
+
+    Some(Mailbox {
+        id,
+        name,
+        email,
+        domain_id,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+            .map(str::to_owned),
+        used_disk_quota: value
+            .get("usedDiskQuota")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        max_disk_quota: value
+            .get("quotas")
+            .and_then(|quotas| quotas.get("maxDiskQuota"))
+            .and_then(Value::as_u64),
+        created_at: value
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
 }
 
 fn parse_domain(value: &Value) -> Result<Domain, StalwartError> {
@@ -361,6 +520,33 @@ mod tests {
             normalize_domain_name("mail.sub.example.co.id").unwrap(),
             "mail.sub.example.co.id"
         );
+    }
+
+    #[test]
+    fn normalizes_valid_mailbox_names() {
+        assert_eq!(
+            normalize_mailbox_name(" Alice.Smith ").unwrap(),
+            "alice.smith"
+        );
+        assert_eq!(normalize_mailbox_name("support_1").unwrap(), "support_1");
+    }
+
+    #[test]
+    fn rejects_invalid_mailbox_names() {
+        for input in [
+            "",
+            ".alice",
+            "alice.",
+            "a..b",
+            "alice smith",
+            "alice@example.com",
+            "ali/ce",
+        ] {
+            assert!(
+                normalize_mailbox_name(input).is_err(),
+                "{input:?} should be rejected"
+            );
+        }
     }
 
     #[test]

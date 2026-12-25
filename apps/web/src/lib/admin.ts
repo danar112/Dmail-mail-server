@@ -24,6 +24,29 @@ export type DomainListResponse = {
 	items: Domain[];
 };
 
+export type Mailbox = {
+	id: string;
+	name: string;
+	email: string;
+	domain_id: string;
+	description: string | null;
+	used_disk_quota: number;
+	max_disk_quota: number | null;
+	created_at: string | null;
+};
+
+export type MailboxListResponse = {
+	items: Mailbox[];
+};
+
+export type CreateMailboxInput = {
+	name: string;
+	domain_id: string;
+	password: string;
+	description?: string;
+	quota_mb?: number;
+};
+
 export type AdminListItem = {
 	id: number;
 	email: string;
@@ -88,6 +111,17 @@ export function createDomain(name: string): Promise<Domain> {
 	return apiRequest<Domain>('/api/v1/admin/domains', {
 		method: 'POST',
 		body: { name }
+	});
+}
+
+export function fetchMailboxes(): Promise<MailboxListResponse> {
+	return apiRequest<MailboxListResponse>('/api/v1/admin/mailboxes');
+}
+
+export function createMailbox(input: CreateMailboxInput): Promise<Mailbox> {
+	return apiRequest<Mailbox>('/api/v1/admin/mailboxes', {
+		method: 'POST',
+		body: input
 	});
 }
 

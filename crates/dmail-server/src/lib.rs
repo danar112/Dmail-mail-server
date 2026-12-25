@@ -151,6 +151,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/admin/domains",
             get(admin::list_domains).post(admin::create_domain),
+        )
+        .route(
+            "/admin/mailboxes",
+            get(admin::list_mailboxes).post(admin::create_mailbox),
         );
 
     let api = Router::new()

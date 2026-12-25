@@ -816,6 +816,7 @@ async fn audit_logs_are_paginated_and_limits_are_clamped() {
 #[derive(Clone, Default)]
 struct FakeStalwart {
     domains: Arc<Mutex<Vec<Value>>>,
+    mailboxes: Arc<Mutex<Vec<Value>>>,
 }
 
 async fn fake_jmap(
@@ -885,6 +886,77 @@ async fn fake_jmap(
                     "createdAt": "2026-12-25T00:00:00Z"
                 }));
                 json!({ "created": { "new1": { "id": id } } })
+            }
+        }
+        "x:Account/query" => {
+            let mailboxes = state.mailboxes.lock().expect("fake mailboxes lock");
+            let ids: Vec<Value> = mailboxes
+                .iter()
+                .map(|mailbox| mailbox["id"].clone())
+                .collect();
+            json!({ "ids": ids })
+        }
+        "x:Account/get" => {
+            let mailboxes = state.mailboxes.lock().expect("fake mailboxes lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = mailboxes
+                .iter()
+                .filter(|mailbox| ids.contains(&mailbox["id"]))
+                .cloned()
+                .collect();
+            json!({ "list": list })
+        }
+        "x:Account/set" => {
+            let mut mailboxes = state.mailboxes.lock().expect("fake mailboxes lock");
+            let domains = state.domains.lock().expect("fake domains lock");
+            let new_mailbox = &arguments["create"]["u1"];
+            let name = new_mailbox["name"].as_str().unwrap_or_default();
+            let domain_id = new_mailbox["domainId"].as_str().unwrap_or_default();
+            let domain_name = domains
+                .iter()
+                .find(|domain| domain["id"] == domain_id)
+                .and_then(|domain| domain["name"].as_str());
+
+            if let Some(domain_name) = domain_name {
+                if mailboxes
+                    .iter()
+                    .any(|mailbox| mailbox["name"] == name && mailbox["domainId"] == domain_id)
+                {
+                    json!({
+                        "notCreated": {
+                            "u1": {
+                                "type": "invalidProperties",
+                                "description": "An account with this name already exists."
+                            }
+                        }
+                    })
+                } else {
+                    let id = format!("u{}", mailboxes.len() + 1);
+                    let email = format!("{name}@{domain_name}");
+                    mailboxes.push(json!({
+                        "id": id,
+                        "@type": "User",
+                        "name": name,
+                        "domainId": domain_id,
+                        "emailAddress": email,
+                        "description": new_mailbox.get("description").cloned().unwrap_or(Value::Null),
+                        "roles": { "@type": "User" },
+                        "permissions": { "@type": "Inherit" },
+                        "quotas": new_mailbox["quotas"].clone(),
+                        "usedDiskQuota": 0,
+                        "createdAt": "2026-12-25T00:00:00Z"
+                    }));
+                    json!({ "created": { "u1": { "id": id } } })
+                }
+            } else {
+                json!({
+                    "notCreated": {
+                        "u1": {
+                            "type": "invalidProperties",
+                            "description": "Domain does not exist."
+                        }
+                    }
+                })
             }
         }
         _ => json!({ "type": "unknownMethod" }),
@@ -1014,4 +1086,161 @@ async fn domains_require_stalwart_configuration_and_are_created_through_the_engi
         audit.json["items"][0]["metadata"],
         r#"{"name":"example.com"}"#
     );
+}
+
+#[tokio::test]
+async fn mailboxes_are_created_through_stalwart_with_validation_and_audit() {
+    let stalwart_url = spawn_fake_stalwart().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+
+    let empty = app
+        .send(Method::GET, "/api/v1/admin/mailboxes", None, &[])
+        .await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.json["items"].as_array().map(Vec::len), Some(0));
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let invalid_names = ["Alice Smith", ".alice", "a..b", "alice@example.com"];
+    for name in invalid_names {
+        let invalid = app
+            .send_csrf(
+                Method::POST,
+                "/api/v1/admin/mailboxes",
+                Some(json!({
+                    "name": name,
+                    "domain_id": "d1",
+                    "password": "mailbox password 123"
+                })),
+            )
+            .await;
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(invalid.json["code"], "validation_error");
+    }
+
+    let short_password = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "short"
+            })),
+        )
+        .await;
+    assert_eq!(short_password.status, StatusCode::BAD_REQUEST);
+    assert_eq!(short_password.json["code"], "validation_error");
+
+    let invalid_quota = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 0
+            })),
+        )
+        .await;
+    assert_eq!(invalid_quota.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_quota.json["code"], "validation_error");
+
+    let missing_domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "does-not-exist",
+                "password": "mailbox password 123"
+            })),
+        )
+        .await;
+    assert_eq!(missing_domain.status, StatusCode::CONFLICT);
+    assert_eq!(missing_domain.json["code"], "stalwart_rejected");
+
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": " Alice ",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "description": "Alice Doe",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json);
+    assert_eq!(created.json["id"], "u1");
+    assert_eq!(created.json["name"], "alice");
+    assert_eq!(created.json["email"], "alice@example.com");
+    assert_eq!(created.json["domain_id"], "d1");
+    assert_eq!(created.json["description"], "Alice Doe");
+    assert_eq!(created.json["used_disk_quota"], 0);
+    assert_eq!(created.json["max_disk_quota"], 512 * 1024 * 1024);
+    assert!(!created.json.to_string().contains("mailbox password 123"));
+    assert!(!created.json.to_string().contains("stalwart-test-token"));
+
+    let list = app
+        .send(Method::GET, "/api/v1/admin/mailboxes", None, &[])
+        .await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(list.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(list.json["items"][0]["email"], "alice@example.com");
+
+    let duplicate = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123"
+            })),
+        )
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.json["code"], "stalwart_rejected");
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert_eq!(audit.json["items"][0]["action"], "mailbox.created");
+    assert_eq!(audit.json["items"][0]["target_type"], "mailbox");
+    assert_eq!(audit.json["items"][0]["target_id"], "u1");
+    assert_eq!(
+        audit.json["items"][0]["metadata"],
+        r#"{"email":"alice@example.com"}"#
+    );
+    assert!(!audit.json.to_string().contains("mailbox password 123"));
 }

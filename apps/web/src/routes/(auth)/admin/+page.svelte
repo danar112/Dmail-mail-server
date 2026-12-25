@@ -7,13 +7,16 @@
 	import {
 		createAdmin,
 		createDomain,
+		createMailbox,
 		fetchAdmins,
 		fetchAuditLogs,
 		fetchDomains,
+		fetchMailboxes,
 		fetchOverview,
 		type AdminListItem,
 		type AuditLogItem,
 		type Domain,
+		type Mailbox,
 		type Overview
 	} from '../../../lib/admin';
 
@@ -26,6 +29,18 @@
 	let creatingDomain = $state(false);
 	let domainFormError = $state('');
 	let domainFormSuccess = $state('');
+
+	let mailboxes = $state<Mailbox[]>([]);
+	let mailboxesError = $state('');
+	let newMailboxName = $state('');
+	let newMailboxDomainId = $state('');
+	let newMailboxDescription = $state('');
+	let newMailboxPassword = $state('');
+	let newMailboxQuota = $state('1024');
+	let creatingMailbox = $state(false);
+	let mailboxFormError = $state('');
+	let mailboxFormSuccess = $state('');
+
 	let auditLogs = $state<AuditLogItem[]>([]);
 	let auditTotal = $state(0);
 	let loading = $state(true);
@@ -99,14 +114,77 @@
 					domains = [];
 					domainsError = messageFor(error);
 				}
+
+				if (domains.length > 0 && !domains.some((domain) => domain.id === newMailboxDomainId)) {
+					newMailboxDomainId = domains[0].id;
+				}
+
+				try {
+					mailboxes = (await fetchMailboxes()).items;
+					mailboxesError = '';
+				} catch (error) {
+					mailboxes = [];
+					mailboxesError = messageFor(error);
+				}
 			} else {
 				domains = [];
 				domainsError = '';
+				mailboxes = [];
+				mailboxesError = '';
 			}
 		} catch (error) {
 			actionError = messageFor(error);
 		} finally {
 			dashboardLoading = false;
+		}
+	}
+
+	async function handleCreateMailbox(event: SubmitEvent) {
+		event.preventDefault();
+		mailboxFormError = '';
+		mailboxFormSuccess = '';
+
+		if (domains.length === 0) {
+			mailboxFormError = 'Add a domain before creating a mailbox.';
+			return;
+		}
+		if (!newMailboxName.trim()) {
+			mailboxFormError = 'Enter a mailbox name.';
+			return;
+		}
+		if (!newMailboxDomainId) {
+			mailboxFormError = 'Choose a domain for the mailbox.';
+			return;
+		}
+		if (newMailboxPassword.length < 12) {
+			mailboxFormError = 'Mailbox password must be at least 12 characters.';
+			return;
+		}
+
+		const quota = Number.parseInt(newMailboxQuota, 10);
+		if (!Number.isFinite(quota) || quota < 1 || quota > 102400) {
+			mailboxFormError = 'Quota must be a whole number between 1 and 102400 MB.';
+			return;
+		}
+
+		creatingMailbox = true;
+		try {
+			const created = await createMailbox({
+				name: newMailboxName,
+				domain_id: newMailboxDomainId,
+				password: newMailboxPassword,
+				description: newMailboxDescription.trim() || undefined,
+				quota_mb: quota
+			});
+			mailboxFormSuccess = `${created.email} was created in Stalwart.`;
+			newMailboxName = '';
+			newMailboxDescription = '';
+			newMailboxPassword = '';
+			await refreshDashboard();
+		} catch (error) {
+			mailboxFormError = messageFor(error);
+		} finally {
+			creatingMailbox = false;
 		}
 	}
 
@@ -198,7 +276,8 @@
 		'auth.logout': 'Signed out',
 		'auth.logout_all': 'Signed out of all sessions',
 		'admin.created': 'Administrator created',
-		'domain.created': 'Domain created'
+		'domain.created': 'Domain created',
+		'mailbox.created': 'Mailbox created'
 	};
 
 	function actionLabel(action: string): string {
@@ -213,6 +292,20 @@
 		if (entry.actor_type === 'setup') return 'Initial setup';
 		if (entry.actor_type === 'system') return 'Dmail';
 		return 'Unauthenticated';
+	}
+
+	function domainName(domainId: string): string {
+		return domains.find((domain) => domain.id === domainId)?.name ?? domainId;
+	}
+
+	function formatBytes(bytes: number | null): string {
+		if (bytes === null) return 'Unlimited';
+		if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+		if (bytes < 1024 * 1024 * 1024) {
+			const megabytes = bytes / (1024 * 1024);
+			return `${Number.isInteger(megabytes) ? megabytes : megabytes.toFixed(1)} MB`;
+		}
+		return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 	}
 
 	function formatDate(value: string | null): string {
@@ -466,6 +559,181 @@
 					{/if}
 				{/if}
 			</section>
+
+			{#if overview?.stalwart_configured}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Mailboxes</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							User mailboxes are stored in Stalwart. Administrator accounts are not listed here.
+						</p>
+					</div>
+
+					{#if mailboxesError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{mailboxesError}
+						</div>
+					{:else}
+						{#if mailboxFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{mailboxFormError}
+							</div>
+						{/if}
+						{#if mailboxFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{mailboxFormSuccess}
+							</div>
+						{/if}
+
+						<form
+							class="mt-4 grid gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-5 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-700 dark:bg-slate-950/40"
+							onsubmit={handleCreateMailbox}
+							novalidate
+						>
+							<div>
+								<label for="new-mailbox-name" class={labelClass}>Mailbox name</label>
+								<input
+									id="new-mailbox-name"
+									name="mailbox-name"
+									type="text"
+									autocomplete="off"
+									autocapitalize="none"
+									spellcheck="false"
+									placeholder="alice"
+									bind:value={newMailboxName}
+									class={inputClass}
+									disabled={creatingMailbox}
+								/>
+								<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+									The local part before @, for example alice.
+								</p>
+							</div>
+							<div>
+								<label for="new-mailbox-domain" class={labelClass}>Domain</label>
+								<select
+									id="new-mailbox-domain"
+									name="mailbox-domain"
+									bind:value={newMailboxDomainId}
+									class={inputClass}
+									disabled={creatingMailbox || domains.length === 0}
+								>
+									{#if domains.length === 0}
+										<option value="">No domains available</option>
+									{:else}
+										{#each domains as domain (domain.id)}
+											<option value={domain.id}>{domain.name}</option>
+										{/each}
+									{/if}
+								</select>
+							</div>
+							<div>
+								<label for="new-mailbox-display" class={labelClass}>Display name (optional)</label>
+								<input
+									id="new-mailbox-display"
+									name="mailbox-display"
+									type="text"
+									autocomplete="off"
+									maxlength="200"
+									placeholder="Alice Doe"
+									bind:value={newMailboxDescription}
+									class={inputClass}
+									disabled={creatingMailbox}
+								/>
+							</div>
+							<div>
+								<label for="new-mailbox-password" class={labelClass}>Password</label>
+								<input
+									id="new-mailbox-password"
+									name="mailbox-password"
+									type="password"
+									autocomplete="new-password"
+									placeholder="At least 12 characters"
+									bind:value={newMailboxPassword}
+									class={inputClass}
+									disabled={creatingMailbox}
+								/>
+							</div>
+							<div>
+								<label for="new-mailbox-quota" class={labelClass}>Quota (MB)</label>
+								<input
+									id="new-mailbox-quota"
+									name="mailbox-quota"
+									type="number"
+									min="1"
+									max="102400"
+									step="1"
+									bind:value={newMailboxQuota}
+									class={inputClass}
+									disabled={creatingMailbox}
+								/>
+							</div>
+							<div class="flex items-end">
+								<button
+									type="submit"
+									class="{primaryButtonClass} w-full"
+									disabled={creatingMailbox || domains.length === 0}
+								>
+									{creatingMailbox ? 'Creating…' : 'Add mailbox'}
+								</button>
+							</div>
+							{#if domains.length === 0}
+								<p class="text-xs text-amber-700 sm:col-span-2 lg:col-span-3 dark:text-amber-300">
+									Add a domain before creating a mailbox.
+								</p>
+							{/if}
+						</form>
+
+						{#if mailboxes.length === 0}
+							<p class="mt-5 text-sm text-slate-600 dark:text-slate-300">
+								No mailboxes yet. Add your first mailbox above.
+							</p>
+						{:else}
+							<div class="mt-5 overflow-x-auto">
+								<table class="min-w-full text-left text-sm">
+									<thead class="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
+										<tr>
+											<th scope="col" class="px-3 py-2 font-semibold">Mailbox</th>
+											<th scope="col" class="px-3 py-2 font-semibold">Domain</th>
+											<th scope="col" class="px-3 py-2 font-semibold">Storage</th>
+											<th scope="col" class="px-3 py-2 font-semibold">Created</th>
+										</tr>
+									</thead>
+									<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+										{#each mailboxes as mailbox (mailbox.id)}
+											<tr>
+												<td class="px-3 py-3">
+													<p class="font-medium text-slate-900 dark:text-slate-100">{mailbox.email}</p>
+													{#if mailbox.description}
+														<p class="text-xs text-slate-500 dark:text-slate-400">{mailbox.description}</p>
+													{/if}
+												</td>
+												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
+													{domainName(mailbox.domain_id)}
+												</td>
+												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
+													{formatBytes(mailbox.used_disk_quota)} / {formatBytes(mailbox.max_disk_quota)}
+												</td>
+												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
+													{formatDate(mailbox.created_at)}
+												</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{/if}
+					{/if}
+				</section>
+			{/if}
 
 			<div class="mt-5 grid gap-5 lg:grid-cols-2">
 				<section class={cardClass}>
