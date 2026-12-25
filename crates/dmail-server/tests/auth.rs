@@ -909,55 +909,111 @@ async fn fake_jmap(
         }
         "x:Account/set" => {
             let mut mailboxes = state.mailboxes.lock().expect("fake mailboxes lock");
-            let domains = state.domains.lock().expect("fake domains lock");
-            let new_mailbox = &arguments["create"]["u1"];
-            let name = new_mailbox["name"].as_str().unwrap_or_default();
-            let domain_id = new_mailbox["domainId"].as_str().unwrap_or_default();
-            let domain_name = domains
-                .iter()
-                .find(|domain| domain["id"] == domain_id)
-                .and_then(|domain| domain["name"].as_str());
-
-            if let Some(domain_name) = domain_name {
-                if mailboxes
+            if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(mailbox) = mailboxes
+                        .iter_mut()
+                        .find(|mailbox| mailbox["id"].as_str() == Some(id.as_str()))
+                    else {
+                        not_updated.insert(
+                            id.clone(),
+                            json!({ "type": "notFound", "description": "Account not found." }),
+                        );
+                        continue;
+                    };
+                    if let Some(patch) = patch.as_object() {
+                        for (path, value) in patch {
+                            if path == "permissions" {
+                                mailbox["permissions"] = value.clone();
+                            } else if path == "quotas/maxDiskQuota" {
+                                mailbox["quotas"]["maxDiskQuota"] = value.clone();
+                            } else if path == "description" {
+                                mailbox["description"] = value.clone();
+                            } else if let Some(rest) = path.strip_prefix("credentials/")
+                                && let Some((key, _)) = rest.split_once('/')
+                            {
+                                mailbox["credentials"][key]["secret"] = value.clone();
+                            }
+                        }
+                    }
+                    updated.insert(id.clone(), Value::Null);
+                }
+                json!({ "updated": updated, "notUpdated": not_updated })
+            } else if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut destroyed = Vec::new();
+                let mut not_destroyed = serde_json::Map::new();
+                for id in destroy {
+                    let Some(id) = id.as_str() else {
+                        continue;
+                    };
+                    if let Some(position) = mailboxes
+                        .iter()
+                        .position(|mailbox| mailbox["id"].as_str() == Some(id))
+                    {
+                        mailboxes.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(
+                            id.to_owned(),
+                            json!({ "type": "notFound", "description": "Account not found." }),
+                        );
+                    }
+                }
+                json!({ "destroyed": destroyed, "notDestroyed": not_destroyed })
+            } else {
+                let domains = state.domains.lock().expect("fake domains lock");
+                let new_mailbox = &arguments["create"]["u1"];
+                let name = new_mailbox["name"].as_str().unwrap_or_default();
+                let domain_id = new_mailbox["domainId"].as_str().unwrap_or_default();
+                let domain_name = domains
                     .iter()
-                    .any(|mailbox| mailbox["name"] == name && mailbox["domainId"] == domain_id)
-                {
+                    .find(|domain| domain["id"] == domain_id)
+                    .and_then(|domain| domain["name"].as_str());
+
+                if let Some(domain_name) = domain_name {
+                    if mailboxes
+                        .iter()
+                        .any(|mailbox| mailbox["name"] == name && mailbox["domainId"] == domain_id)
+                    {
+                        json!({
+                            "notCreated": {
+                                "u1": {
+                                    "type": "invalidProperties",
+                                    "description": "An account with this name already exists."
+                                }
+                            }
+                        })
+                    } else {
+                        let id = format!("u{}", mailboxes.len() + 1);
+                        let email = format!("{name}@{domain_name}");
+                        mailboxes.push(json!({
+                            "id": id,
+                            "@type": "User",
+                            "name": name,
+                            "domainId": domain_id,
+                            "emailAddress": email,
+                            "credentials": new_mailbox["credentials"].clone(),
+                            "description": new_mailbox.get("description").cloned().unwrap_or(Value::Null),
+                            "roles": { "@type": "User" },
+                            "permissions": { "@type": "Inherit" },
+                            "quotas": new_mailbox["quotas"].clone(),
+                            "usedDiskQuota": 0,
+                            "createdAt": "2026-12-25T00:00:00Z"
+                        }));
+                        json!({ "created": { "u1": { "id": id } } })
+                    }
+                } else {
                     json!({
                         "notCreated": {
                             "u1": {
                                 "type": "invalidProperties",
-                                "description": "An account with this name already exists."
+                                "description": "Domain does not exist."
                             }
                         }
                     })
-                } else {
-                    let id = format!("u{}", mailboxes.len() + 1);
-                    let email = format!("{name}@{domain_name}");
-                    mailboxes.push(json!({
-                        "id": id,
-                        "@type": "User",
-                        "name": name,
-                        "domainId": domain_id,
-                        "emailAddress": email,
-                        "description": new_mailbox.get("description").cloned().unwrap_or(Value::Null),
-                        "roles": { "@type": "User" },
-                        "permissions": { "@type": "Inherit" },
-                        "quotas": new_mailbox["quotas"].clone(),
-                        "usedDiskQuota": 0,
-                        "createdAt": "2026-12-25T00:00:00Z"
-                    }));
-                    json!({ "created": { "u1": { "id": id } } })
                 }
-            } else {
-                json!({
-                    "notCreated": {
-                        "u1": {
-                            "type": "invalidProperties",
-                            "description": "Domain does not exist."
-                        }
-                    }
-                })
             }
         }
         _ => json!({ "type": "unknownMethod" }),
@@ -1249,4 +1305,159 @@ async fn mailboxes_are_created_through_stalwart_with_validation_and_audit() {
         r#"{"email":"alice@example.com"}"#
     );
     assert!(!audit.json.to_string().contains("mailbox password 123"));
+}
+
+#[tokio::test]
+async fn mailboxes_can_be_updated_suspended_and_deleted() {
+    let stalwart_url = spawn_fake_stalwart().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(created.json["active"], true);
+
+    let missing_csrf = app
+        .send(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/u1",
+            Some(json!({ "quota_mb": 2048 })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let empty_update = app
+        .send_csrf(Method::PATCH, "/api/v1/admin/mailboxes/u1", Some(json!({})))
+        .await;
+    assert_eq!(empty_update.status, StatusCode::BAD_REQUEST);
+    assert_eq!(empty_update.json["code"], "validation_error");
+
+    let short_password = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/u1",
+            Some(json!({ "password": "short" })),
+        )
+        .await;
+    assert_eq!(short_password.status, StatusCode::BAD_REQUEST);
+    assert_eq!(short_password.json["code"], "validation_error");
+
+    let invalid_quota = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/u1",
+            Some(json!({ "quota_mb": 0 })),
+        )
+        .await;
+    assert_eq!(invalid_quota.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_quota.json["code"], "validation_error");
+
+    let updated = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/u1",
+            Some(json!({
+                "password": "new mailbox password 456",
+                "quota_mb": 2048,
+                "active": false
+            })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    assert_eq!(updated.json["id"], "u1");
+    assert_eq!(updated.json["active"], false);
+    assert_eq!(updated.json["max_disk_quota"], 2048_u64 * 1024 * 1024);
+    assert!(
+        !updated
+            .json
+            .to_string()
+            .contains("new mailbox password 456")
+    );
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit.json["items"][0]["action"], "mailbox.updated");
+    assert_eq!(audit.json["items"][0]["target_id"], "u1");
+    assert_eq!(
+        audit.json["items"][0]["metadata"],
+        r#"{"fields":["password","quota","active"]}"#
+    );
+    assert!(!audit.json.to_string().contains("new mailbox password 456"));
+    assert!(!audit.json.to_string().contains("mailbox password 123"));
+
+    let reactivated = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/u1",
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(reactivated.status, StatusCode::OK);
+    assert_eq!(reactivated.json["active"], true);
+
+    let missing_mailbox = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/does-not-exist",
+            Some(json!({ "quota_mb": 1024 })),
+        )
+        .await;
+    assert_eq!(missing_mailbox.status, StatusCode::CONFLICT);
+    assert_eq!(missing_mailbox.json["code"], "stalwart_rejected");
+
+    let delete_without_csrf = app
+        .send(Method::DELETE, "/api/v1/admin/mailboxes/u1", None, &[])
+        .await;
+    assert_eq!(delete_without_csrf.status, StatusCode::FORBIDDEN);
+
+    let deleted = app
+        .send_csrf(Method::DELETE, "/api/v1/admin/mailboxes/u1", None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    let list = app
+        .send(Method::GET, "/api/v1/admin/mailboxes", None, &[])
+        .await;
+    assert_eq!(list.json["items"].as_array().map(Vec::len), Some(0));
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit.json["items"][0]["action"], "mailbox.deleted");
+    assert_eq!(audit.json["items"][0]["target_id"], "u1");
+
+    let update_deleted = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/u1",
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(update_deleted.status, StatusCode::CONFLICT);
+    assert_eq!(update_deleted.json["code"], "stalwart_rejected");
 }

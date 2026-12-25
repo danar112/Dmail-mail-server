@@ -114,7 +114,7 @@ Admin authentication endpoints live under `/api/v1/auth`:
 - `GET /session` reports the current session; `POST /logout` and `POST /logout-all` revoke sessions.
 - Authenticated state-changing requests must send the `dmail_csrf` cookie value in the `X-CSRF-Token` header. Sessions are valid for at most 12 hours and expire after 30 minutes of inactivity.
 
-Verified administrators can use the admin API under `/api/v1/admin`: `GET /overview`, `GET`/`POST /audit-logs`, `GET`/`POST /domains`, `GET`/`POST /mailboxes`, and `GET`/`POST /admins` (superadmin only). Partial sessions that have not completed TOTP verification are rejected with `totp_required`.
+Verified administrators can use the admin API under `/api/v1/admin`: `GET /overview`, `GET`/`POST /audit-logs`, `GET`/`POST /domains`, `GET`/`POST /mailboxes`, `PATCH`/`DELETE /mailboxes/{id}`, and `GET`/`POST /admins` (superadmin only). Partial sessions that have not completed TOTP verification are rejected with `totp_required`.
 
 Stalwart integration is configured with two optional environment variables that must be set together:
 
@@ -123,7 +123,7 @@ export DMAIL_STALWART_URL="http://127.0.0.1:8080"      # internal Stalwart base 
 export DMAIL_STALWART_TOKEN="<management API token>"  # sent as a bearer token to /jmap/
 ```
 
-When both are present, the admin console can list and create domains and mailboxes through Stalwart's JMAP management API and display the DNS zone file Stalwart generates for each domain. When they are absent, these endpoints return `503 stalwart_not_configured` and the rest of Dmail continues to work.
+When both are present, the admin console can list and create domains and mailboxes through Stalwart's JMAP management API, display the DNS zone file Stalwart generates for each domain, and reset mailbox passwords, change quotas, suspend or reactivate mailboxes, and delete mailboxes. When they are absent, these endpoints return `503 stalwart_not_configured` and the rest of Dmail continues to work.
 
 Domain and mailbox operations have been verified against a live **Stalwart v1.3.2** server running locally (bootstrapped from the official release binary, with an API key issued through the management API) as well as against an in-process JMAP stub in automated tests. Docker Compose packaging and the full CloudPanel deployment remain the next validation step.
 

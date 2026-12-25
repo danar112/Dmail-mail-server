@@ -31,6 +31,7 @@ export type Mailbox = {
 	email: string;
 	domain_id: string;
 	description: string | null;
+	active: boolean;
 	used_disk_quota: number;
 	max_disk_quota: number | null;
 	created_at: string | null;
@@ -123,6 +124,25 @@ export function createMailbox(input: CreateMailboxInput): Promise<Mailbox> {
 	return apiRequest<Mailbox>('/api/v1/admin/mailboxes', {
 		method: 'POST',
 		body: input
+	});
+}
+
+export type UpdateMailboxInput = {
+	password?: string;
+	quota_mb?: number;
+	active?: boolean;
+};
+
+export function updateMailbox(id: string, input: UpdateMailboxInput): Promise<Mailbox> {
+	return apiRequest<Mailbox>(`/api/v1/admin/mailboxes/${encodeURIComponent(id)}`, {
+		method: 'PATCH',
+		body: input
+	});
+}
+
+export function deleteMailbox(id: string): Promise<void> {
+	return apiRequest<void>(`/api/v1/admin/mailboxes/${encodeURIComponent(id)}`, {
+		method: 'DELETE'
 	});
 }
 

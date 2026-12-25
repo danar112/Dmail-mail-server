@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -155,6 +155,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/admin/mailboxes",
             get(admin::list_mailboxes).post(admin::create_mailbox),
+        )
+        .route(
+            "/admin/mailboxes/{id}",
+            patch(admin::update_mailbox).delete(admin::delete_mailbox),
         );
 
     let api = Router::new()

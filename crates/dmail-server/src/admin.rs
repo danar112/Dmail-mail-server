@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Query, State, rejection::JsonRejection},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,8 @@ use crate::{
     password::hash_password,
     setup::ValidatedAdmin,
     stalwart::{
-        Domain, Mailbox, NewMailbox, StalwartClient, StalwartError, normalize_domain_name,
-        normalize_mailbox_name,
+        Domain, Mailbox, MailboxChanges, NewMailbox, StalwartClient, StalwartError,
+        normalize_domain_name, normalize_mailbox_name,
     },
 };
 
@@ -113,6 +113,13 @@ pub(crate) struct CreateMailboxRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct MailboxListResponse {
     items: Vec<Mailbox>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateMailboxRequest {
+    password: Option<String>,
+    quota_mb: Option<u64>,
+    active: Option<bool>,
 }
 
 pub(crate) async fn overview(
@@ -447,6 +454,140 @@ pub(crate) async fn create_mailbox(
     tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox.id, "mailbox created in Stalwart");
 
     Ok((StatusCode::CREATED, Json(mailbox)))
+}
+
+pub(crate) async fn update_mailbox(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(mailbox_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateMailboxRequest>, JsonRejection>,
+) -> Result<Json<Mailbox>, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let UpdateMailboxRequest {
+        password,
+        quota_mb,
+        active,
+    } = payload;
+
+    if password.is_none() && quota_mb.is_none() && active.is_none() {
+        return Err(ApiError::bad_request(
+            "Choose at least one mailbox setting to update.",
+        ));
+    }
+
+    let mut changed_fields = Vec::new();
+
+    if let Some(password) = &password {
+        let password_length = password.chars().count();
+        if password_length < MIN_MAILBOX_PASSWORD_LENGTH {
+            return Err(ApiError::bad_request(format!(
+                "Mailbox password must be at least {MIN_MAILBOX_PASSWORD_LENGTH} characters."
+            )));
+        }
+        if password_length > MAX_MAILBOX_PASSWORD_LENGTH {
+            return Err(ApiError::bad_request(format!(
+                "Mailbox password must be at most {MAX_MAILBOX_PASSWORD_LENGTH} characters."
+            )));
+        }
+        if password.chars().all(char::is_whitespace) {
+            return Err(ApiError::bad_request(
+                "Mailbox password cannot be only whitespace.",
+            ));
+        }
+        changed_fields.push("password");
+    }
+
+    let quota_bytes = match quota_mb {
+        Some(quota_mb) => {
+            if !(1..=MAX_MAILBOX_QUOTA_MB).contains(&quota_mb) {
+                return Err(ApiError::bad_request(format!(
+                    "Mailbox quota must be between 1 and {MAX_MAILBOX_QUOTA_MB} MB."
+                )));
+            }
+            changed_fields.push("quota");
+            Some(
+                quota_mb
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(ApiError::internal)?,
+            )
+        }
+        None => None,
+    };
+
+    if active.is_some() {
+        changed_fields.push("active");
+    }
+
+    let client = require_stalwart(&state)?;
+    let mailbox = client
+        .update_mailbox(
+            &mailbox_id,
+            MailboxChanges {
+                password: password.as_deref(),
+                quota_bytes,
+                active,
+            },
+        )
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata = json!({ "fields": changed_fields }).to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailbox.updated",
+            target_type: "mailbox",
+            target_id: &mailbox.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox.id, fields = ?changed_fields, "mailbox updated in Stalwart");
+
+    Ok(Json(mailbox))
+}
+
+pub(crate) async fn delete_mailbox(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(mailbox_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    verify_csrf(&headers)?;
+    let client = require_stalwart(&state)?;
+    client
+        .delete_mailbox(&mailbox_id)
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailbox.deleted",
+            target_type: "mailbox",
+            target_id: &mailbox_id,
+            result: "success",
+            metadata: None,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox_id, "mailbox deleted in Stalwart");
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {

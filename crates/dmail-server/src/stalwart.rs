@@ -75,6 +75,7 @@ pub struct Mailbox {
     pub email: String,
     pub domain_id: String,
     pub description: Option<String>,
+    pub active: bool,
     pub used_disk_quota: u64,
     pub max_disk_quota: Option<u64>,
     pub created_at: Option<String>,
@@ -87,6 +88,13 @@ pub struct NewMailbox<'a> {
     pub password: &'a str,
     pub description: Option<&'a str>,
     pub quota_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MailboxChanges<'a> {
+    pub password: Option<&'a str>,
+    pub quota_bytes: Option<u64>,
+    pub active: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -262,6 +270,154 @@ impl StalwartClient {
         })
     }
 
+    /// Update a mailbox's password, quota, or active state.
+    pub async fn update_mailbox(
+        &self,
+        id: &str,
+        changes: MailboxChanges<'_>,
+    ) -> Result<Mailbox, StalwartError> {
+        let current = self.get_account(id).await?.ok_or_else(mailbox_not_found)?;
+        if parse_mailbox(&current).is_none() {
+            return Err(mailbox_not_found());
+        }
+
+        let mut patch = serde_json::Map::new();
+
+        if let Some(password) = changes.password {
+            let credential_key = current
+                .get("credentials")
+                .and_then(Value::as_object)
+                .and_then(|credentials| {
+                    credentials
+                        .iter()
+                        .find(|(_, credential)| {
+                            credential.get("@type").and_then(Value::as_str) == Some("Password")
+                        })
+                        .map(|(key, _)| key.clone())
+                })
+                .ok_or_else(|| StalwartError::Rejected {
+                    kind: "noPasswordCredential".to_owned(),
+                    description: Some(
+                        "This mailbox has no password credential managed by Stalwart.".to_owned(),
+                    ),
+                })?;
+            patch.insert(
+                format!("credentials/{credential_key}/secret"),
+                json!(password),
+            );
+        }
+
+        if let Some(quota_bytes) = changes.quota_bytes {
+            patch.insert("quotas/maxDiskQuota".to_owned(), json!(quota_bytes));
+        }
+
+        if let Some(active) = changes.active {
+            if active {
+                patch.insert("permissions".to_owned(), json!({ "@type": "Inherit" }));
+            } else {
+                patch.insert(
+                    "permissions".to_owned(),
+                    json!({
+                        "@type": "Merge",
+                        "enabledPermissions": {},
+                        "disabledPermissions": {
+                            "authenticate": true,
+                            "emailReceive": true,
+                            "emailSend": true
+                        }
+                    }),
+                );
+            }
+        }
+
+        if patch.is_empty() {
+            return Err(StalwartError::InvalidConfiguration(
+                "no mailbox changes were requested".to_owned(),
+            ));
+        }
+
+        let mut update = serde_json::Map::new();
+        update.insert(id.to_owned(), Value::Object(patch));
+        let payload = self
+            .call("x:Account/set", json!({ "update": Value::Object(update) }))
+            .await?;
+
+        if let Some(error) = payload.get("notUpdated").and_then(|value| value.get(id)) {
+            let kind = error
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let description = error
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Err(StalwartError::Rejected { kind, description });
+        }
+        if payload
+            .get("updated")
+            .and_then(|value| value.get(id))
+            .is_none()
+        {
+            return Err(StalwartError::InvalidResponse(
+                "Account/set returned no updated entry".to_owned(),
+            ));
+        }
+
+        let updated = self.get_account(id).await?.ok_or_else(mailbox_not_found)?;
+        parse_mailbox(&updated).ok_or_else(|| {
+            StalwartError::InvalidResponse("updated account is not a user mailbox".to_owned())
+        })
+    }
+
+    /// Delete a mailbox from Stalwart.
+    pub async fn delete_mailbox(&self, id: &str) -> Result<(), StalwartError> {
+        let Some(current) = self.get_account(id).await? else {
+            return Err(mailbox_not_found());
+        };
+        if parse_mailbox(&current).is_none() {
+            return Err(mailbox_not_found());
+        }
+
+        let payload = self
+            .call("x:Account/set", json!({ "destroy": [id] }))
+            .await?;
+
+        if let Some(error) = payload.get("notDestroyed").and_then(|value| value.get(id)) {
+            let kind = error
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let description = error
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Err(StalwartError::Rejected { kind, description });
+        }
+
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .is_some_and(|destroyed| destroyed.iter().any(|value| value == id));
+        if !destroyed {
+            return Err(StalwartError::InvalidResponse(
+                "Account/set did not confirm mailbox deletion".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn get_account(&self, id: &str) -> Result<Option<Value>, StalwartError> {
+        let get = self.call("x:Account/get", json!({ "ids": [id] })).await?;
+        Ok(get
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .cloned())
+    }
+
     async fn call(&self, method: &str, arguments: Value) -> Result<Value, StalwartError> {
         let url = format!("{}/jmap/", self.base_url);
         let request_body = json!({
@@ -408,6 +564,13 @@ fn created_id(payload: &Value, key: &str, method: &str) -> Result<String, Stalwa
         .ok_or_else(|| StalwartError::InvalidResponse(format!("{method} returned no created id")))
 }
 
+fn mailbox_not_found() -> StalwartError {
+    StalwartError::Rejected {
+        kind: "notFound".to_owned(),
+        description: Some("Mailbox not found.".to_owned()),
+    }
+}
+
 fn set_error(payload: &Value, key: &str) -> Option<StalwartError> {
     let error = payload.get("notCreated")?.get(key)?;
     let kind = error
@@ -454,6 +617,7 @@ fn parse_mailbox(value: &Value) -> Option<Mailbox> {
             .and_then(Value::as_str)
             .filter(|description| !description.is_empty())
             .map(str::to_owned),
+        active: mailbox_is_active(value),
         used_disk_quota: value
             .get("usedDiskQuota")
             .and_then(Value::as_u64)
@@ -509,6 +673,21 @@ fn parse_domain(value: &Value) -> Result<Domain, StalwartError> {
             .and_then(Value::as_str)
             .map(str::to_owned),
     })
+}
+
+fn mailbox_is_active(value: &Value) -> bool {
+    let disabled = value
+        .get("permissions")
+        .and_then(|permissions| permissions.get("disabledPermissions"));
+
+    !["authenticate", "emailReceive", "emailSend"]
+        .iter()
+        .any(|permission| {
+            disabled
+                .and_then(|disabled| disabled.get(*permission))
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
 }
 
 #[cfg(test)]

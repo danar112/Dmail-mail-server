@@ -8,11 +8,13 @@
 		createAdmin,
 		createDomain,
 		createMailbox,
+		deleteMailbox,
 		fetchAdmins,
 		fetchAuditLogs,
 		fetchDomains,
 		fetchMailboxes,
 		fetchOverview,
+		updateMailbox,
 		type AdminListItem,
 		type AuditLogItem,
 		type Domain,
@@ -41,6 +43,13 @@
 	let creatingMailbox = $state(false);
 	let mailboxFormError = $state('');
 	let mailboxFormSuccess = $state('');
+	let managedMailboxId = $state<string | null>(null);
+	let managePassword = $state('');
+	let manageQuota = $state('');
+	let mailboxActionBusy = $state<'password' | 'quota' | 'status' | 'delete' | null>(null);
+	let mailboxActionError = $state('');
+	let mailboxActionSuccess = $state('');
+	let pendingDeleteId = $state<string | null>(null);
 
 	let auditLogs = $state<AuditLogItem[]>([]);
 	let auditTotal = $state(0);
@@ -123,6 +132,9 @@
 				try {
 					mailboxes = (await fetchMailboxes()).items;
 					mailboxesError = '';
+					if (managedMailboxId && !mailboxes.some((mailbox) => mailbox.id === managedMailboxId)) {
+						managedMailboxId = null;
+					}
 				} catch (error) {
 					mailboxes = [];
 					mailboxesError = messageFor(error);
@@ -196,6 +208,105 @@
 			copiedDomainId = domain.id;
 		} catch {
 			copiedDomainId = null;
+		}
+	}
+
+	function toggleManageMailbox(mailbox: Mailbox) {
+		if (managedMailboxId === mailbox.id) {
+			managedMailboxId = null;
+			return;
+		}
+		managedMailboxId = mailbox.id;
+		managePassword = '';
+		manageQuota = String(
+			mailbox.max_disk_quota ? Math.round(mailbox.max_disk_quota / (1024 * 1024)) : 1024
+		);
+		mailboxActionError = '';
+		mailboxActionSuccess = '';
+		pendingDeleteId = null;
+	}
+
+	async function resetMailboxPassword(event: SubmitEvent, mailbox: Mailbox) {
+		event.preventDefault();
+		mailboxActionError = '';
+		mailboxActionSuccess = '';
+		if (managePassword.length < 12) {
+			mailboxActionError = 'Password must be at least 12 characters.';
+			return;
+		}
+
+		mailboxActionBusy = 'password';
+		try {
+			await updateMailbox(mailbox.id, { password: managePassword });
+			managePassword = '';
+			mailboxActionSuccess = 'Password updated. Mail clients must use the new password.';
+			await refreshDashboard();
+		} catch (error) {
+			mailboxActionError = messageFor(error);
+		} finally {
+			mailboxActionBusy = null;
+		}
+	}
+
+	async function updateMailboxQuota(event: SubmitEvent, mailbox: Mailbox) {
+		event.preventDefault();
+		mailboxActionError = '';
+		mailboxActionSuccess = '';
+
+		const quota = Number.parseInt(manageQuota, 10);
+		if (!Number.isFinite(quota) || quota < 1 || quota > 102400) {
+			mailboxActionError = 'Quota must be a whole number between 1 and 102400 MB.';
+			return;
+		}
+
+		mailboxActionBusy = 'quota';
+		try {
+			await updateMailbox(mailbox.id, { quota_mb: quota });
+			mailboxActionSuccess = `Quota updated to ${quota} MB.`;
+			await refreshDashboard();
+		} catch (error) {
+			mailboxActionError = messageFor(error);
+		} finally {
+			mailboxActionBusy = null;
+		}
+	}
+
+	async function toggleMailboxActive(mailbox: Mailbox) {
+		mailboxActionError = '';
+		mailboxActionSuccess = '';
+		mailboxActionBusy = 'status';
+		try {
+			await updateMailbox(mailbox.id, { active: !mailbox.active });
+			mailboxActionSuccess = mailbox.active
+				? 'Mailbox suspended. Sign-in, receiving, and sending are disabled.'
+				: 'Mailbox activated.';
+			await refreshDashboard();
+		} catch (error) {
+			mailboxActionError = messageFor(error);
+		} finally {
+			mailboxActionBusy = null;
+		}
+	}
+
+	async function confirmDeleteMailbox(mailbox: Mailbox) {
+		if (pendingDeleteId !== mailbox.id) {
+			pendingDeleteId = mailbox.id;
+			return;
+		}
+
+		mailboxActionError = '';
+		mailboxActionSuccess = '';
+		mailboxActionBusy = 'delete';
+		try {
+			await deleteMailbox(mailbox.id);
+			managedMailboxId = null;
+			pendingDeleteId = null;
+			mailboxActionSuccess = `${mailbox.email} was deleted from Stalwart.`;
+			await refreshDashboard();
+		} catch (error) {
+			mailboxActionError = messageFor(error);
+		} finally {
+			mailboxActionBusy = null;
 		}
 	}
 
@@ -288,7 +399,9 @@
 		'auth.logout_all': 'Signed out of all sessions',
 		'admin.created': 'Administrator created',
 		'domain.created': 'Domain created',
-		'mailbox.created': 'Mailbox created'
+		'mailbox.created': 'Mailbox created',
+		'mailbox.updated': 'Mailbox updated',
+		'mailbox.deleted': 'Mailbox deleted'
 	};
 
 	function actionLabel(action: string): string {
@@ -624,6 +737,22 @@
 								{mailboxFormSuccess}
 							</div>
 						{/if}
+						{#if mailboxActionError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{mailboxActionError}
+							</div>
+						{/if}
+						{#if mailboxActionSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{mailboxActionSuccess}
+							</div>
+						{/if}
 
 						<form
 							class="mt-4 grid gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-5 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-700 dark:bg-slate-950/40"
@@ -734,8 +863,10 @@
 										<tr>
 											<th scope="col" class="px-3 py-2 font-semibold">Mailbox</th>
 											<th scope="col" class="px-3 py-2 font-semibold">Domain</th>
+											<th scope="col" class="px-3 py-2 font-semibold">Status</th>
 											<th scope="col" class="px-3 py-2 font-semibold">Storage</th>
 											<th scope="col" class="px-3 py-2 font-semibold">Created</th>
+											<th scope="col" class="px-3 py-2 text-right font-semibold">Actions</th>
 										</tr>
 									</thead>
 									<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -750,13 +881,148 @@
 												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
 													{domainName(mailbox.domain_id)}
 												</td>
+												<td class="px-3 py-3">
+													<span
+														class={mailbox.active
+															? 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
+															: 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300'}
+													>
+														{mailbox.active ? 'Active' : 'Suspended'}
+													</span>
+												</td>
 												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
 													{formatBytes(mailbox.used_disk_quota)} / {formatBytes(mailbox.max_disk_quota)}
 												</td>
 												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
 													{formatDate(mailbox.created_at)}
 												</td>
+												<td class="px-3 py-3 text-right">
+													<button
+														type="button"
+														class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+														aria-expanded={managedMailboxId === mailbox.id}
+														onclick={() => toggleManageMailbox(mailbox)}
+													>
+														{managedMailboxId === mailbox.id ? 'Close' : 'Manage'}
+													</button>
+												</td>
 											</tr>
+											{#if managedMailboxId === mailbox.id}
+												<tr class="bg-slate-50 dark:bg-slate-950/40">
+													<td colspan="6" class="px-4 py-5">
+														<div class="grid gap-5 lg:grid-cols-2">
+															<form
+																class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900/60"
+																onsubmit={(event) => void resetMailboxPassword(event, mailbox)}
+																novalidate
+															>
+																<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+																	Reset password
+																</h3>
+																<label for="manage-password-{mailbox.id}" class="{labelClass} mt-3">
+																	New password
+																</label>
+																<input
+																	id="manage-password-{mailbox.id}"
+																	type="password"
+																	autocomplete="new-password"
+																	placeholder="At least 12 characters"
+																	bind:value={managePassword}
+																	class={inputClass}
+																	disabled={mailboxActionBusy !== null}
+																/>
+																<button
+																	type="submit"
+																	class="{primaryButtonClass} mt-3 px-4 py-2 text-xs"
+																	disabled={mailboxActionBusy !== null}
+																>
+																	{mailboxActionBusy === 'password' ? 'Updating…' : 'Reset password'}
+																</button>
+															</form>
+
+															<form
+																class="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900/60"
+																onsubmit={(event) => void updateMailboxQuota(event, mailbox)}
+																novalidate
+															>
+																<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+																	Mailbox quota
+																</h3>
+																<label for="manage-quota-{mailbox.id}" class="{labelClass} mt-3">
+																	Quota (MB)
+																</label>
+																<input
+																	id="manage-quota-{mailbox.id}"
+																	type="number"
+																	min="1"
+																	max="102400"
+																	step="1"
+																	bind:value={manageQuota}
+																	class={inputClass}
+																	disabled={mailboxActionBusy !== null}
+																/>
+																<button
+																	type="submit"
+																	class="{primaryButtonClass} mt-3 px-4 py-2 text-xs"
+																	disabled={mailboxActionBusy !== null}
+																>
+																	{mailboxActionBusy === 'quota' ? 'Updating…' : 'Update quota'}
+																</button>
+															</form>
+														</div>
+
+														<div class="mt-4 flex flex-wrap items-center gap-3 border-t border-slate-200 pt-4 dark:border-slate-700">
+															<button
+																type="button"
+																class="{secondaryButtonClass} px-4 py-2 text-xs"
+																disabled={mailboxActionBusy !== null}
+																onclick={() => void toggleMailboxActive(mailbox)}
+															>
+																{mailboxActionBusy === 'status'
+																	? 'Updating…'
+																	: mailbox.active
+																		? 'Suspend mailbox'
+																		: 'Activate mailbox'}
+															</button>
+
+															{#if pendingDeleteId === mailbox.id}
+																<button
+																	type="button"
+																	class="inline-flex items-center justify-center rounded-xl border border-red-600 bg-red-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-red-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:focus-visible:ring-offset-slate-950"
+																	disabled={mailboxActionBusy !== null}
+																	onclick={() => void confirmDeleteMailbox(mailbox)}
+																>
+																	{mailboxActionBusy === 'delete' ? 'Deleting…' : 'Confirm delete'}
+																</button>
+																<button
+																	type="button"
+																	class="{secondaryButtonClass} px-4 py-2 text-xs"
+																	disabled={mailboxActionBusy !== null}
+																	onclick={() => (pendingDeleteId = null)}
+																>
+																	Cancel
+																</button>
+															{:else}
+																<button
+																	type="button"
+																	class="inline-flex items-center justify-center rounded-xl border border-red-300 px-4 py-2 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+																	disabled={mailboxActionBusy !== null}
+																	onclick={() => void confirmDeleteMailbox(mailbox)}
+																>
+																	Delete mailbox
+																</button>
+															{/if}
+														</div>
+
+														{#if pendingDeleteId === mailbox.id}
+															<p class="mt-2 text-xs text-red-700 dark:text-red-300">
+																Deleting removes the account from Stalwart. Its data is queued for
+																permanent deletion and cannot be restored from Dmail.
+															</p>
+														{/if}
+													</td>
+												</tr>
+											{/if}
 										{/each}
 									</tbody>
 								</table>
