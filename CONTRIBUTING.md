@@ -1,0 +1,80 @@
+# Contributing to Dmail
+
+Thank you for your interest in Dmail. The project is built in small, reviewed steps so that security and reliability are not traded for speed.
+
+## Before you start
+
+- Search existing issues and discussions before opening a new one.
+- For security issues, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+- For larger changes, open an issue or draft pull request first so the approach can be agreed before implementation.
+
+## Ways to contribute
+
+- Report reproducible bugs with clear steps and environment details.
+- Improve documentation, installation instructions, and troubleshooting notes.
+- Submit well-tested code changes with focused scope.
+- Review pull requests and test release candidates on real environments.
+
+## Development setup
+
+Current prerequisites:
+
+- Git
+- Rust stable toolchain with `rustfmt` and `clippy`
+- Docker Engine 24+ and Docker Compose v2 (for container and integration work)
+- Node.js 22+ and npm (for the SvelteKit frontend as it lands)
+
+Build and test the current Rust workspace:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+```
+
+The HTTP server can be started locally:
+
+```bash
+cargo run -p dmail-server
+# GET http://127.0.0.1:8080/healthz
+```
+
+Never commit real credentials, private keys, `.env` files, database files, or mail data. Use the examples or test fixtures instead.
+
+## Pull request process
+
+1. Create a focused branch from `main`.
+2. Keep each commit logical and the pull request scoped to one change.
+3. Add or update tests for behaviour changes.
+4. Update documentation when behaviour, configuration, or installation steps change.
+5. Add an entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). A pull request that does not change user-visible behaviour (for example CI-only or documentation-only work) may use the `skip-changelog` label instead.
+6. Make sure formatting, linting, and tests pass.
+7. Open the pull request and complete the template, including security and memory-impact notes.
+
+Pull requests are not merged until CI passes and a maintainer has reviewed them. Maintainers decide the version number at release time; contributors should not bump versions in feature pull requests.
+
+## Coding and writing conventions
+
+- **Rust:** format with `rustfmt`, pass `clippy -D warnings`, prefer small modules and explicit error handling. Unsafe code is forbidden in the workspace.
+- **Frontend (planned):** TypeScript, SvelteKit, Tailwind CSS, and SVG icons only. Do not add icon fonts or raster icons.
+- **Shell:** portable Bash, `set -euo pipefail`, shellcheck-clean where practical. Destructive operations must require explicit confirmation.
+- **Commits:** use clear imperative messages. Conventional Commits prefixes such as `feat:`, `fix:`, `docs:`, `ci:`, and `chore:` are appreciated but not mandatory.
+- **Documentation and changelog:** English. UI strings support Indonesian and English. Write commands so they can be copied and pasted; use generic placeholders such as `mail.example.com`.
+- **Licensing:** do not copy code or assets from GPL, AGPL, proprietary, or unlicensed sources into Dmail. Only add dependencies and assets with licenses compatible with MIT, and update third-party notices when required.
+
+## Changelog policy
+
+[CHANGELOG.md](CHANGELOG.md) follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Add your entry under `Unreleased` in one of the standard categories (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`). Describe the impact on operators and users, not internal implementation details.
+
+More detail on versioning and releases is maintained in the project PRD and release checklist.
+
+## Security expectations
+
+- Never include secrets, tokens, mailbox contents, or personal data in issues, pull requests, fixtures, screenshots, or logs.
+- Do not add features that expose Docker socket access to the web container or execute unsigned remote code.
+- Changes affecting authentication, updates, backup, restore, or privilege boundaries require extra tests and review.
+- Report suspected vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+By contributing, you agree that your contributions are licensed under the MIT License, the same license as this repository. No Contributor License Agreement is required at this stage.

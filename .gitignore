@@ -1,0 +1,43 @@
+# Build output
+/target/
+/crates/*/target/
+
+# Frontend build output and dependencies
+node_modules/
+/apps/web/build/
+/apps/web/.svelte-kit/
+/apps/web/static/build/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+certs/
+*.db
+*.sqlite
+*.sqlite3
+
+# Test, coverage, and tooling output
+coverage/
+*.profraw
+*.profdata
+.playwright/
+test-results/
+playwright-report/
+.vitest/
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*~
+
+# Local logs and scratch files
+*.log
+tmp/

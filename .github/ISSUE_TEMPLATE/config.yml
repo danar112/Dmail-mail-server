@@ -1,0 +1,9 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/danar112/Dmail-mail-server/security/advisories/new
+    about: Report vulnerabilities privately. Do not open a public issue for security problems.
+  - name: Read the installation guide
+    url: https://github.com/danar112/Dmail-mail-server/blob/main/docs/INSTALL.md
+    about: Check the installation and troubleshooting guide before opening an issue.

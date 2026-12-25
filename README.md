@@ -1,1 +1,117 @@
-# mail-server-buffalo
+<p align="center">
+  <img src="assets/brand/dmail-mark.svg" width="112" alt="Dmail logo">
+</p>
+
+<h1 align="center">Dmail Mail Server</h1>
+
+<p align="center">
+  <strong>Free, open-source, self-hosted mail server — packaged as a simple, secure, low-memory web app.</strong>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange.svg" alt="Changelog"></a>
+  <a href="docs/INSTALL.md"><img src="https://img.shields.io/badge/docs-installation%20guide-informational.svg" alt="Installation guide"></a>
+  <img src="https://img.shields.io/badge/status-pre--alpha-red.svg" alt="Status: pre-alpha">
+</p>
+
+> [!IMPORTANT]
+> **Dmail is in active early development (pre-alpha).** There is no installable release yet. The repository currently contains the project foundation: documentation, brand assets, preflight tooling, and the first Rust/Axum server skeleton. Watch this repository or check the changelog for progress.
+
+## What is Dmail?
+
+Dmail is an open-source web application that turns Docker into a complete mail server you can run yourself. It combines the Stalwart mail engine with a Rust/Axum control plane and a SvelteKit web client for administration, webmail, and — later — calendars and contacts.
+
+Dmail is designed for anyone who wants to self-host email:
+
+- Free to use, with no paid-only features in Dmail itself
+- No telemetry, tracking, or advertising
+- No artificial limits on domains or mailboxes
+- Simple Docker installation, with CloudPanel and generic reverse-proxy guides
+- Low memory usage as a measured design goal
+- Standard, portable protocols: SMTP, IMAP, POP3, JMAP, CalDAV, and CardDAV
+
+Real capacity depends on the CPU, RAM, disk, and bandwidth of the server you run it on.
+
+## Project status
+
+Dmail is currently **pre-alpha**. Product requirements, architecture, and the research plan are in place. Implementation follows a staged path: local proof of concept, research with REA, then admin, webmail, operations, and hardening before the first stable release.
+
+| Version | Milestone | Status |
+|---|---|---|
+| `0.1.0-alpha` | Repository foundation, Docker Compose, setup, admin authentication | In progress |
+| `0.2.0-alpha` | Domains, mailboxes, aliases, DNS helper, outbound settings, Dmail Doctor | Planned |
+| `0.3.0-beta` | Self-service portal, webmail, 2FA, app passwords | Planned |
+| `1.0.0` | Backup, hardening, notifications, benchmarks, documentation, first stable release | Planned |
+| `1.1.0` | Calendars, contacts, sharing, CalDAV/CardDAV | Planned |
+
+## Planned features for 1.0
+
+- **Administration:** domains, mailboxes, aliases, catch-all addresses, quotas, DKIM key management, DNS checklist, searchable logs, and audit trail
+- **Webmail and self-service:** responsive webmail, folders and labels, search, drafts, attachments, filters, vacation replies, TOTP, recovery codes, and app passwords for IMAP/SMTP clients
+- **Deliverability and security:** SPF, DKIM, and DMARC guidance; built-in Stalwart spam filtering; no antivirus engine in the default stack
+- **Dmail Doctor:** server health checks for DNS, ports, TLS, PTR, NTP, disk, memory, and relay connectivity
+- **Backup:** encrypted scheduled backups to local storage and any S3-compatible target, with documented CLI restore
+- **Operations:** failure notifications, outbound abuse limits, break-glass admin recovery, and structured logs
+- **Safe updates:** automatic checks for stable GitHub releases, with optional unattended updates protected by signature verification, pre-update backups, health checks, and automatic rollback
+- **Deployment:** Docker for generic Linux servers and CloudPanel, with a step-by-step English [installation guide](docs/INSTALL.md)
+
+### Planned beyond 1.0
+
+- Calendars and contacts with sharing, CalDAV, and CardDAV
+- Cloudflare DNS automation with scoped API tokens
+- Passkeys/WebAuthn and optional OIDC/LDAP
+- PWA and push notifications
+- MTA-STS, TLS-RPT, DANE, and DMARC report viewing
+
+## Architecture (planned)
+
+```text
+Mail clients ── SMTP / IMAP / POP3 ─────────────► Stalwart
+Browser ── HTTPS ──► reverse proxy ──► Dmail ──► Stalwart (JMAP / management API)
+GitHub Releases ── HTTPS ──► dmail-updater (host) ──► Docker Engine (verified updates only)
+```
+
+- **Stalwart Community Edition** runs unmodified as the mail engine, written in Rust.
+- **Dmail** is a Rust/Axum application with a SvelteKit static frontend, SQLite for panel data, and SVG icons.
+- **No ClamAV, no separate SQL/Redis containers, and no extra Nginx container** are required by the default stack.
+- **`dmail-updater`** is a small host-side component that handles verified updates. The web container never receives access to the Docker socket.
+- A long-term target is **≤500 MB RAM at idle** for the Dmail containers. Results will be published after benchmarking; they are not claimed yet.
+
+## Getting started
+
+Dmail is **not installable yet**. The English [installation guide](docs/INSTALL.md) describes the planned v1.0 installation flow and includes preflight checks that operators can already run on a target server.
+
+For contributors, the current Rust server can be built and tested locally:
+
+```bash
+cargo test --workspace
+cargo run -p dmail-server
+# GET http://127.0.0.1:8080/healthz
+```
+
+Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
+
+## Versioning and changelog
+
+Dmail follows [Semantic Versioning](https://semver.org/). All notable changes — including small fixes — are recorded in [CHANGELOG.md](CHANGELOG.md) and every release is published as a GitHub Release.
+
+Before `1.0.0`, minor versions may contain breaking changes. Starting with `1.0.0`, breaking changes require a new major version. Only stable GitHub releases can be installed automatically; pre-releases are never installed unattended.
+
+## Contributing
+
+Contributions are welcome once the initial scaffold settles. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening an issue or pull request. Every behaviour-changing pull request must add an entry to the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md).
+
+Please do **not** report security vulnerabilities in a public issue. Follow [SECURITY.md](SECURITY.md) and use GitHub's private vulnerability reporting for this repository.
+
+## License
+
+Dmail's own source code and assets are licensed under the [MIT License](LICENSE).
+
+Stalwart Community Edition is a separate project licensed under AGPL-3.0 and is used as an unmodified service. Dmail is not affiliated with or endorsed by the Stalwart project.
+
+## Acknowledgements
+
+- [Stalwart](https://stalw.art/) — mail server engine
+- [Mailcow documentation](https://docs.mailcow.email/) — operational reference for requirements and DNS guidance
+- [SvelteKit](https://svelte.dev/), [Tailwind CSS](https://tailwindcss.com/), and [Lucide](https://lucide.dev/) — planned frontend stack

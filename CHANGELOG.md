@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to Dmail are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Add the Dmail brand mark (`assets/brand/dmail-mark.svg`), combining the letter "D" with an envelope.
+- Add an English README describing the project, planned scope, architecture, and status.
+- Add the English installation guide (`docs/INSTALL.md`) with preflight checks, DNS requirements, CloudPanel and generic Docker paths, and update guidance.
+- Add this English changelog and the changelog policy.
+- Add the initial Rust/Axum server foundation with `/healthz` and `/api/v1/meta` endpoints and HTTP tests.
+- Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
+- Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
+
+### Changed
+
+- Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
+- Move the public repository to `danar112/Dmail-mail-server`.
+
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/commits/main
