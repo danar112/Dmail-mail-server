@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use dmail_server::{SERVICE_NAME, VERSION, app};
+use dmail_server::{SERVICE_NAME, VERSION, app, app_with_web_dir};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -17,9 +17,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("invalid DMAIL_BIND_ADDR `{bind_addr}`: {error}"))?;
 
     let listener = TcpListener::bind(addr).await?;
+    let web_dir = std::env::var_os("DMAIL_WEB_DIR").map(std::path::PathBuf::from);
+    let router = match web_dir {
+        Some(dir) => {
+            tracing::info!(path = %dir.display(), "serving web client from directory");
+            app_with_web_dir(dir)
+        }
+        None => app(),
+    };
+
     tracing::info!(service = SERVICE_NAME, version = VERSION, %addr, "listening");
 
-    axum::serve(listener, app())
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

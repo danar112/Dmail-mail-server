@@ -16,7 +16,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Dmail is in active early development (pre-alpha).** There is no installable release yet. The repository currently contains the project foundation: documentation, brand assets, preflight tooling, and the first Rust/Axum server skeleton. Watch this repository or check the changelog for progress.
+> **Dmail is in active early development (pre-alpha).** There is no installable release yet. The repository currently contains the project foundation: documentation, brand assets, preflight tooling, the first Rust/Axum service, and the initial SvelteKit landing page. Watch this repository or check the changelog for progress.
 
 ## What is Dmail?
 
@@ -82,13 +82,21 @@ GitHub Releases ── HTTPS ──► dmail-updater (host) ──► Docker Eng
 
 Dmail is **not installable yet**. The English [installation guide](docs/INSTALL.md) describes the planned v1.0 installation flow and includes preflight checks that operators can already run on a target server.
 
-For contributors, the current Rust server can be built and tested locally:
+For contributors, the Rust server and the SvelteKit web client can be built and tested locally:
 
 ```bash
+# Rust API tests
 cargo test --workspace
-cargo run -p dmail-server
-# GET http://127.0.0.1:8080/healthz
+
+# Build the static web client
+cd apps/web && npm ci && npm run check && npm run build && cd ../..
+
+# Serve the API and the built web client together
+DMAIL_WEB_DIR=apps/web/build cargo run -p dmail-server
+# Open http://127.0.0.1:8080  •  health check: /healthz
 ```
+
+The web client uses `/healthz` and `/api` on the same origin. During frontend development, `npm run dev` proxies those paths to the Rust server on `127.0.0.1:8080`.
 
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 

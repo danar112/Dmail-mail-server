@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add an English README describing the project, planned scope, architecture, and status.
 - Add the English installation guide (`docs/INSTALL.md`) with preflight checks, DNS requirements, CloudPanel and generic Docker paths, and update guidance.
 - Add this English changelog and the changelog policy.
-- Add the initial Rust/Axum server foundation with `/healthz` and `/api/v1/meta` endpoints and HTTP tests.
+- Add the initial Rust/Axum server foundation with `/healthz` and `/api/v1/meta` endpoints, SPA static-file serving via `DMAIL_WEB_DIR`, and HTTP tests.
+- Add the initial SvelteKit, TypeScript, and Tailwind CSS web client with a Dmail landing page, live control-plane status, and static SPA build output.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

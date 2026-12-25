@@ -1,8 +1,13 @@
 //! HTTP application for Dmail Mail Server.
 
-use axum::{Json, Router, routing::get};
+use std::path::{Path, PathBuf};
+
+use axum::{Json, Router, http::StatusCode, routing::get};
 use serde::Serialize;
-use tower_http::trace::TraceLayer;
+use tower_http::{
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
 
 /// Short service name used in health and metadata responses.
 pub const SERVICE_NAME: &str = "dmail";
@@ -31,6 +36,12 @@ struct MetaResponse {
     commit: &'static str,
 }
 
+#[derive(Debug, Serialize)]
+struct ErrorResponse {
+    code: &'static str,
+    message: &'static str,
+}
+
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
@@ -48,10 +59,48 @@ async fn meta() -> Json<MetaResponse> {
     })
 }
 
-/// Build the Dmail HTTP router.
+async fn api_not_found() -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ErrorResponse {
+            code: "not_found",
+            message: "API route not found",
+        }),
+    )
+}
+
+/// Build the Dmail HTTP router without serving the web client.
 pub fn app() -> Router {
-    Router::new()
+    router(None)
+}
+
+/// Build the Dmail HTTP router and serve the built SvelteKit client from `web_dir`.
+///
+/// `/` serves `index.html`. Unknown non-API routes fall back to `200.html` so the
+/// client-side router can handle them.
+pub fn app_with_web_dir(web_dir: impl AsRef<Path>) -> Router {
+    router(Some(web_dir.as_ref().to_path_buf()))
+}
+
+fn router(web_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/v1/meta", get(meta))
+        .fallback(api_not_found);
+
+    let mut router = Router::new()
         .route("/healthz", get(health))
-        .route("/api/v1/meta", get(meta))
-        .layer(TraceLayer::new_for_http())
+        .nest("/api", api);
+
+    if let Some(web_dir) = web_dir {
+        let index_file = web_dir.join("index.html");
+        let fallback_file = web_dir.join("200.html");
+        let fallback = if fallback_file.is_file() {
+            fallback_file
+        } else {
+            index_file
+        };
+        router = router.fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(fallback)));
+    }
+
+    router.layer(TraceLayer::new_for_http())
 }
