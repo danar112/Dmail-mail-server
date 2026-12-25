@@ -47,10 +47,10 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
 
-      - name: Check preflight script
+      - name: Check shell scripts
         run: |
-          bash -n scripts/preflight.sh
-          shellcheck scripts/preflight.sh
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
 
   web:
     name: Web checks

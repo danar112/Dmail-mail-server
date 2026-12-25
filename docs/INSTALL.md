@@ -144,12 +144,12 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 2. Add your admin user to the `docker` group, or run setup commands with `sudo`. Log out and back in after changing group membership.
 3. Create the DNS-only `mail.example.com` record pointing to your VPS. Do not enable the Cloudflare proxy.
 4. Run the preflight checks and disable any host mail service as described in sections 2 and 3.
-5. Clone Dmail to `/opt/dmail` and run the installer. **Planned installer interface, not yet available:**
+5. Clone Dmail to `/opt/dmail` and run the setup script:
    ```bash
    cd /opt/dmail
-   sudo ./scripts/setup.sh
+   DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh
    ```
-   The installer will generate secrets and `.env`, pull pinned images, start the containers, and install `dmail-updater` when systemd is available.
+   Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, starts Stalwart, bootstraps it, creates a Dmail API key, and builds and starts the Dmail container. `dmail-updater` installation is not part of the setup script yet.
 6. In CloudPanel, create a reverse-proxy site for `mail.example.com` that forwards HTTPS traffic to the Dmail upstream on loopback (`127.0.0.1:8080` by default). Issue a Let's Encrypt certificate for `mail.example.com`.
 7. Install the certificate deploy hook so the same certificate is copied, read-only, into the Stalwart container and both services reload when the certificate renews. Do not run a second ACME client inside Stalwart.
 8. Open only the required ports in the firewall. Docker-published ports bypass UFW, so add explicit rules in the `DOCKER-USER` chain or your provider's firewall.
@@ -164,7 +164,7 @@ This path is for a VPS that does not use CloudPanel. It uses Docker Compose and 
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
-3. Clone Dmail to `/opt/dmail` and run `sudo ./scripts/setup.sh` (**planned**).
+3. Clone Dmail to `/opt/dmail` and run `scripts/setup.sh` as a user with Docker access, setting `DMAIL_MAIL_HOSTNAME` and `DMAIL_PRIMARY_DOMAIN` for your deployment.
 4. Install Nginx or Caddy on the host and reverse-proxy `mail.example.com` to Dmail on loopback. Example configurations will live under `deploy/`.
 5. Obtain a TLS certificate for `mail.example.com` and configure the deploy hook to copy it for Stalwart. The certificate must be trusted by mail clients and by other mail servers.
 6. Open ports 25, 465, 587, 143, and 993 in your firewall. Keep ports 80/443 for the reverse proxy.

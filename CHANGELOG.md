@@ -36,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a two-service `compose.yaml` with pinned `stalwartlabs/stalwart:v1.3.2`, loopback-only HTTP administration ports, configurable public mail ports, persistent volumes, health checks, and `.env.example`.
 - Treat an empty `DMAIL_STALWART_TOKEN` as integration-disabled so Compose can boot before Stalwart is bootstrapped; only a token without a URL is a configuration error.
 - Validate the full Docker Compose stack on rootless Docker 29.1.3: image build, Stalwart bootstrap, API key creation, full browser flow, and mailbox lifecycle. Measured idle memory: ~157 MiB Stalwart + ~82 MiB Dmail.
+- Add `scripts/setup.sh`: generates `.env` secrets, starts Stalwart, bootstraps it through JMAP, stores the Stalwart admin credential privately, creates a Dmail API key, updates `.env`, and builds/starts Dmail with health checks; safe to re-run and supports environment overrides for hostname, domain, ports, env file, secrets directory, and Compose project name.
+- Validate `scripts/setup.sh` from an empty state through the Compose stack: bootstrap, setup token, TOTP, domain creation, DNS records, mailbox lifecycle, second administrator, and idle memory (~141 MiB Stalwart + ~82 MiB Dmail), with shellcheck and clean browser console.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

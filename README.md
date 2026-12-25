@@ -131,19 +131,26 @@ The web client includes the first-run setup screen (`/setup`), password sign-in 
 
 ### Run with Docker Compose (pre-alpha)
 
-The repository includes a two-service Compose stack (`stalwartlabs/stalwart:v1.3.2` + `dmail-mail-server:local`) and a multi-stage `Dockerfile`. The stack has been built and exercised end-to-end on rootless Docker 29.1.3: setup, TOTP, login, domain DNS records, mailbox creation, password reset, quota update, suspend/activate, deletion, and a second administrator all worked against the containerized Stalwart engine.
+The repository includes a two-service Compose stack (`stalwartlabs/stalwart:v1.3.2` + `dmail-mail-server:local`), a multi-stage `Dockerfile`, and a first-run setup script. The stack has been built and exercised end-to-end on rootless Docker 29.1.3: setup, TOTP, login, domain DNS records, mailbox creation, password reset, quota update, suspend/activate, deletion, and a second administrator all worked against the containerized Stalwart engine.
 
 ```bash
-cp .env.example .env
-# Set DMAIL_MASTER_KEY (openssl rand -hex 32) and DMAIL_SETUP_TOKEN (openssl rand -hex 24).
-docker compose up -d --build
-# Dmail is published on 127.0.0.1:${DMAIL_HTTP_PORT:-8080};
-# Stalwart HTTP is published on 127.0.0.1:${STALWART_HTTP_PORT:-8081} only for local administration.
+# From a fresh clone, with access to a Docker daemon:
+DMAIL_COOKIE_SECURE=false ./scripts/setup.sh   # local HTTP development only
+# For production behind an HTTPS reverse proxy, omit DMAIL_COOKIE_SECURE=false (defaults to true).
 ```
 
-On a fresh volume Stalwart starts in bootstrap mode. Complete its bootstrap through the loopback HTTP endpoint, restart the Stalwart service, create an API key with `x:ApiKey/set`, add it as `DMAIL_STALWART_TOKEN` in `.env`, then run `docker compose up -d dmail`. A guided setup script that automates this bootstrap is the next milestone; the Compose stack is intended for development and validation until that script and the production guide are complete.
+`scripts/setup.sh`:
 
-Measured idle memory on the development host during the Compose validation: about **157 MiB for Stalwart** and **82 MiB for Dmail** (~239 MiB total). This is an initial development measurement, not a VPS benchmark.
+- creates `.env` with generated `DMAIL_MASTER_KEY`, `DMAIL_SETUP_TOKEN`, and port defaults (if `.env` does not exist),
+- starts Stalwart, bootstraps it via its JMAP API, and restarts it into normal mode,
+- creates a Stalwart management API key and stores it as `DMAIL_STALWART_TOKEN` in `.env`,
+- builds and starts Dmail, waiting for its health check to pass.
+
+Bootstrap defaults can be overridden with `DMAIL_MAIL_HOSTNAME` and `DMAIL_PRIMARY_DOMAIN` (defaults: `mail.example.test` and `example.test`). The generated Stalwart administrator credential is stored privately in `secrets/stalwart-admin.json` (mode 600, git-ignored); the Dmail setup token is in `.env`. Open `http://127.0.0.1:8080/setup` locally, or the corresponding HTTPS URL behind a reverse proxy.
+
+Dmail is published on `127.0.0.1:${DMAIL_HTTP_PORT:-8080}` and Stalwart HTTP is published on `127.0.0.1:${STALWART_HTTP_PORT:-8081}` only for local administration. Public mail ports are configurable in `.env` (defaults: 25, 587, 465, 143, 993, 995, 4190).
+
+Measured idle memory during the Compose validation on the development host: about **141–157 MiB for Stalwart** and **82 MiB for Dmail** (~223–239 MiB total). This is an initial development measurement, not a VPS benchmark.
 
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 
