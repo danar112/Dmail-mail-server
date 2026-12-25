@@ -6,17 +6,26 @@
 	import { fetchSession, logout, type AdminSummary } from '../../../lib/auth';
 	import {
 		createAdmin,
+		createDomain,
 		fetchAdmins,
 		fetchAuditLogs,
+		fetchDomains,
 		fetchOverview,
 		type AdminListItem,
 		type AuditLogItem,
+		type Domain,
 		type Overview
 	} from '../../../lib/admin';
 
 	let admin = $state<AdminSummary | null>(null);
 	let overview = $state<Overview | null>(null);
 	let admins = $state<AdminListItem[]>([]);
+	let domains = $state<Domain[]>([]);
+	let domainsError = $state('');
+	let newDomain = $state('');
+	let creatingDomain = $state(false);
+	let domainFormError = $state('');
+	let domainFormSuccess = $state('');
 	let auditLogs = $state<AuditLogItem[]>([]);
 	let auditTotal = $state(0);
 	let loading = $state(true);
@@ -81,10 +90,46 @@
 			auditLogs = nextAudit.items;
 			auditTotal = nextAudit.total;
 			admins = nextAdmins.items;
+
+			if (nextOverview.stalwart_configured) {
+				try {
+					domains = (await fetchDomains()).items;
+					domainsError = '';
+				} catch (error) {
+					domains = [];
+					domainsError = messageFor(error);
+				}
+			} else {
+				domains = [];
+				domainsError = '';
+			}
 		} catch (error) {
 			actionError = messageFor(error);
 		} finally {
 			dashboardLoading = false;
+		}
+	}
+
+	async function handleCreateDomain(event: SubmitEvent) {
+		event.preventDefault();
+		domainFormError = '';
+		domainFormSuccess = '';
+
+		if (!newDomain.trim()) {
+			domainFormError = 'Enter a domain name.';
+			return;
+		}
+
+		creatingDomain = true;
+		try {
+			const created = await createDomain(newDomain);
+			domainFormSuccess = `${created.name} was created in Stalwart.`;
+			newDomain = '';
+			await refreshDashboard();
+		} catch (error) {
+			domainFormError = messageFor(error);
+		} finally {
+			creatingDomain = false;
 		}
 	}
 
@@ -152,7 +197,8 @@
 		'auth.recovery_code_failed': 'Recovery code failed',
 		'auth.logout': 'Signed out',
 		'auth.logout_all': 'Signed out of all sessions',
-		'admin.created': 'Administrator created'
+		'admin.created': 'Administrator created',
+		'domain.created': 'Domain created'
 	};
 
 	function actionLabel(action: string): string {
@@ -265,12 +311,23 @@
 				</div>
 			{/if}
 
-			<div class="mt-8 grid gap-4 sm:grid-cols-3">
+			<div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 				<div class={cardClass}>
 					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Dmail version</p>
 					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.version ?? '—'}</p>
 					<p class="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
 						build {overview?.build_commit?.slice(0, 12) ?? 'dev'}
+					</p>
+				</div>
+				<div class={cardClass}>
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Stalwart engine</p>
+					<p class="mt-2 text-2xl font-bold tracking-tight">
+						{overview?.stalwart_configured ? 'Configured' : 'Not configured'}
+					</p>
+					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+						{overview?.stalwart_configured
+							? 'Management API settings present'
+							: 'Set DMAIL_STALWART_URL and token'}
 					</p>
 				</div>
 				<div class={cardClass}>
@@ -286,6 +343,129 @@
 					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Recorded security activity</p>
 				</div>
 			</div>
+
+			<section class="{cardClass} mt-5">
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Domains</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Domains are stored in Stalwart and managed through its JMAP API.
+						</p>
+					</div>
+					<button
+						type="button"
+						class="{secondaryButtonClass} px-3 py-2 text-xs"
+						disabled={dashboardLoading}
+						onclick={() => void refreshDashboard()}
+					>
+						Refresh
+					</button>
+				</div>
+
+				{#if overview && !overview.stalwart_configured}
+					<div
+						role="status"
+						class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+					>
+						Stalwart is not configured yet. Set
+						<code class="font-mono text-xs">DMAIL_STALWART_URL</code> and
+						<code class="font-mono text-xs">DMAIL_STALWART_TOKEN</code> on the Dmail server to
+						manage domains here.
+					</div>
+				{:else if domainsError}
+					<div
+						role="alert"
+						class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+					>
+						{domainsError}
+					</div>
+				{:else}
+					{#if domainFormError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{domainFormError}
+						</div>
+					{/if}
+					{#if domainFormSuccess}
+						<div
+							role="status"
+							class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+						>
+							{domainFormSuccess}
+						</div>
+					{/if}
+
+					<form
+						class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"
+						onsubmit={handleCreateDomain}
+						novalidate
+					>
+						<div class="flex-1">
+							<label for="new-domain" class={labelClass}>Add a domain</label>
+							<input
+								id="new-domain"
+								name="domain"
+								type="text"
+								autocomplete="off"
+								autocapitalize="none"
+								spellcheck="false"
+								placeholder="example.com"
+								bind:value={newDomain}
+								disabled={creatingDomain}
+								class={inputClass}
+							/>
+						</div>
+						<button type="submit" class="{primaryButtonClass} shrink-0" disabled={creatingDomain}>
+							{creatingDomain ? 'Adding…' : 'Add domain'}
+						</button>
+					</form>
+
+					{#if domains.length === 0}
+						<p class="mt-5 text-sm text-slate-600 dark:text-slate-300">
+							No domains yet. Add your first domain above.
+						</p>
+					{:else}
+						<div class="mt-5 overflow-x-auto">
+							<table class="min-w-full text-left text-sm">
+								<thead class="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
+									<tr>
+										<th scope="col" class="px-3 py-2 font-semibold">Domain</th>
+										<th scope="col" class="px-3 py-2 font-semibold">Status</th>
+										<th scope="col" class="px-3 py-2 font-semibold">Aliases</th>
+										<th scope="col" class="px-3 py-2 font-semibold">Created</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+									{#each domains as domain (domain.id)}
+										<tr>
+											<td class="px-3 py-3 font-medium text-slate-900 dark:text-slate-100">
+												{domain.name}
+											</td>
+											<td class="px-3 py-3">
+												<span
+													class={domain.enabled
+														? 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
+														: 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300'}
+												>
+													{domain.enabled ? 'Enabled' : 'Disabled'}
+												</span>
+											</td>
+											<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
+												{domain.aliases.length}
+											</td>
+											<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
+												{formatDate(domain.created_at)}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+				{/if}
+			</section>
 
 			<div class="mt-5 grid gap-5 lg:grid-cols-2">
 				<section class={cardClass}>

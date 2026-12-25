@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a shared browser API helper with JSON error handling, same-origin credentials, and automatic `X-CSRF-Token` header support, plus a landing-page sign-in link.
 - Add a verified-session admin extractor and protected admin API: `GET /api/v1/admin/overview`, `GET /api/v1/admin/audit-logs` with pagination and clamped limits, and superadmin-only `GET`/`POST /api/v1/admin/admins` with shared credential validation, Argon2id hashing, duplicate-email protection, and audit entries.
 - Expand the admin console with system overview cards, recent security activity, an administrator directory with TOTP status, and a superadmin-only add-administrator form; regular admins cannot manage administrator accounts.
+- Add an official Stalwart JMAP management client for listing and creating domains, with architecture/credential validation, redirect blocking, request timeouts, strict response parsing, safe error mapping, and domain-name normalization.
+- Add `GET`/`POST /api/v1/admin/domains` with CSRF enforcement, domain-creation audit logs, `503 stalwart_not_configured` handling, and a `stalwart_configured` flag in the admin overview.
+- Add a Domains section to the admin console for adding and listing Stalwart domains, plus a Stalwart engine status card; verified end-to-end against a local JMAP stub.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

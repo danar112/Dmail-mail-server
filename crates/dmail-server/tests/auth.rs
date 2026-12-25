@@ -1,11 +1,18 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use axum::{
-    Router,
+    Json as AxumJson, Router,
     body::Body,
-    http::{Method, Request, StatusCode, header},
+    extract::State as AxumState,
+    http::{HeaderMap, Method, Request, StatusCode, header},
+    routing::post,
 };
-use dmail_server::{AppState, MasterKey, app, connect_in_memory_database, totp};
+use dmail_server::{
+    AppState, MasterKey, app, connect_in_memory_database, stalwart::StalwartClient, totp,
+};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -31,11 +38,22 @@ struct TestApp {
 
 impl TestApp {
     async fn new() -> Self {
+        Self::build(None).await
+    }
+
+    async fn with_stalwart(base_url: &str) -> Self {
+        let client = StalwartClient::new(base_url, "stalwart-test-token")
+            .expect("Stalwart client should build");
+        Self::build(Some(client)).await
+    }
+
+    async fn build(stalwart: Option<StalwartClient>) -> Self {
         let db = connect_in_memory_database()
             .await
             .expect("in-memory database should initialize");
         let master_key = MasterKey::from_hex(MASTER_KEY_HEX).expect("test master key should parse");
-        let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true);
+        let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true)
+            .with_stalwart(stalwart);
         Self {
             router: app(state, None),
             db,
@@ -793,4 +811,207 @@ async fn audit_logs_are_paginated_and_limits_are_clamped() {
         .await;
     assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
     assert_eq!(invalid.json["code"], "validation_error");
+}
+
+#[derive(Clone, Default)]
+struct FakeStalwart {
+    domains: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn fake_jmap(
+    AxumState(state): AxumState<FakeStalwart>,
+    headers: HeaderMap,
+    AxumJson(body): AxumJson<Value>,
+) -> (StatusCode, AxumJson<Value>) {
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        == Some("Bearer stalwart-test-token");
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            AxumJson(json!({ "error": "unauthorized" })),
+        );
+    }
+
+    let method = body["methodCalls"][0][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let arguments = &body["methodCalls"][0][1];
+    let call_id = body["methodCalls"][0][2]
+        .as_str()
+        .unwrap_or("c0")
+        .to_owned();
+
+    let payload = match method.as_str() {
+        "x:Domain/query" => {
+            let domains = state.domains.lock().expect("fake domains lock");
+            let ids: Vec<Value> = domains.iter().map(|domain| domain["id"].clone()).collect();
+            json!({ "ids": ids })
+        }
+        "x:Domain/get" => {
+            let domains = state.domains.lock().expect("fake domains lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = domains
+                .iter()
+                .filter(|domain| ids.contains(&domain["id"]))
+                .cloned()
+                .collect();
+            json!({ "list": list })
+        }
+        "x:Domain/set" => {
+            let mut domains = state.domains.lock().expect("fake domains lock");
+            let new_domain = &arguments["create"]["new1"];
+            let name = new_domain["name"].as_str().unwrap_or_default();
+            if domains.iter().any(|domain| domain["name"] == name) {
+                json!({
+                    "notCreated": {
+                        "new1": {
+                            "type": "invalidProperties",
+                            "description": "Domain already exists."
+                        }
+                    }
+                })
+            } else {
+                let id = format!("d{}", domains.len() + 1);
+                domains.push(json!({
+                    "id": id,
+                    "name": name,
+                    "enable": true,
+                    "aliases": {},
+                    "description": null,
+                    "catchAllAddress": null,
+                    "createdAt": "2026-12-25T00:00:00Z"
+                }));
+                json!({ "created": { "new1": { "id": id } } })
+            }
+        }
+        _ => json!({ "type": "unknownMethod" }),
+    };
+
+    (
+        StatusCode::OK,
+        AxumJson(json!({ "methodResponses": [[method, payload, call_id]] })),
+    )
+}
+
+async fn spawn_fake_stalwart() -> String {
+    let fake = FakeStalwart::default();
+    let fake_router = Router::new()
+        .route("/jmap/", post(fake_jmap))
+        .with_state(fake);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake Stalwart should bind");
+    let address = listener.local_addr().expect("fake Stalwart address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, fake_router).await;
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn domains_require_stalwart_configuration_and_are_created_through_the_engine() {
+    let mut unconfigured = TestApp::new().await;
+    unconfigured.setup_admin().await;
+    unconfigured.login_ok().await;
+    complete_totp_enrollment(&mut unconfigured).await;
+
+    let no_engine = unconfigured
+        .send(Method::GET, "/api/v1/admin/domains", None, &[])
+        .await;
+    assert_eq!(no_engine.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(no_engine.json["code"], "stalwart_not_configured");
+
+    let no_engine_create = unconfigured
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(no_engine_create.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(no_engine_create.json["code"], "stalwart_not_configured");
+
+    let stalwart_url = spawn_fake_stalwart().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let overview = app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(overview.status, StatusCode::OK);
+    assert_eq!(overview.json["stalwart_configured"], true);
+
+    let empty = app
+        .send(Method::GET, "/api/v1/admin/domains", None, &[])
+        .await;
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.json["items"].as_array().map(Vec::len), Some(0));
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let invalid = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "bad domain" })),
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.json["code"], "validation_error");
+
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": " Example.COM. " })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json);
+    assert_eq!(created.json["id"], "d1");
+    assert_eq!(created.json["name"], "example.com");
+    assert_eq!(created.json["enabled"], true);
+
+    let list = app
+        .send(Method::GET, "/api/v1/admin/domains", None, &[])
+        .await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(list.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(list.json["items"][0]["name"], "example.com");
+    assert!(!list.json.to_string().contains("stalwart-test-token"));
+
+    let duplicate = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.json["code"], "stalwart_rejected");
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert_eq!(audit.json["items"][0]["action"], "domain.created");
+    assert_eq!(audit.json["items"][0]["target_type"], "domain");
+    assert_eq!(audit.json["items"][0]["target_id"], "d1");
+    assert_eq!(
+        audit.json["items"][0]["metadata"],
+        r#"{"name":"example.com"}"#
+    );
 }

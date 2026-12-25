@@ -4,6 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
 use crate::{
@@ -12,6 +13,7 @@ use crate::{
     error::ApiError,
     password::hash_password,
     setup::ValidatedAdmin,
+    stalwart::{Domain, StalwartClient, StalwartError, normalize_domain_name},
 };
 
 const DEFAULT_AUDIT_LIMIT: i64 = 25;
@@ -22,6 +24,7 @@ pub(crate) struct OverviewResponse {
     version: &'static str,
     build_commit: &'static str,
     setup_completed: bool,
+    stalwart_configured: bool,
     admin_count: i64,
     active_admin_count: i64,
     audit_event_count: i64,
@@ -80,10 +83,21 @@ pub(crate) struct AuditLogResponse {
     offset: i64,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateDomainRequest {
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DomainListResponse {
+    items: Vec<Domain>,
+}
+
 pub(crate) async fn overview(
     State(state): State<AppState>,
     _admin: VerifiedAdmin,
 ) -> Result<Json<OverviewResponse>, ApiError> {
+    let stalwart_configured = state.stalwart.is_some();
     let row = sqlx::query(
         "SELECT
             (SELECT COUNT(*) FROM admins) AS admin_count,
@@ -98,6 +112,7 @@ pub(crate) async fn overview(
         version: VERSION,
         build_commit: BUILD_COMMIT,
         setup_completed: row.try_get::<i64, _>("setup_completed")? != 0,
+        stalwart_configured,
         admin_count: row.try_get("admin_count")?,
         active_admin_count: row.try_get("active_admin_count")?,
         audit_event_count: row.try_get("audit_event_count")?,
@@ -259,6 +274,94 @@ pub(crate) async fn audit_logs(
         limit,
         offset,
     }))
+}
+
+pub(crate) async fn list_domains(
+    State(state): State<AppState>,
+    _admin: VerifiedAdmin,
+) -> Result<Json<DomainListResponse>, ApiError> {
+    let client = require_stalwart(&state)?;
+    let items = client.list_domains().await.map_err(map_stalwart_error)?;
+    Ok(Json(DomainListResponse { items }))
+}
+
+pub(crate) async fn create_domain(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    headers: HeaderMap,
+    payload: Result<Json<CreateDomainRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Domain>), ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let name = normalize_domain_name(&payload.name).map_err(ApiError::bad_request)?;
+    let client = require_stalwart(&state)?;
+    let domain = client
+        .create_domain(&name)
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata = json!({ "name": domain.name }).to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "domain.created",
+            target_type: "domain",
+            target_id: &domain.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, domain_id = %domain.id, "domain created in Stalwart");
+
+    Ok((StatusCode::CREATED, Json(domain)))
+}
+
+fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {
+    state.stalwart.as_ref().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "stalwart_not_configured",
+            "The Stalwart mail engine is not configured yet. Set DMAIL_STALWART_URL and DMAIL_STALWART_TOKEN.",
+        )
+    })
+}
+
+fn map_stalwart_error(error: StalwartError) -> ApiError {
+    match error {
+        StalwartError::Rejected { kind, description } => {
+            tracing::warn!(%kind, "Stalwart rejected a management request");
+            let message = match description {
+                Some(description) => {
+                    let description: String = description.chars().take(300).collect();
+                    format!("Stalwart rejected the request: {description}")
+                }
+                None => "Stalwart rejected the request.".to_owned(),
+            };
+            ApiError::conflict("stalwart_rejected", message)
+        }
+        StalwartError::Unauthorized => {
+            tracing::error!("Stalwart rejected the Dmail management token");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "stalwart_unauthorized",
+                "Stalwart rejected the Dmail management token. Check DMAIL_STALWART_TOKEN.",
+            )
+        }
+        other => {
+            tracing::error!(error = %other, "Stalwart management request failed");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "stalwart_unavailable",
+                "The Stalwart mail engine could not be reached or returned an unexpected response.",
+            )
+        }
+    }
 }
 
 fn require_superadmin(admin: &VerifiedAdmin) -> Result<(), ApiError> {

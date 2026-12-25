@@ -4,9 +4,24 @@ export type Overview = {
 	version: string;
 	build_commit: string;
 	setup_completed: boolean;
+	stalwart_configured: boolean;
 	admin_count: number;
 	active_admin_count: number;
 	audit_event_count: number;
+};
+
+export type Domain = {
+	id: string;
+	name: string;
+	enabled: boolean;
+	description: string | null;
+	aliases: string[];
+	catch_all: string | null;
+	created_at: string | null;
+};
+
+export type DomainListResponse = {
+	items: Domain[];
 };
 
 export type AdminListItem = {
@@ -62,6 +77,17 @@ export function createAdmin(input: CreateAdminInput): Promise<AdminListItem> {
 	return apiRequest<AdminListItem>('/api/v1/admin/admins', {
 		method: 'POST',
 		body: input
+	});
+}
+
+export function fetchDomains(): Promise<DomainListResponse> {
+	return apiRequest<DomainListResponse>('/api/v1/admin/domains');
+}
+
+export function createDomain(name: string): Promise<Domain> {
+	return apiRequest<Domain>('/api/v1/admin/domains', {
+		method: 'POST',
+		body: { name }
 	});
 }
 

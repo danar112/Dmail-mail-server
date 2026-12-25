@@ -7,6 +7,7 @@ mod db;
 mod error;
 mod password;
 mod setup;
+pub mod stalwart;
 pub mod totp;
 
 use std::{path::PathBuf, sync::Arc};
@@ -26,6 +27,7 @@ use tower_http::{
 
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
+use stalwart::StalwartClient;
 
 /// Short service name used in health and metadata responses.
 pub const SERVICE_NAME: &str = "dmail";
@@ -48,6 +50,7 @@ pub struct AppState {
     pub(crate) setup_token: Option<Arc<str>>,
     pub(crate) master_key: Arc<MasterKey>,
     pub(crate) cookie_secure: bool,
+    pub(crate) stalwart: Option<StalwartClient>,
 }
 
 impl AppState {
@@ -62,7 +65,15 @@ impl AppState {
             setup_token: setup_token.map(Arc::from),
             master_key: Arc::new(master_key),
             cookie_secure,
+            stalwart: None,
         }
+    }
+
+    /// Attach a Stalwart management client for domain and mailbox operations.
+    #[must_use]
+    pub fn with_stalwart(mut self, stalwart: Option<StalwartClient>) -> Self {
+        self.stalwart = stalwart;
+        self
     }
 }
 
@@ -136,7 +147,11 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/admin/admins",
             get(admin::list_admins).post(admin::create_admin),
         )
-        .route("/admin/audit-logs", get(admin::audit_logs));
+        .route("/admin/audit-logs", get(admin::audit_logs))
+        .route(
+            "/admin/domains",
+            get(admin::list_domains).post(admin::create_domain),
+        );
 
     let api = Router::new()
         .nest("/v1", api_v1)

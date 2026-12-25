@@ -1,6 +1,8 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use dmail_server::{AppState, MasterKey, SERVICE_NAME, VERSION, app, connect_database};
+use dmail_server::{
+    AppState, MasterKey, SERVICE_NAME, VERSION, app, connect_database, stalwart::StalwartClient,
+};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -24,8 +26,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let setup_token = read_setup_token()?;
     let master_key = read_master_key()?;
     let cookie_secure = read_cookie_secure()?;
+    let stalwart = read_stalwart_client()?;
+    if stalwart.is_some() {
+        tracing::info!("Stalwart management integration configured");
+    }
     let pool = connect_database(&database_path).await?;
-    let state = AppState::new(pool.clone(), setup_token, master_key, cookie_secure);
+    let state =
+        AppState::new(pool.clone(), setup_token, master_key, cookie_secure).with_stalwart(stalwart);
 
     let web_dir = std::env::var_os("DMAIL_WEB_DIR").map(PathBuf::from);
     if let Some(dir) = &web_dir {
@@ -72,6 +79,25 @@ fn read_master_key() -> Result<MasterKey, Box<dyn std::error::Error>> {
         "DMAIL_MASTER_KEY is required (64 hex characters; generate one with `openssl rand -hex 32`)"
     })?;
     MasterKey::from_hex(&value).map_err(|error| format!("invalid DMAIL_MASTER_KEY: {error}").into())
+}
+
+fn read_stalwart_client() -> Result<Option<StalwartClient>, Box<dyn std::error::Error>> {
+    let url = std::env::var("DMAIL_STALWART_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let token = std::env::var("DMAIL_STALWART_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+
+    match (url, token) {
+        (None, None) => Ok(None),
+        (Some(url), Some(token)) => StalwartClient::new(&url, &token)
+            .map(Some)
+            .map_err(|error| format!("invalid Stalwart configuration: {error}").into()),
+        _ => Err("DMAIL_STALWART_URL and DMAIL_STALWART_TOKEN must be configured together".into()),
+    }
 }
 
 fn read_cookie_secure() -> Result<bool, Box<dyn std::error::Error>> {
