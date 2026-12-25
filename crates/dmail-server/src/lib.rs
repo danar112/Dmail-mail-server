@@ -1,9 +1,12 @@
 //! HTTP application for Dmail Mail Server.
 
+mod auth;
+pub mod crypto;
 mod db;
 mod error;
 mod password;
 mod setup;
+pub mod totp;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -20,6 +23,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
 
 /// Short service name used in health and metadata responses.
@@ -41,13 +45,22 @@ const API_BODY_LIMIT_BYTES: usize = 16 * 1024;
 pub struct AppState {
     pub(crate) db: SqlitePool,
     pub(crate) setup_token: Option<Arc<str>>,
+    pub(crate) master_key: Arc<MasterKey>,
+    pub(crate) cookie_secure: bool,
 }
 
 impl AppState {
-    pub fn new(db: SqlitePool, setup_token: Option<String>) -> Self {
+    pub fn new(
+        db: SqlitePool,
+        setup_token: Option<String>,
+        master_key: MasterKey,
+        cookie_secure: bool,
+    ) -> Self {
         Self {
             db,
             setup_token: setup_token.map(Arc::from),
+            master_key: Arc::new(master_key),
+            cookie_secure,
         }
     }
 }
@@ -109,7 +122,14 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
     let api_v1 = Router::new()
         .route("/meta", get(meta))
         .route("/setup/status", get(setup::status))
-        .route("/setup", post(setup::complete));
+        .route("/setup", post(setup::complete))
+        .route("/auth/login", post(auth::login))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/logout-all", post(auth::logout_all))
+        .route("/auth/session", get(auth::session_info))
+        .route("/auth/totp/setup", post(auth::totp_setup))
+        .route("/auth/totp/enable", post(auth::totp_enable))
+        .route("/auth/totp/verify", post(auth::totp_verify));
 
     let api = Router::new()
         .nest("/v1", api_v1)

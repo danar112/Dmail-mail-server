@@ -8,15 +8,19 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use dmail_server::{AppState, SERVICE_NAME, VERSION, app, connect_in_memory_database};
+use dmail_server::{AppState, MasterKey, SERVICE_NAME, VERSION, app, connect_in_memory_database};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
+
+fn test_master_key() -> MasterKey {
+    MasterKey::from_hex(&"11".repeat(32)).expect("test master key should be valid")
+}
 
 async fn test_app(web_dir: Option<PathBuf>) -> Router {
     let db = connect_in_memory_database()
         .await
         .expect("in-memory database should initialize");
-    app(AppState::new(db, None), web_dir)
+    app(AppState::new(db, None, test_master_key(), true), web_dir)
 }
 
 async fn get_json(router: Router, path: &str) -> (StatusCode, serde_json::Value) {

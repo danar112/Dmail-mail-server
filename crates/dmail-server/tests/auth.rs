@@ -1,0 +1,542 @@
+use std::collections::HashMap;
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use dmail_server::{AppState, MasterKey, app, connect_in_memory_database, totp};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use tower::ServiceExt;
+
+const SETUP_TOKEN: &str = "test-setup-token-0123456789abcdef";
+const MASTER_KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+const ADMIN_EMAIL: &str = "admin@example.com";
+const ADMIN_PASSWORD: &str = "correct horse battery staple";
+
+#[derive(Debug)]
+struct TestResponse {
+    status: StatusCode,
+    json: Value,
+    set_cookies: Vec<String>,
+}
+
+struct TestApp {
+    router: Router,
+    db: SqlitePool,
+    cookies: HashMap<String, String>,
+}
+
+impl TestApp {
+    async fn new() -> Self {
+        let db = connect_in_memory_database()
+            .await
+            .expect("in-memory database should initialize");
+        let master_key = MasterKey::from_hex(MASTER_KEY_HEX).expect("test master key should parse");
+        let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true);
+        Self {
+            router: app(state, None),
+            db,
+            cookies: HashMap::new(),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> TestResponse {
+        let mut builder = Request::builder().method(method).uri(path);
+
+        if !self.cookies.is_empty() {
+            let cookie_header = self
+                .cookies
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            builder = builder.header(header::COOKIE, cookie_header);
+        }
+
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+
+        let request_body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+
+        let response = self
+            .router
+            .clone()
+            .oneshot(builder.body(request_body).expect("request should build"))
+            .await
+            .expect("router should respond");
+
+        let status = response.status();
+        let set_cookies = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+
+        for cookie in &set_cookies {
+            let Some((name, value)) = cookie
+                .split(';')
+                .next()
+                .and_then(|pair| pair.split_once('='))
+            else {
+                continue;
+            };
+            if value.is_empty() || cookie.to_ascii_lowercase().contains("max-age=0") {
+                self.cookies.remove(name);
+            } else {
+                self.cookies.insert(name.to_owned(), value.to_owned());
+            }
+        }
+
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body should be readable")
+            .to_bytes();
+        let json = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                panic!(
+                    "response should be JSON, got: {}",
+                    String::from_utf8_lossy(&bytes)
+                )
+            })
+        };
+
+        TestResponse {
+            status,
+            json,
+            set_cookies,
+        }
+    }
+
+    async fn send_csrf(&mut self, method: Method, path: &str, body: Option<Value>) -> TestResponse {
+        let csrf = self.cookies.get("dmail_csrf").cloned().unwrap_or_default();
+        self.send(method, path, body, &[("x-csrf-token", csrf.as_str())])
+            .await
+    }
+
+    async fn setup_admin(&mut self) {
+        let response = self
+            .send(
+                Method::POST,
+                "/api/v1/setup",
+                Some(json!({
+                    "name": "Danar Mubarak",
+                    "email": ADMIN_EMAIL,
+                    "password": ADMIN_PASSWORD
+                })),
+                &[("x-dmail-setup-token", SETUP_TOKEN)],
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::CREATED);
+    }
+
+    async fn login(&mut self, password: &str) -> TestResponse {
+        self.send(
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({
+                "email": ADMIN_EMAIL,
+                "password": password
+            })),
+            &[],
+        )
+        .await
+    }
+
+    async fn login_ok(&mut self) {
+        let response = self.login(ADMIN_PASSWORD).await;
+        assert_eq!(response.status, StatusCode::OK);
+    }
+
+    async fn session(&mut self) -> TestResponse {
+        self.send(Method::GET, "/api/v1/auth/session", None, &[])
+            .await
+    }
+}
+
+async fn complete_totp_enrollment(app: &mut TestApp) -> (Vec<u8>, Vec<String>) {
+    let setup = app
+        .send_csrf(Method::POST, "/api/v1/auth/totp/setup", None)
+        .await;
+    assert_eq!(setup.status, StatusCode::OK);
+    let secret = setup.json["secret"]
+        .as_str()
+        .expect("setup should return a secret")
+        .to_owned();
+    let secret_bytes = totp::decode_base32(&secret).expect("secret should decode");
+
+    let now = totp::current_unix_time().expect("clock should work");
+    let code = totp::code_at(&secret_bytes, now).expect("code should compute");
+    let enabled = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/enable",
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK, "{:?}", enabled.json);
+    let codes = enabled.json["recovery_codes"]
+        .as_array()
+        .expect("enable should return recovery codes")
+        .iter()
+        .map(|value| value.as_str().expect("code should be a string").to_owned())
+        .collect();
+
+    (secret_bytes, codes)
+}
+
+#[tokio::test]
+async fn login_starts_partial_session_and_sets_secure_cookies() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+
+    let wrong = app.login("wrong password that is long").await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.json["code"], "invalid_credentials");
+    assert!(wrong.set_cookies.is_empty());
+
+    let login = app.login(ADMIN_PASSWORD).await;
+    assert_eq!(login.status, StatusCode::OK);
+    assert_eq!(login.json["next"], "totp_setup");
+    assert_eq!(login.json["admin"]["email"], ADMIN_EMAIL);
+
+    let session_cookie = login
+        .set_cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("dmail_session="))
+        .expect("session cookie should be set");
+    assert!(session_cookie.contains("HttpOnly"));
+    assert!(session_cookie.contains("Secure"));
+    assert!(session_cookie.contains("SameSite=Lax"));
+    assert!(session_cookie.contains("Path=/"));
+
+    let csrf_cookie = login
+        .set_cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("dmail_csrf="))
+        .expect("CSRF cookie should be set");
+    assert!(!csrf_cookie.contains("HttpOnly"));
+    assert!(csrf_cookie.contains("Secure"));
+
+    let session = app.session().await;
+    assert_eq!(session.status, StatusCode::OK);
+    assert_eq!(session.json["authenticated"], true);
+    assert_eq!(session.json["verified"], false);
+    assert_eq!(session.json["next"], "totp_setup");
+    assert_eq!(session.json["admin"]["email"], ADMIN_EMAIL);
+}
+
+#[tokio::test]
+async fn totp_enrollment_completes_login_and_prevents_code_replay() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+
+    let unauthenticated = app
+        .send(Method::POST, "/api/v1/auth/totp/setup", None, &[])
+        .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthenticated.json["code"], "not_authenticated");
+
+    app.login_ok().await;
+
+    let missing_csrf = app
+        .send(Method::POST, "/api/v1/auth/totp/setup", None, &[])
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let setup = app
+        .send_csrf(Method::POST, "/api/v1/auth/totp/setup", None)
+        .await;
+    assert_eq!(setup.status, StatusCode::OK);
+    let secret = setup.json["secret"]
+        .as_str()
+        .expect("setup should return secret")
+        .to_owned();
+    let otpauth_uri = setup.json["otpauth_uri"]
+        .as_str()
+        .expect("setup should return otpauth URI");
+    assert!(otpauth_uri.starts_with("otpauth://totp/Dmail%3Aadmin%40example.com?"));
+    let secret_bytes = totp::decode_base32(&secret).expect("secret should decode");
+
+    let stored_secret: String =
+        sqlx::query_scalar("SELECT totp_secret FROM admins WHERE email = ?")
+            .bind(ADMIN_EMAIL)
+            .fetch_one(&app.db)
+            .await
+            .expect("TOTP secret should be stored");
+    assert!(stored_secret.starts_with("v1:"));
+    assert!(!stored_secret.contains(&secret));
+
+    let now = totp::current_unix_time().expect("clock should work");
+    let code = totp::code_at(&secret_bytes, now).expect("code should compute");
+    let wrong_code = if code == "000000" { "000001" } else { "000000" };
+
+    let rejected = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/enable",
+            Some(json!({ "code": wrong_code })),
+        )
+        .await;
+    assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(rejected.json["code"], "invalid_code");
+
+    let enabled = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/enable",
+            Some(json!({ "code": code })),
+        )
+        .await;
+    assert_eq!(enabled.status, StatusCode::OK);
+    let recovery_codes = enabled.json["recovery_codes"]
+        .as_array()
+        .expect("enable should return recovery codes");
+    assert_eq!(recovery_codes.len(), 10);
+    let unique_codes: std::collections::HashSet<_> = recovery_codes.iter().collect();
+    assert_eq!(unique_codes.len(), 10);
+    assert!(
+        recovery_codes
+            .iter()
+            .all(|code| code.as_str().is_some_and(|code| code.len() == 19))
+    );
+
+    let session = app.session().await;
+    assert_eq!(session.json["verified"], true);
+    assert_eq!(session.json["next"], Value::Null);
+
+    let stored_recovery_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_codes")
+        .fetch_one(&app.db)
+        .await
+        .expect("recovery code count should be readable");
+    assert_eq!(stored_recovery_count, 10);
+
+    let audit_actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_logs ORDER BY id")
+            .fetch_all(&app.db)
+            .await
+            .expect("audit actions should be readable");
+    assert!(audit_actions.contains(&"auth.totp_enabled".to_owned()));
+    assert!(audit_actions.contains(&"auth.login_succeeded".to_owned()));
+
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    assert_eq!(app.session().await.json["authenticated"], false);
+
+    let login = app.login(ADMIN_PASSWORD).await;
+    assert_eq!(login.status, StatusCode::OK);
+    assert_eq!(login.json["next"], "totp_verify");
+    assert_eq!(app.session().await.json["verified"], false);
+
+    let now = totp::current_unix_time().expect("clock should work");
+    let next_code = totp::code_at(&secret_bytes, now + 30).expect("code should compute");
+    let verified = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            Some(json!({ "code": next_code })),
+        )
+        .await;
+    assert_eq!(verified.status, StatusCode::OK, "{:?}", verified.json);
+    assert_eq!(verified.json["admin"]["email"], ADMIN_EMAIL);
+    assert_eq!(app.session().await.json["verified"], true);
+
+    // A second login must not accept the same TOTP code again.
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    app.login_ok().await;
+    let replay = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            Some(json!({ "code": next_code })),
+        )
+        .await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(replay.json["code"], "invalid_code");
+}
+
+#[tokio::test]
+async fn recovery_codes_are_single_use() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    let (_, recovery_codes) = complete_totp_enrollment(&mut app).await;
+
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+
+    app.login_ok().await;
+    assert_eq!(app.session().await.json["next"], "totp_verify");
+
+    let first_use = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            Some(json!({ "code": recovery_codes[0] })),
+        )
+        .await;
+    assert_eq!(first_use.status, StatusCode::OK, "{:?}", first_use.json);
+    assert_eq!(app.session().await.json["verified"], true);
+
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    app.login_ok().await;
+
+    let reused = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            Some(json!({ "code": recovery_codes[0] })),
+        )
+        .await;
+    assert_eq!(reused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reused.json["code"], "invalid_code");
+
+    let second_use = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/auth/totp/verify",
+            Some(json!({ "code": recovery_codes[1] })),
+        )
+        .await;
+    assert_eq!(second_use.status, StatusCode::OK, "{:?}", second_use.json);
+}
+
+#[tokio::test]
+async fn logout_requires_csrf_and_revokes_session() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+
+    let missing_csrf = app
+        .send(Method::POST, "/api/v1/auth/logout", None, &[])
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(app.session().await.json["authenticated"], true);
+
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    assert_eq!(app.session().await.json["authenticated"], false);
+
+    let revoked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM admin_sessions WHERE revoked_at IS NOT NULL")
+            .fetch_one(&app.db)
+            .await
+            .expect("session count should be readable");
+    assert_eq!(revoked, 1);
+}
+
+#[tokio::test]
+async fn logout_all_revokes_other_sessions() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    let first_session_cookies = app.cookies.clone();
+
+    app.login_ok().await;
+    let logout_all = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout-all", None)
+        .await;
+    assert_eq!(logout_all.status, StatusCode::NO_CONTENT);
+
+    app.cookies = first_session_cookies;
+    assert_eq!(app.session().await.json["authenticated"], false);
+
+    let active_sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM admin_sessions WHERE revoked_at IS NULL")
+            .fetch_one(&app.db)
+            .await
+            .expect("session count should be readable");
+    assert_eq!(active_sessions, 0);
+}
+
+#[tokio::test]
+async fn failed_logins_are_rate_limited_and_lock_the_account() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+
+    for attempt in 1..=5 {
+        let response = app.login("definitely the wrong password").await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}"
+        );
+    }
+
+    let (attempts, locked): (i64, i64) = sqlx::query_as(
+        "SELECT failed_login_attempts,
+                (locked_until IS NOT NULL AND locked_until > strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         FROM admins WHERE email = ?",
+    )
+    .bind(ADMIN_EMAIL)
+    .fetch_one(&app.db)
+    .await
+    .expect("admin lock state should be readable");
+    assert_eq!(attempts, 5);
+    assert_eq!(locked, 1);
+
+    let locked_response = app.login(ADMIN_PASSWORD).await;
+    assert_eq!(locked_response.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(locked_response.json["code"], "too_many_attempts");
+}
+
+#[tokio::test]
+async fn idle_and_expired_sessions_are_rejected() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    assert_eq!(app.session().await.json["authenticated"], true);
+
+    sqlx::query(
+        "UPDATE admin_sessions
+         SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-31 minutes')",
+    )
+    .execute(&app.db)
+    .await
+    .expect("session should update");
+    assert_eq!(app.session().await.json["authenticated"], false);
+
+    app.login_ok().await;
+    sqlx::query(
+        "UPDATE admin_sessions
+         SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minute')",
+    )
+    .execute(&app.db)
+    .await
+    .expect("session should update");
+    assert_eq!(app.session().await.json["authenticated"], false);
+}

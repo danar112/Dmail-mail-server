@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use dmail_server::{AppState, SERVICE_NAME, VERSION, app, connect_database};
+use dmail_server::{AppState, MasterKey, SERVICE_NAME, VERSION, app, connect_database};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
@@ -22,8 +22,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_DATABASE_PATH));
     let setup_token = read_setup_token()?;
+    let master_key = read_master_key()?;
+    let cookie_secure = read_cookie_secure()?;
     let pool = connect_database(&database_path).await?;
-    let state = AppState::new(pool.clone(), setup_token);
+    let state = AppState::new(pool.clone(), setup_token, master_key, cookie_secure);
 
     let web_dir = std::env::var_os("DMAIL_WEB_DIR").map(PathBuf::from);
     if let Some(dir) = &web_dir {
@@ -62,6 +64,22 @@ fn read_setup_token() -> Result<Option<String>, Box<dyn std::error::Error>> {
         }
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(error.into()),
+    }
+}
+
+fn read_master_key() -> Result<MasterKey, Box<dyn std::error::Error>> {
+    let value = std::env::var("DMAIL_MASTER_KEY").map_err(|_| {
+        "DMAIL_MASTER_KEY is required (64 hex characters; generate one with `openssl rand -hex 32`)"
+    })?;
+    MasterKey::from_hex(&value).map_err(|error| format!("invalid DMAIL_MASTER_KEY: {error}").into())
+}
+
+fn read_cookie_secure() -> Result<bool, Box<dyn std::error::Error>> {
+    match std::env::var("DMAIL_COOKIE_SECURE") {
+        Err(std::env::VarError::NotPresent) => Ok(true),
+        Ok(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Ok(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+        _ => Err("DMAIL_COOKIE_SECURE must be `true` or `false`".into()),
     }
 }
 

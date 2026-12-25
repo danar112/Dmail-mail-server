@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use dmail_server::{AppState, app, connect_in_memory_database};
+use dmail_server::{AppState, MasterKey, app, connect_in_memory_database};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -16,7 +16,9 @@ async fn setup_test_app(token: Option<&str>) -> (Router, SqlitePool) {
     let db = connect_in_memory_database()
         .await
         .expect("in-memory database should initialize");
-    let state = AppState::new(db.clone(), token.map(str::to_owned));
+    let master_key =
+        MasterKey::from_hex(&"22".repeat(32)).expect("test master key should be valid");
+    let state = AppState::new(db.clone(), token.map(str::to_owned), master_key, true);
     (app(state, None), db)
 }
 

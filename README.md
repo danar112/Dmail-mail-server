@@ -86,10 +86,15 @@ For contributors, the Rust server and the SvelteKit web client can be built and 
 
 ```bash
 # Rust API tests
-cargo test --workspace
+cargo test --workspace --all-targets --locked
 
 # Build the static web client
 cd apps/web && npm ci && npm run check && npm run build && cd ../..
+
+# Local development secrets (generate your own; never commit them)
+export DMAIL_MASTER_KEY="$(openssl rand -hex 32)"   # 64 hex chars; keep the same value across restarts
+export DMAIL_SETUP_TOKEN="$(openssl rand -hex 24)"  # required until the first admin exists
+export DMAIL_COOKIE_SECURE=false                    # local HTTP only; HTTPS deployments must keep this true
 
 # Serve the API and the built web client together
 DMAIL_WEB_DIR=apps/web/build cargo run -p dmail-server
@@ -98,7 +103,18 @@ DMAIL_WEB_DIR=apps/web/build cargo run -p dmail-server
 
 The web client uses `/healthz` and `/api` on the same origin. During frontend development, `npm run dev` proxies those paths to the Rust server on `127.0.0.1:8080`.
 
-The server stores panel data in SQLite at `data/dmail.db` by default (`DMAIL_DATABASE_PATH` overrides it) and runs migrations on startup. First-run admin setup is exposed at `/api/v1/setup` and requires `DMAIL_SETUP_TOKEN` (at least 16 characters) in the `X-Dmail-Setup-Token` header; generate your own token, for example with `openssl rand -hex 24`. Once the first superadmin is created, setup closes permanently.
+The server stores panel data in SQLite at `data/dmail.db` by default (`DMAIL_DATABASE_PATH` overrides it) and runs migrations on startup. `DMAIL_MASTER_KEY` is required and encrypts secrets at rest, including TOTP secrets; changing it makes existing encrypted secrets unreadable. `DMAIL_COOKIE_SECURE` defaults to `true` and should only be set to `false` for local HTTP development.
+
+First-run admin setup is exposed at `/api/v1/setup` and requires `DMAIL_SETUP_TOKEN` (at least 16 characters) in the `X-Dmail-Setup-Token` header. Once the first superadmin is created, setup closes permanently.
+
+Admin authentication endpoints live under `/api/v1/auth`:
+
+- `POST /login` with email and password returns a partial session and `next`: `totp_setup` for a new account or `totp_verify` for an existing TOTP account.
+- `POST /totp/setup`, `POST /totp/enable`, and `POST /totp/verify` enroll and verify TOTP. Enabling returns ten single-use recovery codes once.
+- `GET /session` reports the current session; `POST /logout` and `POST /logout-all` revoke sessions.
+- Authenticated state-changing requests must send the `dmail_csrf` cookie value in the `X-CSRF-Token` header. Sessions are valid for at most 12 hours and expire after 30 minutes of inactivity.
+
+The login, TOTP, and recovery-code endpoints are API-complete; the corresponding setup and login screens will be wired into the web client next.
 
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 
