@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add the first-run setup API (`GET /api/v1/setup/status`, `POST /api/v1/setup`) with one-time setup-token enforcement, Argon2id password hashing, atomic setup completion, an audit entry, and integration tests.
 - Add admin authentication under `/api/v1/auth`: password login, mandatory TOTP enrollment/verification with replay protection, encrypted TOTP secrets, single-use hashed recovery codes, 12-hour sessions with a 30-minute idle timeout, hashed session tokens, `HttpOnly`/`Secure`/`SameSite` cookies, double-submit CSRF protection, account lockout after repeated failures, single-session and all-session logout, and audit logging.
 - Add required `DMAIL_MASTER_KEY` configuration and `DMAIL_COOKIE_SECURE` for local HTTP development.
+- Add web client screens for first-run setup (`/setup`), password sign-in (`/login`), TOTP enrollment and verification (`/login/totp`) with QR code and recovery-code handoff, and an authenticated admin landing page (`/admin`) with sign-out and sign-out-all actions.
+- Add a shared browser API helper with JSON error handling, same-origin credentials, and automatic `X-CSRF-Token` header support, plus a landing-page sign-in link.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

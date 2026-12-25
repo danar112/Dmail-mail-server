@@ -133,12 +133,20 @@
 			<span class="text-xl font-bold tracking-tight">Dmail</span>
 		</a>
 
-		<span
-			class="inline-flex items-center gap-2 rounded-full border border-amber-300/70 bg-amber-50 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-200"
-		>
-			<span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
-			Pre-alpha
-		</span>
+		<div class="flex items-center gap-3">
+			<a
+				href="/login"
+				class="rounded-xl border border-slate-300 bg-white/70 px-4 py-2 text-sm font-semibold text-slate-800 transition hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-100 dark:hover:bg-slate-900"
+			>
+				Sign in
+			</a>
+			<span
+				class="hidden items-center gap-2 rounded-full border border-amber-300/70 bg-amber-50 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800 sm:inline-flex dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-200"
+			>
+				<span class="h-1.5 w-1.5 rounded-full bg-amber-500"></span>
+				Pre-alpha
+			</span>
+		</div>
 	</header>
 
 	<main>
