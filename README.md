@@ -98,6 +98,8 @@ DMAIL_WEB_DIR=apps/web/build cargo run -p dmail-server
 
 The web client uses `/healthz` and `/api` on the same origin. During frontend development, `npm run dev` proxies those paths to the Rust server on `127.0.0.1:8080`.
 
+The server stores panel data in SQLite at `data/dmail.db` by default (`DMAIL_DATABASE_PATH` overrides it) and runs migrations on startup. First-run admin setup is exposed at `/api/v1/setup` and requires `DMAIL_SETUP_TOKEN` (at least 16 characters) in the `X-Dmail-Setup-Token` header; generate your own token, for example with `openssl rand -hex 24`. Once the first superadmin is created, setup closes permanently.
+
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 
 ## Versioning and changelog

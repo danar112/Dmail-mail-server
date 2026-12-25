@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add this English changelog and the changelog policy.
 - Add the initial Rust/Axum server foundation with `/healthz` and `/api/v1/meta` endpoints, SPA static-file serving via `DMAIL_WEB_DIR`, and HTTP tests.
 - Add the initial SvelteKit, TypeScript, and Tailwind CSS web client with a Dmail landing page, live control-plane status, and static SPA build output.
+- Add SQLite persistence with embedded migrations for panel state, admins, and audit logs.
+- Add the first-run setup API (`GET /api/v1/setup/status`, `POST /api/v1/setup`) with one-time setup-token enforcement, Argon2id password hashing, atomic setup completion, an audit entry, and integration tests.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

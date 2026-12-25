@@ -1,13 +1,26 @@
 //! HTTP application for Dmail Mail Server.
 
-use std::path::{Path, PathBuf};
+mod db;
+mod error;
+mod password;
+mod setup;
 
-use axum::{Json, Router, http::StatusCode, routing::get};
+use std::{path::PathBuf, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::DefaultBodyLimit,
+    http::StatusCode,
+    routing::{get, post},
+};
 use serde::Serialize;
+use sqlx::SqlitePool;
 use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
+
+pub use db::{connect_database, connect_in_memory_database};
 
 /// Short service name used in health and metadata responses.
 pub const SERVICE_NAME: &str = "dmail";
@@ -20,6 +33,24 @@ pub const BUILD_COMMIT: &str = match option_env!("DMAIL_BUILD_COMMIT") {
     Some(commit) => commit,
     None => "dev",
 };
+
+const API_BODY_LIMIT_BYTES: usize = 16 * 1024;
+
+/// Shared application state.
+#[derive(Clone)]
+pub struct AppState {
+    pub(crate) db: SqlitePool,
+    pub(crate) setup_token: Option<Arc<str>>,
+}
+
+impl AppState {
+    pub fn new(db: SqlitePool, setup_token: Option<String>) -> Self {
+        Self {
+            db,
+            setup_token: setup_token.map(Arc::from),
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -69,22 +100,20 @@ async fn api_not_found() -> (StatusCode, Json<ErrorResponse>) {
     )
 }
 
-/// Build the Dmail HTTP router without serving the web client.
-pub fn app() -> Router {
-    router(None)
-}
-
-/// Build the Dmail HTTP router and serve the built SvelteKit client from `web_dir`.
+/// Build the Dmail HTTP router.
 ///
-/// `/` serves `index.html`. Unknown non-API routes fall back to `200.html` so the
-/// client-side router can handle them.
-pub fn app_with_web_dir(web_dir: impl AsRef<Path>) -> Router {
-    router(Some(web_dir.as_ref().to_path_buf()))
-}
+/// When `web_dir` is provided, the built SvelteKit client is served from that
+/// directory. `/` serves `index.html`; unknown non-API routes fall back to
+/// `200.html` so the client-side router can handle them.
+pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
+    let api_v1 = Router::new()
+        .route("/meta", get(meta))
+        .route("/setup/status", get(setup::status))
+        .route("/setup", post(setup::complete));
 
-fn router(web_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
-        .route("/v1/meta", get(meta))
+        .nest("/v1", api_v1)
+        .layer(DefaultBodyLimit::max(API_BODY_LIMIT_BYTES))
         .fallback(api_not_found);
 
     let mut router = Router::new()
@@ -102,5 +131,5 @@ fn router(web_dir: Option<PathBuf>) -> Router {
         router = router.fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(fallback)));
     }
 
-    router.layer(TraceLayer::new_for_http())
+    router.layer(TraceLayer::new_for_http()).with_state(state)
 }

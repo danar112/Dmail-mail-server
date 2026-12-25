@@ -1,10 +1,12 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::PathBuf};
 
-use dmail_server::{SERVICE_NAME, VERSION, app, app_with_web_dir};
+use dmail_server::{AppState, SERVICE_NAME, VERSION, app, connect_database};
 use tokio::{net::TcpListener, signal};
 use tracing_subscriber::EnvFilter;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
+const DEFAULT_DATABASE_PATH: &str = "data/dmail.db";
+const MIN_SETUP_TOKEN_LENGTH: usize = 16;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,23 +18,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()
         .map_err(|error| format!("invalid DMAIL_BIND_ADDR `{bind_addr}`: {error}"))?;
 
-    let listener = TcpListener::bind(addr).await?;
-    let web_dir = std::env::var_os("DMAIL_WEB_DIR").map(std::path::PathBuf::from);
-    let router = match web_dir {
-        Some(dir) => {
-            tracing::info!(path = %dir.display(), "serving web client from directory");
-            app_with_web_dir(dir)
-        }
-        None => app(),
-    };
+    let database_path = std::env::var("DMAIL_DATABASE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_DATABASE_PATH));
+    let setup_token = read_setup_token()?;
+    let pool = connect_database(&database_path).await?;
+    let state = AppState::new(pool.clone(), setup_token);
 
-    tracing::info!(service = SERVICE_NAME, version = VERSION, %addr, "listening");
+    let web_dir = std::env::var_os("DMAIL_WEB_DIR").map(PathBuf::from);
+    if let Some(dir) = &web_dir {
+        tracing::info!(path = %dir.display(), "serving web client from directory");
+    }
+    let router = app(state, web_dir);
+
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!(
+        service = SERVICE_NAME,
+        version = VERSION,
+        %addr,
+        database = %database_path.display(),
+        "listening"
+    );
 
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    pool.close().await;
     Ok(())
+}
+
+fn read_setup_token() -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match std::env::var("DMAIL_SETUP_TOKEN") {
+        Ok(value) => {
+            let token = value.trim().to_owned();
+            if token.chars().count() < MIN_SETUP_TOKEN_LENGTH {
+                return Err(format!(
+                    "DMAIL_SETUP_TOKEN must be at least {MIN_SETUP_TOKEN_LENGTH} characters"
+                )
+                .into());
+            }
+            Ok(Some(token))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn init_tracing() {

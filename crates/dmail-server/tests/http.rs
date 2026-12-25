@@ -4,15 +4,23 @@ use std::{
 };
 
 use axum::{
+    Router,
     body::Body,
     http::{Request, StatusCode},
 };
-use dmail_server::{SERVICE_NAME, VERSION, app, app_with_web_dir};
+use dmail_server::{AppState, SERVICE_NAME, VERSION, app, connect_in_memory_database};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-async fn get_json(path: &str) -> (StatusCode, serde_json::Value) {
-    let response = app()
+async fn test_app(web_dir: Option<PathBuf>) -> Router {
+    let db = connect_in_memory_database()
+        .await
+        .expect("in-memory database should initialize");
+    app(AppState::new(db, None), web_dir)
+}
+
+async fn get_json(router: Router, path: &str) -> (StatusCode, serde_json::Value) {
+    let response = router
         .oneshot(
             Request::builder()
                 .uri(path)
@@ -34,9 +42,31 @@ async fn get_json(path: &str) -> (StatusCode, serde_json::Value) {
     (status, json)
 }
 
+async fn get_text(router: Router, path: &str) -> (StatusCode, String) {
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should respond");
+
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body should be readable")
+        .to_bytes();
+
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
 #[tokio::test]
 async fn healthz_returns_ok() {
-    let (status, json) = get_json("/healthz").await;
+    let (status, json) = get_json(test_app(None).await, "/healthz").await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["status"], "ok");
@@ -46,7 +76,7 @@ async fn healthz_returns_ok() {
 
 #[tokio::test]
 async fn meta_returns_service_information() {
-    let (status, json) = get_json("/api/v1/meta").await;
+    let (status, json) = get_json(test_app(None).await, "/api/v1/meta").await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["name"], "Dmail");
@@ -55,18 +85,18 @@ async fn meta_returns_service_information() {
 }
 
 #[tokio::test]
-async fn unknown_route_returns_not_found_without_web_client() {
-    let response = app()
-        .oneshot(
-            Request::builder()
-                .uri("/does-not-exist")
-                .body(Body::empty())
-                .expect("request should build"),
-        )
-        .await
-        .expect("router should respond");
+async fn unknown_api_route_returns_json_not_found() {
+    let (status, json) = get_json(test_app(None).await, "/api/v1/does-not-exist").await;
 
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json["code"], "not_found");
+}
+
+#[tokio::test]
+async fn unknown_route_returns_not_found_without_web_client() {
+    let (status, _) = get_text(test_app(None).await, "/does-not-exist").await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 struct TempWebDir {
@@ -104,46 +134,24 @@ impl Drop for TempWebDir {
     }
 }
 
-async fn get_with_router(router: axum::Router, path: &str) -> (StatusCode, String) {
-    let response = router
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .body(Body::empty())
-                .expect("request should build"),
-        )
-        .await
-        .expect("router should respond");
-
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("response body should be readable")
-        .to_bytes();
-
-    (status, String::from_utf8_lossy(&body).into_owned())
-}
-
 #[tokio::test]
 async fn web_client_serves_index_assets_and_spa_fallback() {
     let web = TempWebDir::new("spa");
+    let router = test_app(Some(web.path().to_path_buf())).await;
 
-    let (status, body) = get_with_router(app_with_web_dir(web.path()), "/").await;
+    let (status, body) = get_text(router.clone(), "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Dmail Test Index"));
 
-    let (status, body) = get_with_router(app_with_web_dir(web.path()), "/_app/app.js").await;
+    let (status, body) = get_text(router.clone(), "/_app/app.js").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("console.log('dmail')"));
 
-    let (status, body) = get_with_router(app_with_web_dir(web.path()), "/mail/inbox").await;
+    let (status, body) = get_text(router.clone(), "/mail/inbox").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Dmail Test Fallback"));
 
-    let (status, body) = get_with_router(app_with_web_dir(web.path()), "/api/unknown").await;
+    let (status, body) = get_json(router, "/api/unknown").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let json: serde_json::Value = serde_json::from_str(&body).expect("API 404 should be JSON");
-    assert_eq!(json["code"], "not_found");
+    assert_eq!(body["code"], "not_found");
 }

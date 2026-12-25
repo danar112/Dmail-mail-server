@@ -8,8 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+argon2 = "0.6.0"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+subtle = "2.6.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"

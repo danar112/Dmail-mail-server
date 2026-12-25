@@ -8,7 +8,8 @@ node_modules/
 /apps/web/.svelte-kit/
 /apps/web/static/build/
 
-# Local environment and secrets
+# Local runtime data, environment, and secrets
+/data/
 .env
 .env.*
 !.env.example
