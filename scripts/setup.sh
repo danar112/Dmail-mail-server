@@ -80,8 +80,8 @@ EOF
 }
 
 wait_for_stalwart_http() {
-  local attempt code=""
-  for attempt in $(seq 1 60); do
+  local code=""
+  for _ in $(seq 1 60); do
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$STALWART_HTTP_BASE/" || true)"
     if [[ -n "$code" && "$code" != "000" ]]; then
       return 0
@@ -130,7 +130,7 @@ stalwart_container="$(compose ps -q stalwart)"
 [[ -n "$stalwart_container" ]] || die "Stalwart container did not start."
 
 STALWART_HTTP_BASE="http://127.0.0.1:${STALWART_HTTP_PORT}"
-for attempt in $(seq 1 60); do
+for _ in $(seq 1 60); do
   running="$(docker inspect -f '{{.State.Running}}' "$stalwart_container" 2>/dev/null || echo false)"
   if [[ "$running" == "true" ]]; then
     break
@@ -246,7 +246,7 @@ compose up -d --build dmail
 
 dmail_container="$(compose ps -q dmail)"
 dmail_health="unknown"
-for attempt in $(seq 1 90); do
+for _ in $(seq 1 90); do
   dmail_health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$dmail_container" 2>/dev/null || echo unknown)"
   if [[ "$dmail_health" == "healthy" ]]; then
     break
