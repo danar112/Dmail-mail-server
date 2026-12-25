@@ -10,12 +10,14 @@ use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use crate::{
     AppState, BUILD_COMMIT, VERSION,
     auth::{AuditEntry, VerifiedAdmin, insert_audit, verify_csrf},
+    doctor::{DoctorContext, DoctorReport, run_doctor},
     error::ApiError,
     password::hash_password,
     setup::ValidatedAdmin,
     stalwart::{
-        Domain, Mailbox, MailboxChanges, NewMailbox, StalwartClient, StalwartError,
-        normalize_domain_name, normalize_mailbox_name,
+        Domain, Mailbox, MailboxChanges, MailingList, MailingListChanges, NewMailbox,
+        NewMailingList, StalwartClient, StalwartError, normalize_domain_name,
+        normalize_email_address, normalize_mailbox_name,
     },
 };
 
@@ -120,6 +122,37 @@ pub(crate) struct UpdateMailboxRequest {
     password: Option<String>,
     quota_mb: Option<u64>,
     active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateMailboxAliasRequest {
+    name: String,
+    domain_id: String,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateCatchAllRequest {
+    address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateMailingListRequest {
+    name: String,
+    domain_id: String,
+    description: Option<String>,
+    recipients: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateMailingListRequest {
+    description: Option<String>,
+    recipients: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MailingListResponse {
+    items: Vec<MailingList>,
 }
 
 pub(crate) async fn overview(
@@ -588,6 +621,363 @@ pub(crate) async fn delete_mailbox(
     tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox_id, "mailbox deleted in Stalwart");
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn create_mailbox_alias(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(mailbox_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<CreateMailboxAliasRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Mailbox>), ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let name = normalize_mailbox_name(&payload.name).map_err(ApiError::bad_request)?;
+    let domain_id = payload.domain_id.trim().to_owned();
+    if domain_id.is_empty() {
+        return Err(ApiError::bad_request("Choose a domain for the alias."));
+    }
+    let description = payload
+        .description
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(description) = &description
+        && description.chars().count() > MAX_MAILBOX_DESCRIPTION_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Description must be at most {MAX_MAILBOX_DESCRIPTION_LENGTH} characters."
+        )));
+    }
+
+    let client = require_stalwart(&state)?;
+    let mailbox = client
+        .add_mailbox_alias(&mailbox_id, &name, &domain_id, description.as_deref())
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata = json!({ "name": name, "domain_id": domain_id }).to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailbox.alias_created",
+            target_type: "mailbox",
+            target_id: &mailbox.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox.id, alias = %name, "mailbox alias added in Stalwart");
+
+    Ok((StatusCode::CREATED, Json(mailbox)))
+}
+
+pub(crate) async fn delete_mailbox_alias(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path((mailbox_id, alias_key)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Mailbox>, ApiError> {
+    verify_csrf(&headers)?;
+    let client = require_stalwart(&state)?;
+    let mailbox = client
+        .delete_mailbox_alias(&mailbox_id, &alias_key)
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailbox.alias_deleted",
+            target_type: "mailbox",
+            target_id: &mailbox.id,
+            result: "success",
+            metadata: None,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, mailbox_id = %mailbox.id, "mailbox alias removed in Stalwart");
+
+    Ok(Json(mailbox))
+}
+
+pub(crate) async fn update_domain_catch_all(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(domain_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateCatchAllRequest>, JsonRejection>,
+) -> Result<Json<Domain>, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let address = payload
+        .address
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| normalize_email_address(&value))
+        .transpose()
+        .map_err(ApiError::bad_request)?;
+
+    let client = require_stalwart(&state)?;
+    let domain = client
+        .set_domain_catch_all(&domain_id, address.as_deref())
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata = json!({ "address": address }).to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "domain.catch_all_updated",
+            target_type: "domain",
+            target_id: &domain.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, domain_id = %domain.id, catch_all = address.is_some(), "domain catch-all updated in Stalwart");
+
+    Ok(Json(domain))
+}
+
+pub(crate) async fn list_mailing_lists(
+    State(state): State<AppState>,
+    _admin: VerifiedAdmin,
+) -> Result<Json<MailingListResponse>, ApiError> {
+    let client = require_stalwart(&state)?;
+    let items = client
+        .list_mailing_lists()
+        .await
+        .map_err(map_stalwart_error)?;
+    Ok(Json(MailingListResponse { items }))
+}
+
+pub(crate) async fn create_mailing_list(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    headers: HeaderMap,
+    payload: Result<Json<CreateMailingListRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<MailingList>), ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let name = normalize_mailbox_name(&payload.name).map_err(ApiError::bad_request)?;
+    let domain_id = payload.domain_id.trim().to_owned();
+    if domain_id.is_empty() {
+        return Err(ApiError::bad_request(
+            "Choose a domain for the mailing list.",
+        ));
+    }
+    let description = normalize_optional_description(payload.description)?;
+    let recipients = normalize_recipients(payload.recipients)?;
+
+    let client = require_stalwart(&state)?;
+    let list = client
+        .create_mailing_list(NewMailingList {
+            name: &name,
+            domain_id: &domain_id,
+            description: description.as_deref(),
+            recipients: &recipients,
+        })
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata = json!({
+        "email": list.email,
+        "recipient_count": list.recipients.len()
+    })
+    .to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailing_list.created",
+            target_type: "mailing_list",
+            target_id: &list.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, list_id = %list.id, recipient_count = list.recipients.len(), "mailing list created in Stalwart");
+
+    Ok((StatusCode::CREATED, Json(list)))
+}
+
+pub(crate) async fn update_mailing_list(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(list_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateMailingListRequest>, JsonRejection>,
+) -> Result<Json<MailingList>, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+
+    if payload.description.is_none() && payload.recipients.is_none() {
+        return Err(ApiError::bad_request(
+            "Choose at least one mailing list setting to update.",
+        ));
+    }
+
+    let mut changed_fields = Vec::new();
+    let description = match payload.description {
+        Some(raw) => {
+            changed_fields.push("description");
+            normalize_optional_description(Some(raw))?
+        }
+        None => None,
+    };
+    let recipients = match payload.recipients {
+        Some(raw) => {
+            changed_fields.push("recipients");
+            Some(normalize_recipients(raw)?)
+        }
+        None => None,
+    };
+    let description_changed = changed_fields.contains(&"description");
+
+    let client = require_stalwart(&state)?;
+    let list = client
+        .update_mailing_list(
+            &list_id,
+            MailingListChanges {
+                description: description_changed.then_some(description.as_deref()),
+                recipients: recipients.as_deref(),
+            },
+        )
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let metadata =
+        json!({ "fields": changed_fields, "recipient_count": list.recipients.len() }).to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailing_list.updated",
+            target_type: "mailing_list",
+            target_id: &list.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, list_id = %list.id, fields = ?changed_fields, "mailing list updated in Stalwart");
+
+    Ok(Json(list))
+}
+
+pub(crate) async fn delete_mailing_list(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(list_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    verify_csrf(&headers)?;
+    let client = require_stalwart(&state)?;
+    client
+        .delete_mailing_list(&list_id)
+        .await
+        .map_err(map_stalwart_error)?;
+
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "mailing_list.deleted",
+            target_type: "mailing_list",
+            target_id: &list_id,
+            result: "success",
+            metadata: None,
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(actor = admin.admin_id, list_id = %list_id, "mailing list deleted in Stalwart");
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn normalize_optional_description(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let description = raw
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(description) = &description
+        && description.chars().count() > MAX_MAILBOX_DESCRIPTION_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Description must be at most {MAX_MAILBOX_DESCRIPTION_LENGTH} characters."
+        )));
+    }
+    Ok(description)
+}
+
+fn normalize_recipients(raw: Vec<String>) -> Result<Vec<String>, ApiError> {
+    const MAX_RECIPIENTS: usize = 100;
+    let mut recipients: Vec<String> = Vec::new();
+    for value in raw {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let address = normalize_email_address(&value).map_err(ApiError::bad_request)?;
+        if !recipients.contains(&address) {
+            recipients.push(address);
+        }
+    }
+    if recipients.is_empty() {
+        return Err(ApiError::bad_request(
+            "Add at least one recipient email address.",
+        ));
+    }
+    if recipients.len() > MAX_RECIPIENTS {
+        return Err(ApiError::bad_request(format!(
+            "A mailing list can have at most {MAX_RECIPIENTS} recipients."
+        )));
+    }
+    Ok(recipients)
+}
+
+pub(crate) async fn doctor(
+    State(state): State<AppState>,
+    _admin: VerifiedAdmin,
+) -> Json<DoctorReport> {
+    let context = DoctorContext {
+        db: Some(&state.db),
+        stalwart: state.stalwart.as_ref(),
+        settings: &state.doctor_settings,
+    };
+    Json(run_doctor(context).await)
 }
 
 fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {

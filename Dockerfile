@@ -18,13 +18,14 @@ RUN cargo build --release --locked -p dmail-server
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin dmail \
     && mkdir -p /app/web /data \
     && chown -R dmail:dmail /app /data
 
 COPY --from=server-builder /src/target/release/dmail-server /usr/local/bin/dmail-server
+COPY --from=server-builder /src/target/release/dmail /usr/local/bin/dmail
 COPY --from=web-builder /src/apps/web/build /app/web
 
 WORKDIR /app

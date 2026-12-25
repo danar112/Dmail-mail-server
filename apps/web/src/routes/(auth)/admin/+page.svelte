@@ -8,17 +8,29 @@
 		createAdmin,
 		createDomain,
 		createMailbox,
+		createMailboxAlias,
+		createMailingList,
 		deleteMailbox,
+		deleteMailboxAlias,
+		deleteMailingList,
 		fetchAdmins,
 		fetchAuditLogs,
+		fetchDoctor,
 		fetchDomains,
 		fetchMailboxes,
+		fetchMailingLists,
 		fetchOverview,
+		setDomainCatchAll,
 		updateMailbox,
+		updateMailingList,
 		type AdminListItem,
 		type AuditLogItem,
+		type DoctorCheck,
+		type DoctorReport,
 		type Domain,
 		type Mailbox,
+		type MailboxAlias,
+		type MailingList,
 		type Overview
 	} from '../../../lib/admin';
 
@@ -32,6 +44,10 @@
 	let domainFormError = $state('');
 	let domainFormSuccess = $state('');
 	let copiedDomainId = $state<string | null>(null);
+	let catchAllDrafts = $state<Record<string, string>>({});
+	let catchAllBusyId = $state<string | null>(null);
+	let domainActionError = $state('');
+	let domainActionSuccess = $state('');
 
 	let mailboxes = $state<Mailbox[]>([]);
 	let mailboxesError = $state('');
@@ -50,6 +66,33 @@
 	let mailboxActionError = $state('');
 	let mailboxActionSuccess = $state('');
 	let pendingDeleteId = $state<string | null>(null);
+	let aliasName = $state('');
+	let aliasDomainId = $state('');
+	let aliasDescription = $state('');
+	let aliasBusy = $state<'add' | string | null>(null);
+	let aliasError = $state('');
+	let aliasSuccess = $state('');
+
+	let mailingLists = $state<MailingList[]>([]);
+	let mailingListsError = $state('');
+	let newListName = $state('');
+	let newListDomainId = $state('');
+	let newListDescription = $state('');
+	let newListRecipients = $state('');
+	let creatingList = $state(false);
+	let listFormError = $state('');
+	let listFormSuccess = $state('');
+	let editingListId = $state<string | null>(null);
+	let editListDescription = $state('');
+	let editListRecipients = $state('');
+	let listActionBusy = $state<'update' | 'delete' | null>(null);
+	let listActionError = $state('');
+	let listActionSuccess = $state('');
+	let pendingDeleteListId = $state<string | null>(null);
+	let doctorReport = $state<DoctorReport | null>(null);
+	let doctorLoading = $state(false);
+	let doctorError = $state('');
+	let doctorCopied = $state(false);
 
 	let auditLogs = $state<AuditLogItem[]>([]);
 	let auditTotal = $state(0);
@@ -128,6 +171,9 @@
 				if (domains.length > 0 && !domains.some((domain) => domain.id === newMailboxDomainId)) {
 					newMailboxDomainId = domains[0].id;
 				}
+				if (domains.length > 0 && !domains.some((domain) => domain.id === newListDomainId)) {
+					newListDomainId = domains[0].id;
+				}
 
 				try {
 					mailboxes = (await fetchMailboxes()).items;
@@ -139,11 +185,24 @@
 					mailboxes = [];
 					mailboxesError = messageFor(error);
 				}
+
+				try {
+					mailingLists = (await fetchMailingLists()).items;
+					mailingListsError = '';
+					if (editingListId && !mailingLists.some((list) => list.id === editingListId)) {
+						editingListId = null;
+					}
+				} catch (error) {
+					mailingLists = [];
+					mailingListsError = messageFor(error);
+				}
 			} else {
 				domains = [];
 				domainsError = '';
 				mailboxes = [];
 				mailboxesError = '';
+				mailingLists = [];
+				mailingListsError = '';
 			}
 		} catch (error) {
 			actionError = messageFor(error);
@@ -211,6 +270,46 @@
 		}
 	}
 
+	async function saveCatchAll(event: SubmitEvent, domain: Domain) {
+		event.preventDefault();
+		domainActionError = '';
+		domainActionSuccess = '';
+		const address = (catchAllDrafts[domain.id] ?? '').trim();
+		if (!address) {
+			domainActionError = `Enter a catch-all address for ${domain.name} or use Clear.`;
+			return;
+		}
+		catchAllBusyId = domain.id;
+		try {
+			const updated = await setDomainCatchAll(domain.id, address);
+			catchAllDrafts[domain.id] = '';
+			domainActionSuccess = updated.catch_all
+				? `Catch-all for ${domain.name} is now ${updated.catch_all}.`
+				: `Catch-all for ${domain.name} was cleared.`;
+			await refreshDashboard();
+		} catch (error) {
+			domainActionError = messageFor(error);
+		} finally {
+			catchAllBusyId = null;
+		}
+	}
+
+	async function clearCatchAll(domain: Domain) {
+		domainActionError = '';
+		domainActionSuccess = '';
+		catchAllBusyId = domain.id;
+		try {
+			await setDomainCatchAll(domain.id, null);
+			catchAllDrafts[domain.id] = '';
+			domainActionSuccess = `Catch-all for ${domain.name} was cleared.`;
+			await refreshDashboard();
+		} catch (error) {
+			domainActionError = messageFor(error);
+		} finally {
+			catchAllBusyId = null;
+		}
+	}
+
 	function toggleManageMailbox(mailbox: Mailbox) {
 		if (managedMailboxId === mailbox.id) {
 			managedMailboxId = null;
@@ -224,6 +323,14 @@
 		mailboxActionError = '';
 		mailboxActionSuccess = '';
 		pendingDeleteId = null;
+		aliasName = '';
+		aliasDomainId = domains.some((domain) => domain.id === mailbox.domain_id)
+			? mailbox.domain_id
+			: (domains[0]?.id ?? '');
+		aliasDescription = '';
+		aliasError = '';
+		aliasSuccess = '';
+		aliasBusy = null;
 	}
 
 	async function resetMailboxPassword(event: SubmitEvent, mailbox: Mailbox) {
@@ -307,6 +414,191 @@
 			mailboxActionError = messageFor(error);
 		} finally {
 			mailboxActionBusy = null;
+		}
+	}
+
+	async function addAlias(event: SubmitEvent, mailbox: Mailbox) {
+		event.preventDefault();
+		aliasError = '';
+		aliasSuccess = '';
+		if (!aliasName.trim()) {
+			aliasError = 'Enter an alias name.';
+			return;
+		}
+		if (!aliasDomainId) {
+			aliasError = 'Choose a domain for the alias.';
+			return;
+		}
+		const aliasAddress = `${aliasName.trim().toLowerCase()}@${domainName(aliasDomainId)}`;
+		aliasBusy = 'add';
+		try {
+			await createMailboxAlias(mailbox.id, {
+				name: aliasName,
+				domain_id: aliasDomainId,
+				description: aliasDescription.trim() || undefined
+			});
+			aliasName = '';
+			aliasDescription = '';
+			aliasSuccess = `${aliasAddress} now delivers to ${mailbox.email}.`;
+			await refreshDashboard();
+		} catch (error) {
+			aliasError = messageFor(error);
+		} finally {
+			aliasBusy = null;
+		}
+	}
+
+	async function removeAlias(mailbox: Mailbox, alias: MailboxAlias) {
+		aliasError = '';
+		aliasSuccess = '';
+		aliasBusy = alias.key;
+		try {
+			await deleteMailboxAlias(mailbox.id, alias.key);
+			aliasSuccess = `${alias.name}@${domainName(alias.domain_id)} was removed from ${mailbox.email}.`;
+			await refreshDashboard();
+		} catch (error) {
+			aliasError = messageFor(error);
+		} finally {
+			aliasBusy = null;
+		}
+	}
+
+	function parseRecipients(raw: string): string[] {
+		return raw
+			.split(/[\n,;]+/)
+			.map((value) => value.trim())
+			.filter(Boolean);
+	}
+
+	async function handleCreateMailingList(event: SubmitEvent) {
+		event.preventDefault();
+		listFormError = '';
+		listFormSuccess = '';
+		if (!newListName.trim()) {
+			listFormError = 'Enter a mailing list name.';
+			return;
+		}
+		if (!newListDomainId) {
+			listFormError = 'Choose a domain for the mailing list.';
+			return;
+		}
+		const recipients = parseRecipients(newListRecipients);
+		if (recipients.length === 0) {
+			listFormError = 'Add at least one recipient email address.';
+			return;
+		}
+		creatingList = true;
+		try {
+			const created = await createMailingList({
+				name: newListName,
+				domain_id: newListDomainId,
+				description: newListDescription.trim() || undefined,
+				recipients
+			});
+			listFormSuccess = `${created.email} was created with ${created.recipients.length} recipient${created.recipients.length === 1 ? '' : 's'}.`;
+			newListName = '';
+			newListDescription = '';
+			newListRecipients = '';
+			await refreshDashboard();
+		} catch (error) {
+			listFormError = messageFor(error);
+		} finally {
+			creatingList = false;
+		}
+	}
+
+	function toggleEditMailingList(list: MailingList) {
+		if (editingListId === list.id) {
+			editingListId = null;
+			return;
+		}
+		editingListId = list.id;
+		editListDescription = list.description ?? '';
+		editListRecipients = list.recipients.join('\n');
+		pendingDeleteListId = null;
+		listActionError = '';
+		listActionSuccess = '';
+	}
+
+	async function saveMailingList(event: SubmitEvent, list: MailingList) {
+		event.preventDefault();
+		listActionError = '';
+		listActionSuccess = '';
+		const recipients = parseRecipients(editListRecipients);
+		if (recipients.length === 0) {
+			listActionError = 'Add at least one recipient email address.';
+			return;
+		}
+		listActionBusy = 'update';
+		try {
+			const updated = await updateMailingList(list.id, {
+				description: editListDescription.trim(),
+				recipients
+			});
+			editingListId = null;
+			listActionSuccess = `${updated.email} was updated with ${updated.recipients.length} recipient${updated.recipients.length === 1 ? '' : 's'}.`;
+			await refreshDashboard();
+		} catch (error) {
+			listActionError = messageFor(error);
+		} finally {
+			listActionBusy = null;
+		}
+	}
+
+	async function confirmDeleteMailingList(list: MailingList) {
+		if (pendingDeleteListId !== list.id) {
+			pendingDeleteListId = list.id;
+			return;
+		}
+		listActionError = '';
+		listActionSuccess = '';
+		listActionBusy = 'delete';
+		try {
+			await deleteMailingList(list.id);
+			pendingDeleteListId = null;
+			if (editingListId === list.id) editingListId = null;
+			listActionSuccess = `${list.email} was deleted from Stalwart.`;
+			await refreshDashboard();
+		} catch (error) {
+			listActionError = messageFor(error);
+		} finally {
+			listActionBusy = null;
+		}
+	}
+
+	async function runDoctor() {
+		doctorLoading = true;
+		doctorError = '';
+		doctorCopied = false;
+		try {
+			doctorReport = await fetchDoctor();
+		} catch (error) {
+			doctorError = messageFor(error);
+		} finally {
+			doctorLoading = false;
+		}
+	}
+
+	async function copyDoctorReport() {
+		if (!doctorReport) return;
+		try {
+			await navigator.clipboard.writeText(JSON.stringify(doctorReport, null, 2));
+			doctorCopied = true;
+		} catch {
+			doctorCopied = false;
+		}
+	}
+
+	function doctorStatusClass(status: DoctorCheck['status']): string {
+		switch (status) {
+			case 'ok':
+				return 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-emerald-700 dark:text-emerald-300';
+			case 'warning':
+				return 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-amber-700 dark:text-amber-300';
+			case 'error':
+				return 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-red-700 dark:text-red-300';
+			default:
+				return 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-slate-600 dark:text-slate-300';
 		}
 	}
 
@@ -399,9 +691,15 @@
 		'auth.logout_all': 'Signed out of all sessions',
 		'admin.created': 'Administrator created',
 		'domain.created': 'Domain created',
+		'domain.catch_all_updated': 'Catch-all updated',
 		'mailbox.created': 'Mailbox created',
 		'mailbox.updated': 'Mailbox updated',
-		'mailbox.deleted': 'Mailbox deleted'
+		'mailbox.deleted': 'Mailbox deleted',
+		'mailbox.alias_created': 'Mailbox alias added',
+		'mailbox.alias_deleted': 'Mailbox alias removed',
+		'mailing_list.created': 'Mailing list created',
+		'mailing_list.updated': 'Mailing list updated',
+		'mailing_list.deleted': 'Mailing list deleted'
 	};
 
 	function actionLabel(action: string): string {
@@ -510,8 +808,8 @@
 						Welcome, {admin.name}
 					</h1>
 					<p class="mt-3 leading-7 text-slate-600 dark:text-slate-300">
-						Signed in as a {admin.role} with verified two-factor authentication. This is the
-						foundation of the admin console; mail-server management is added in the next milestones.
+						Signed in as a {admin.role} with verified two-factor authentication. Manage domains,
+						mailboxes, aliases, mailing lists, and server health from this console.
 					</p>
 				</div>
 				{#if dashboardLoading}
@@ -613,6 +911,22 @@
 							{domainFormSuccess}
 						</div>
 					{/if}
+					{#if domainActionError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{domainActionError}
+						</div>
+					{/if}
+					{#if domainActionSuccess}
+						<div
+							role="status"
+							class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+						>
+							{domainActionSuccess}
+						</div>
+					{/if}
 
 					<form
 						class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end"
@@ -650,6 +964,7 @@
 									<tr>
 										<th scope="col" class="px-3 py-2 font-semibold">Domain</th>
 										<th scope="col" class="px-3 py-2 font-semibold">Status</th>
+										<th scope="col" class="px-3 py-2 font-semibold">Catch-all</th>
 										<th scope="col" class="px-3 py-2 font-semibold">Aliases</th>
 										<th scope="col" class="px-3 py-2 font-semibold">Created</th>
 									</tr>
@@ -688,6 +1003,62 @@
 												>
 													{domain.enabled ? 'Enabled' : 'Disabled'}
 												</span>
+											</td>
+											<td class="px-3 py-3 align-top">
+												{#if domain.catch_all}
+													<p class="font-medium text-slate-800 dark:text-slate-200">{domain.catch_all}</p>
+												{:else}
+													<p class="text-slate-500 dark:text-slate-400">Not set</p>
+												{/if}
+												<details class="mt-1">
+													<summary
+														class="cursor-pointer text-xs font-semibold text-blue-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300"
+													>
+														{domain.catch_all ? 'Change catch-all' : 'Set catch-all'}
+													</summary>
+													<form
+														class="mt-2 flex max-w-sm flex-col gap-2 sm:flex-row sm:items-end"
+														onsubmit={(event) => void saveCatchAll(event, domain)}
+														novalidate
+													>
+														<div class="flex-1">
+															<label for="catch-all-{domain.id}" class="sr-only">Catch-all address</label>
+															<input
+																id="catch-all-{domain.id}"
+																type="text"
+																inputmode="email"
+																autocomplete="off"
+																autocapitalize="none"
+																spellcheck="false"
+																placeholder="bounces@{domain.name}"
+																bind:value={catchAllDrafts[domain.id]}
+																class="{inputClass} mt-0 py-1.5 text-xs"
+																disabled={catchAllBusyId === domain.id}
+															/>
+														</div>
+														<button
+															type="submit"
+															class="{primaryButtonClass} px-3 py-1.5 text-xs"
+															disabled={catchAllBusyId === domain.id}
+														>
+															{catchAllBusyId === domain.id ? 'Saving…' : 'Save'}
+														</button>
+														{#if domain.catch_all}
+															<button
+																type="button"
+																class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+																disabled={catchAllBusyId === domain.id}
+																onclick={() => void clearCatchAll(domain)}
+															>
+																Clear
+															</button>
+														{/if}
+													</form>
+													<p class="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
+														One catch-all per domain. It receives mail for unknown local
+														addresses; single-recipient aliases are managed per mailbox below.
+													</p>
+												</details>
 											</td>
 											<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
 												{domain.aliases.length}
@@ -971,6 +1342,116 @@
 															</form>
 														</div>
 
+														<div class="mt-5 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900/60">
+															<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+																Alias addresses
+															</h3>
+															<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+																Aliases deliver mail to this mailbox without a separate account.
+															</p>
+															{#if aliasError}
+																<div
+																	role="alert"
+																	class="mt-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+																>
+																	{aliasError}
+																</div>
+															{/if}
+															{#if aliasSuccess}
+																<div
+																	role="status"
+																	class="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+																>
+																	{aliasSuccess}
+																</div>
+															{/if}
+															{#if mailbox.aliases.length === 0}
+																<p class="mt-3 text-sm text-slate-600 dark:text-slate-300">
+																	No aliases on this mailbox yet.
+																</p>
+															{:else}
+																<ul class="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+																	{#each mailbox.aliases as alias (alias.key)}
+																		<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
+																			<div>
+																				<span class="font-medium text-slate-900 dark:text-slate-100">
+																					{alias.name}@{domainName(alias.domain_id)}
+																				</span>
+																				{#if alias.description}
+																					<span class="ml-2 text-xs text-slate-500 dark:text-slate-400">
+																						{alias.description}
+																					</span>
+																				{/if}
+																			</div>
+																			<button
+																				type="button"
+																				class="rounded-lg border border-red-300 px-2.5 py-1 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+																				disabled={aliasBusy !== null}
+																				onclick={() => void removeAlias(mailbox, alias)}
+																			>
+																				{aliasBusy === alias.key ? 'Removing…' : 'Remove alias'}
+																			</button>
+																		</li>
+																	{/each}
+																</ul>
+															{/if}
+															<form
+																class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-end"
+																onsubmit={(event) => void addAlias(event, mailbox)}
+																novalidate
+															>
+																<div>
+																	<label for="alias-name-{mailbox.id}" class={labelClass}>Alias name</label>
+																	<input
+																		id="alias-name-{mailbox.id}"
+																		type="text"
+																		autocomplete="off"
+																		autocapitalize="none"
+																		spellcheck="false"
+																		placeholder="sales"
+																		bind:value={aliasName}
+																		class={inputClass}
+																		disabled={aliasBusy !== null}
+																	/>
+																</div>
+																<div>
+																	<label for="alias-domain-{mailbox.id}" class={labelClass}>Domain</label>
+																	<select
+																		id="alias-domain-{mailbox.id}"
+																		bind:value={aliasDomainId}
+																		class={inputClass}
+																		disabled={aliasBusy !== null || domains.length === 0}
+																	>
+																		{#each domains as domain (domain.id)}
+																			<option value={domain.id}>{domain.name}</option>
+																		{/each}
+																	</select>
+																</div>
+																<div>
+																	<label for="alias-description-{mailbox.id}" class={labelClass}>Description (optional)</label>
+																	<input
+																		id="alias-description-{mailbox.id}"
+																		type="text"
+																		autocomplete="off"
+																		maxlength="200"
+																		placeholder="Sales team"
+																		bind:value={aliasDescription}
+																		class={inputClass}
+																		disabled={aliasBusy !== null}
+																	/>
+																</div>
+																<div>
+																	<button
+																		type="submit"
+																		class="{primaryButtonClass} w-full px-4 py-2 text-xs"
+																		disabled={aliasBusy !== null || domains.length === 0}
+																	>
+																		{aliasBusy === 'add' ? 'Adding…' : 'Add alias'}
+																	</button>
+																</div>
+															</form>
+														</div>
+
 														<div class="mt-4 flex flex-wrap items-center gap-3 border-t border-slate-200 pt-4 dark:border-slate-700">
 															<button
 																type="button"
@@ -1030,7 +1511,364 @@
 						{/if}
 					{/if}
 				</section>
+
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">
+							Mailing lists &amp; distribution groups
+						</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							One address that delivers to several recipients. Lists have no mailbox of their
+							own; each recipient receives a copy. For a single destination, use a mailbox alias
+							above.
+						</p>
+					</div>
+
+					{#if mailingListsError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{mailingListsError}
+						</div>
+					{:else}
+						{#if listFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{listFormError}
+							</div>
+						{/if}
+						{#if listFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{listFormSuccess}
+							</div>
+						{/if}
+						{#if listActionError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{listActionError}
+							</div>
+						{/if}
+						{#if listActionSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{listActionSuccess}
+							</div>
+						{/if}
+
+						<form
+							class="mt-4 grid gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-5 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-700 dark:bg-slate-950/40"
+							onsubmit={handleCreateMailingList}
+							novalidate
+						>
+							<div>
+								<label for="new-list-name" class={labelClass}>List name</label>
+								<input
+									id="new-list-name"
+									type="text"
+									autocomplete="off"
+									autocapitalize="none"
+									spellcheck="false"
+									placeholder="team"
+									bind:value={newListName}
+									class={inputClass}
+									disabled={creatingList}
+								/>
+								<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+									The local part before @, for example team.
+								</p>
+							</div>
+							<div>
+								<label for="new-list-domain" class={labelClass}>Domain</label>
+								<select
+									id="new-list-domain"
+									bind:value={newListDomainId}
+									class={inputClass}
+									disabled={creatingList || domains.length === 0}
+								>
+									{#if domains.length === 0}
+										<option value="">No domains available</option>
+									{:else}
+										{#each domains as domain (domain.id)}
+											<option value={domain.id}>{domain.name}</option>
+										{/each}
+									{/if}
+								</select>
+							</div>
+							<div>
+								<label for="new-list-description" class={labelClass}>Description (optional)</label>
+								<input
+									id="new-list-description"
+									type="text"
+									autocomplete="off"
+									maxlength="200"
+									placeholder="Team announcements"
+									bind:value={newListDescription}
+									class={inputClass}
+									disabled={creatingList}
+								/>
+							</div>
+							<div class="sm:col-span-2">
+								<label for="new-list-recipients" class={labelClass}>
+									Recipients (one email per line, or comma separated)
+								</label>
+								<textarea
+									id="new-list-recipients"
+									rows="3"
+									autocomplete="off"
+									autocapitalize="none"
+									spellcheck="false"
+									placeholder={'alice@example.com\nteam@partner.example'}
+									bind:value={newListRecipients}
+									class={inputClass}
+									disabled={creatingList}
+								></textarea>
+							</div>
+							<div class="flex items-end">
+								<button
+									type="submit"
+									class="{primaryButtonClass} w-full"
+									disabled={creatingList || domains.length === 0}
+								>
+									{creatingList ? 'Creating…' : 'Add mailing list'}
+								</button>
+							</div>
+							{#if domains.length === 0}
+								<p class="text-xs text-amber-700 sm:col-span-2 lg:col-span-3 dark:text-amber-300">
+									Add a domain before creating a mailing list.
+								</p>
+							{/if}
+						</form>
+
+						{#if mailingLists.length === 0}
+							<p class="mt-5 text-sm text-slate-600 dark:text-slate-300">
+								No mailing lists yet.
+							</p>
+						{:else}
+							<ul class="mt-5 space-y-4">
+								{#each mailingLists as list (list.id)}
+									<li class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+										<div class="flex flex-wrap items-start justify-between gap-3">
+											<div>
+												<p class="font-medium text-slate-900 dark:text-slate-100">{list.email}</p>
+												{#if list.description}
+													<p class="text-xs text-slate-500 dark:text-slate-400">{list.description}</p>
+												{/if}
+											</div>
+											<div class="flex flex-wrap gap-2">
+												<button
+													type="button"
+													class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+													aria-expanded={editingListId === list.id}
+													disabled={listActionBusy !== null}
+													onclick={() => toggleEditMailingList(list)}
+												>
+													{editingListId === list.id ? 'Close' : 'Edit'}
+												</button>
+												{#if pendingDeleteListId === list.id}
+													<button
+														type="button"
+														class="inline-flex items-center justify-center rounded-xl border border-red-600 bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60"
+														disabled={listActionBusy !== null}
+														onclick={() => void confirmDeleteMailingList(list)}
+													>
+														{listActionBusy === 'delete' ? 'Deleting…' : 'Confirm delete'}
+													</button>
+													<button
+														type="button"
+														class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+														disabled={listActionBusy !== null}
+														onclick={() => (pendingDeleteListId = null)}
+													>
+														Cancel
+													</button>
+												{:else}
+													<button
+														type="button"
+														class="inline-flex items-center justify-center rounded-xl border border-red-300 px-3 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+														disabled={listActionBusy !== null}
+														onclick={() => void confirmDeleteMailingList(list)}
+													>
+														Delete list
+													</button>
+												{/if}
+											</div>
+										</div>
+										<div class="mt-3 flex flex-wrap gap-1.5">
+											{#each list.recipients as recipient (recipient)}
+												<span
+													class="rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+												>
+													{recipient}
+												</span>
+											{/each}
+										</div>
+										{#if pendingDeleteListId === list.id}
+											<p class="mt-2 text-xs text-red-700 dark:text-red-300">
+												Deleting removes this address from Stalwart. Recipient mailboxes are not
+												affected.
+											</p>
+										{/if}
+										{#if editingListId === list.id}
+											<form
+												class="mt-4 grid gap-3 rounded-xl bg-slate-50 p-4 sm:grid-cols-2 dark:bg-slate-950/40"
+												onsubmit={(event) => void saveMailingList(event, list)}
+												novalidate
+											>
+												<div>
+													<label for="edit-list-description-{list.id}" class={labelClass}>
+														Description (optional)
+													</label>
+													<input
+														id="edit-list-description-{list.id}"
+														type="text"
+														autocomplete="off"
+														maxlength="200"
+														bind:value={editListDescription}
+														class={inputClass}
+														disabled={listActionBusy !== null}
+													/>
+												</div>
+												<div class="sm:col-span-2">
+													<label for="edit-list-recipients-{list.id}" class={labelClass}>
+														Recipients (one email per line, or comma separated)
+													</label>
+													<textarea
+														id="edit-list-recipients-{list.id}"
+														rows="3"
+														autocomplete="off"
+														autocapitalize="none"
+														spellcheck="false"
+														bind:value={editListRecipients}
+														class={inputClass}
+														disabled={listActionBusy !== null}
+													></textarea>
+												</div>
+												<div class="flex flex-wrap gap-2 sm:col-span-2">
+													<button
+														type="submit"
+														class="{primaryButtonClass} px-4 py-2 text-xs"
+														disabled={listActionBusy !== null}
+													>
+														{listActionBusy === 'update' ? 'Saving…' : 'Save changes'}
+													</button>
+													<button
+														type="button"
+														class="{secondaryButtonClass} px-4 py-2 text-xs"
+														disabled={listActionBusy !== null}
+														onclick={() => (editingListId = null)}
+													>
+														Cancel
+													</button>
+												</div>
+											</form>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					{/if}
+				</section>
 			{/if}
+
+			<section class="{cardClass} mt-5">
+				<div class="flex flex-wrap items-start justify-between gap-3">
+					<div class="max-w-3xl">
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Dmail Doctor</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Non-destructive checks for the Stalwart API, DNS records (A/AAAA, MX, SPF, DKIM,
+							DMARC, PTR), mail ports, TLS expiry, clock, disk, and memory. Secrets and message
+							content are never included.
+						</p>
+					</div>
+					<div class="flex flex-wrap gap-2">
+						<button
+							type="button"
+							class="{primaryButtonClass} px-4 py-2 text-xs"
+							disabled={doctorLoading}
+							onclick={() => void runDoctor()}
+						>
+							{doctorLoading ? 'Running checks…' : 'Run Dmail Doctor'}
+						</button>
+						{#if doctorReport}
+							<button
+								type="button"
+								class="{secondaryButtonClass} px-4 py-2 text-xs"
+								onclick={() => void copyDoctorReport()}
+							>
+								{doctorCopied ? 'Copied' : 'Copy report'}
+							</button>
+						{/if}
+					</div>
+				</div>
+				{#if doctorError}
+					<div
+						role="alert"
+						class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+					>
+						{doctorError}
+					</div>
+				{/if}
+				{#if doctorReport}
+					<div class="mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm dark:border-slate-700 dark:bg-slate-950/40">
+						<span class={doctorStatusClass(doctorReport.summary.status as DoctorCheck['status'])}>
+							{doctorReport.summary.status}
+						</span>
+						<span class="text-slate-700 dark:text-slate-200">
+							{doctorReport.summary.ok} ok · {doctorReport.summary.warning} warning · {doctorReport.summary.error} error · {doctorReport.summary.skipped} skipped
+						</span>
+						<span class="text-xs text-slate-500 dark:text-slate-400">
+							Generated {formatDate(doctorReport.generated_at)}
+						</span>
+					</div>
+					<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+						{#each doctorReport.checks as check (check.id)}
+							<li class="py-3">
+								<div class="flex flex-wrap items-start justify-between gap-2">
+									<div class="min-w-0">
+										<p class="text-sm font-medium text-slate-900 dark:text-slate-100">
+											{check.title}
+											<span class="ml-1 text-xs font-normal text-slate-500 dark:text-slate-400">
+												{check.category}
+											</span>
+										</p>
+										<p class="mt-0.5 text-sm text-slate-600 dark:text-slate-300">
+											{check.summary}
+										</p>
+										{#if check.detail}
+											<p class="mt-1 break-words text-xs text-slate-500 dark:text-slate-400">
+												{check.detail}
+											</p>
+										{/if}
+										{#if check.remediation}
+											<p class="mt-1 text-xs text-blue-700 dark:text-blue-300">
+												Fix: {check.remediation}
+											</p>
+										{/if}
+									</div>
+									<span class="{doctorStatusClass(check.status)} w-fit shrink-0">
+										{check.status}
+									</span>
+								</div>
+							</li>
+						{/each}
+					</ul>
+				{:else if !doctorLoading && !doctorError}
+					<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">
+						Run the checks, or use <code class="font-mono text-xs">dmail doctor --json</code> in
+						the Dmail container.
+					</p>
+				{/if}
+			</section>
 
 			<div class="mt-5 grid gap-5 lg:grid-cols-2">
 				<section class={cardClass}>
@@ -1070,19 +1908,19 @@
 					<ul class="mt-4 space-y-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
 						<li class="flex gap-3">
 							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Connect the Stalwart mail engine and show server health
+							Outbound relay settings, queue and delivery log views
 						</li>
 						<li class="flex gap-3">
 							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Manage domains, mailboxes, aliases, and DNS records
-						</li>
-						<li class="flex gap-3">
-							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Backups, notifications, and verified automatic updates
+							Backups to S3-compatible storage and failure notifications
 						</li>
 						<li class="flex gap-3">
 							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
 							Webmail and self-service for mailbox users
+						</li>
+						<li class="flex gap-3">
+							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
+							Verified automatic updates with the host-side updater
 						</li>
 					</ul>
 				</section>

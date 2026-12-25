@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-25
+
 ### Added
 
 - Add the Dmail brand mark (`assets/brand/dmail-mark.svg`), combining the letter "D" with an envelope.
@@ -38,6 +40,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Validate the full Docker Compose stack on rootless Docker 29.1.3: image build, Stalwart bootstrap, API key creation, full browser flow, and mailbox lifecycle. Measured idle memory: ~157 MiB Stalwart + ~82 MiB Dmail.
 - Add `scripts/setup.sh`: generates `.env` secrets, starts Stalwart, bootstraps it through JMAP, stores the Stalwart admin credential privately, creates a Dmail API key, updates `.env`, and builds/starts Dmail with health checks; safe to re-run and supports environment overrides for hostname, domain, ports, env file, secrets directory, and Compose project name.
 - Validate `scripts/setup.sh` from an empty state through the Compose stack: bootstrap, setup token, TOTP, domain creation, DNS records, mailbox lifecycle, second administrator, and idle memory (~141 MiB Stalwart + ~82 MiB Dmail), with shellcheck and clean browser console.
+- Add mailbox aliases (single destination) and mailing lists (multi-recipient distribution groups) through Stalwart's JMAP management API, including add/remove alias, list create/update/delete, address normalization, recipient validation, duplicate protection, CSRF enforcement, and audit entries.
+- Add per-domain catch-all address management through `PATCH /api/v1/admin/domains/{id}/catch-all` with set and clear support, email validation, and audit logging; only one catch-all is stored per domain by Stalwart.
+- Expand the admin console with catch-all controls in the Domains table, alias management inside the mailbox Manage panel, a mailing lists section for distribution groups, and a Dmail Doctor panel with status summary, remediation hints, and copy-report support.
+- Add Dmail Doctor backend (`GET /api/v1/admin/doctor`) and CLI (`dmail doctor [--json]`): checks Dmail version/database, Stalwart management API, clock skew, resolver configuration, per-domain MX/SPF/DMARC/DKIM, mail hostname A/AAAA, IPv4/IPv6 PTR, standard mail ports, TLS certificate expiry, disk, memory, and relay status; DNS lookups and connections are bounded by timeouts and reports never contain secrets.
+- Add environment settings `DMAIL_MAIL_HOSTNAME` and optional `DMAIL_DOCTOR_DNS_SERVER` for Doctor checks, persisted by `scripts/setup.sh` and passed through `compose.yaml`; the Docker runtime includes `openssl` and the `dmail` CLI binary.
+- Validate the new admin workflows and Dmail Doctor end-to-end in a real browser against a live local Stalwart v1.3.2 server and against the Docker Compose stack on rootless Docker 29.1.3, including the `dmail doctor` CLI inside the Dmail container.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 
@@ -46,4 +54,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/commits/main
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.1.0-alpha.2

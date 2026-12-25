@@ -25,6 +25,14 @@ export type DomainListResponse = {
 	items: Domain[];
 };
 
+export type MailboxAlias = {
+	key: string;
+	name: string;
+	domain_id: string;
+	description: string | null;
+	enabled: boolean;
+};
+
 export type Mailbox = {
 	id: string;
 	name: string;
@@ -34,11 +42,37 @@ export type Mailbox = {
 	active: boolean;
 	used_disk_quota: number;
 	max_disk_quota: number | null;
+	aliases: MailboxAlias[];
 	created_at: string | null;
 };
 
 export type MailboxListResponse = {
 	items: Mailbox[];
+};
+
+export type MailingList = {
+	id: string;
+	name: string;
+	email: string;
+	domain_id: string;
+	description: string | null;
+	recipients: string[];
+};
+
+export type MailingListListResponse = {
+	items: MailingList[];
+};
+
+export type CreateMailingListInput = {
+	name: string;
+	domain_id: string;
+	description?: string;
+	recipients: string[];
+};
+
+export type UpdateMailingListInput = {
+	description?: string;
+	recipients?: string[];
 };
 
 export type CreateMailboxInput = {
@@ -81,6 +115,30 @@ export type AuditLogResponse = {
 	total: number;
 	limit: number;
 	offset: number;
+};
+
+export type DoctorCheckStatus = 'ok' | 'warning' | 'error' | 'skipped';
+
+export type DoctorCheck = {
+	id: string;
+	category: string;
+	title: string;
+	status: DoctorCheckStatus;
+	summary: string;
+	detail?: string;
+	remediation?: string;
+};
+
+export type DoctorReport = {
+	generated_at: string;
+	summary: {
+		status: string;
+		ok: number;
+		warning: number;
+		error: number;
+		skipped: number;
+	};
+	checks: DoctorCheck[];
 };
 
 export type CreateAdminInput = {
@@ -144,6 +202,61 @@ export function deleteMailbox(id: string): Promise<void> {
 	return apiRequest<void>(`/api/v1/admin/mailboxes/${encodeURIComponent(id)}`, {
 		method: 'DELETE'
 	});
+}
+
+export type CreateMailboxAliasInput = {
+	name: string;
+	domain_id: string;
+	description?: string;
+};
+
+export function createMailboxAlias(id: string, input: CreateMailboxAliasInput): Promise<Mailbox> {
+	return apiRequest<Mailbox>(`/api/v1/admin/mailboxes/${encodeURIComponent(id)}/aliases`, {
+		method: 'POST',
+		body: input
+	});
+}
+
+export function deleteMailboxAlias(id: string, key: string): Promise<Mailbox> {
+	return apiRequest<Mailbox>(
+		`/api/v1/admin/mailboxes/${encodeURIComponent(id)}/aliases/${encodeURIComponent(key)}`,
+		{ method: 'DELETE' }
+	);
+}
+
+export function setDomainCatchAll(id: string, address: string | null): Promise<Domain> {
+	return apiRequest<Domain>(`/api/v1/admin/domains/${encodeURIComponent(id)}/catch-all`, {
+		method: 'PATCH',
+		body: { address }
+	});
+}
+
+export function fetchMailingLists(): Promise<MailingListListResponse> {
+	return apiRequest<MailingListListResponse>('/api/v1/admin/mailing-lists');
+}
+
+export function createMailingList(input: CreateMailingListInput): Promise<MailingList> {
+	return apiRequest<MailingList>('/api/v1/admin/mailing-lists', {
+		method: 'POST',
+		body: input
+	});
+}
+
+export function updateMailingList(id: string, input: UpdateMailingListInput): Promise<MailingList> {
+	return apiRequest<MailingList>(`/api/v1/admin/mailing-lists/${encodeURIComponent(id)}`, {
+		method: 'PATCH',
+		body: input
+	});
+}
+
+export function deleteMailingList(id: string): Promise<void> {
+	return apiRequest<void>(`/api/v1/admin/mailing-lists/${encodeURIComponent(id)}`, {
+		method: 'DELETE'
+	});
+}
+
+export function fetchDoctor(): Promise<DoctorReport> {
+	return apiRequest<DoctorReport>('/api/v1/admin/doctor');
 }
 
 export function fetchAuditLogs(limit = 12, offset = 0): Promise<AuditLogResponse> {

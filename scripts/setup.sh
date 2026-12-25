@@ -66,6 +66,8 @@ DMAIL_MASTER_KEY=$DMAIL_MASTER_KEY
 DMAIL_SETUP_TOKEN=$DMAIL_SETUP_TOKEN
 DMAIL_COOKIE_SECURE=$DMAIL_COOKIE_SECURE
 DMAIL_STALWART_TOKEN=$stalwart_token
+DMAIL_MAIL_HOSTNAME=$DMAIL_MAIL_HOSTNAME
+DMAIL_DOCTOR_DNS_SERVER=$DMAIL_DOCTOR_DNS_SERVER
 DMAIL_HTTP_PORT=$DMAIL_HTTP_PORT
 STALWART_HTTP_PORT=$STALWART_HTTP_PORT
 STALWART_SMTP_PORT=$STALWART_SMTP_PORT
@@ -102,6 +104,9 @@ DMAIL_MASTER_KEY="${DMAIL_MASTER_KEY:-$(openssl rand -hex 32)}"
 DMAIL_SETUP_TOKEN="${DMAIL_SETUP_TOKEN:-$(openssl rand -hex 24)}"
 DMAIL_COOKIE_SECURE="${DMAIL_COOKIE_SECURE:-true}"
 DMAIL_STALWART_TOKEN="${DMAIL_STALWART_TOKEN:-}"
+DMAIL_MAIL_HOSTNAME="${DMAIL_MAIL_HOSTNAME:-$DEFAULT_MAIL_HOSTNAME}"
+DMAIL_PRIMARY_DOMAIN="${DMAIL_PRIMARY_DOMAIN:-$DEFAULT_PRIMARY_DOMAIN}"
+DMAIL_DOCTOR_DNS_SERVER="${DMAIL_DOCTOR_DNS_SERVER:-}"
 DMAIL_HTTP_PORT="${DMAIL_HTTP_PORT:-8080}"
 STALWART_HTTP_PORT="${STALWART_HTTP_PORT:-8081}"
 STALWART_SMTP_PORT="${STALWART_SMTP_PORT:-25}"
@@ -121,6 +126,15 @@ fi
 if [[ ! -f "$ENV_FILE" ]]; then
   info "Creating $ENV_FILE with generated secrets"
   write_env_file ""
+fi
+# Persist newly introduced settings for existing env files as well.
+for key in DMAIL_MAIL_HOSTNAME DMAIL_DOCTOR_DNS_SERVER; do
+  if ! grep -q "^${key}=" "$ENV_FILE"; then
+    printf '%s=%s\n' "$key" "${!key}" >>"$ENV_FILE"
+  fi
+done
+if ! grep -q '^DMAIL_PRIMARY_DOMAIN=' "$ENV_FILE"; then
+  printf 'DMAIL_PRIMARY_DOMAIN=%s\n' "$DMAIL_PRIMARY_DOMAIN" >>"$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
 
@@ -151,8 +165,8 @@ else
       | tail -n 1)"
     [[ -n "$bootstrap_password" ]] || die "Could not read the Stalwart bootstrap password from container logs."
 
-    hostname_value="${DMAIL_MAIL_HOSTNAME:-$DEFAULT_MAIL_HOSTNAME}"
-    domain_value="${DMAIL_PRIMARY_DOMAIN:-$DEFAULT_PRIMARY_DOMAIN}"
+    hostname_value="$DMAIL_MAIL_HOSTNAME"
+    domain_value="$DMAIL_PRIMARY_DOMAIN"
     bootstrap_payload="$(python3 - "$hostname_value" "$domain_value" <<'PY'
 import json
 import sys

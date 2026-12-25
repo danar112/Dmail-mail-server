@@ -1,9 +1,9 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** Dmail has no installable release yet. This guide documents the planned installation flow for the first stable release and the checks you can already run. Commands that depend on unreleased scripts are clearly marked as **planned** and must not be treated as working today.
+> **Status: pre-alpha.** The first public pre-release is `0.1.0-alpha.2`. The generic Docker setup script, Compose stack, admin panel, mail management features, and Dmail Doctor are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and outbound relay/backup/automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
-This guide is written for Dmail `1.0.0` and later releases. Every release will state which guide version applies to it.
+This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
 ## Contents
 
@@ -62,8 +62,8 @@ Outbound port 25 must be open if Dmail sends mail directly. If your provider blo
 
 - Docker Engine 24.0.0 or newer
 - Docker Compose v2.0.0 or newer (`docker compose`, not the legacy `docker-compose`)
-- `git`, `curl`, `openssl`, `jq`
-- A synced system clock (NTP); TOTP and TLS validation depend on it
+- `git`, `curl`, `openssl`, `python3`, `bash` (required by `scripts/setup.sh`); `jq` is optional for manual API checks
+- A synced system clock (NTP); TOTP, TLS validation, and Dmail Doctor clock checks depend on it
 
 ## 2. Preflight checks
 
@@ -75,7 +75,7 @@ cd /opt/dmail
 sudo ./scripts/preflight.sh
 ```
 
-The checks below are equivalent. They work today, even though Dmail itself is not installable yet:
+The checks below are equivalent and work in the current pre-release:
 
 ```bash
 docker version && docker compose version
@@ -138,7 +138,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 ## 4. Installation path A: CloudPanel
 
 > [!NOTE]
-> This path is the primary deployment target. The exact commands and CloudPanel UI steps will be finalized and tested against CloudPanel on Ubuntu 26.04 before Dmail `1.0.0`. The steps below describe the required end state.
+> This path is the primary deployment target, but the CloudPanel-specific steps are **not yet validated on a real CloudPanel server**. The setup script itself has been tested locally with rootless Docker and the generic Docker path. The exact CloudPanel UI steps and certificate deploy hook will be finalized and tested against CloudPanel on Ubuntu 26.04 before Dmail `1.0.0`.
 
 1. Install Docker Engine and the Docker Compose plugin using Docker's official Ubuntu instructions for Ubuntu 26.04.
 2. Add your admin user to the `docker` group, or run setup commands with `sudo`. Log out and back in after changing group membership.
@@ -151,7 +151,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
    ```
    Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, starts Stalwart, bootstraps it, creates a Dmail API key, and builds and starts the Dmail container. `dmail-updater` installation is not part of the setup script yet.
 6. In CloudPanel, create a reverse-proxy site for `mail.example.com` that forwards HTTPS traffic to the Dmail upstream on loopback (`127.0.0.1:8080` by default). Issue a Let's Encrypt certificate for `mail.example.com`.
-7. Install the certificate deploy hook so the same certificate is copied, read-only, into the Stalwart container and both services reload when the certificate renews. Do not run a second ACME client inside Stalwart.
+7. **Planned:** install the certificate deploy hook so the same certificate is copied, read-only, into the Stalwart container and both services reload when the certificate renews. Do not run a second ACME client inside Stalwart. Until this hook is provided, configure TLS certificates for Stalwart manually and verify with Dmail Doctor.
 8. Open only the required ports in the firewall. Docker-published ports bypass UFW, so add explicit rules in the `DOCKER-USER` chain or your provider's firewall.
 9. Continue with [First-run setup](#6-first-run-setup).
 
@@ -160,29 +160,36 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> Planned for Dmail `1.0.0`; the Compose files and reverse-proxy examples will be added to the repository and tested before release.
+> The Compose stack and setup script are available in `0.1.0-alpha.2` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
-3. Clone Dmail to `/opt/dmail` and run `scripts/setup.sh` as a user with Docker access, setting `DMAIL_MAIL_HOSTNAME` and `DMAIL_PRIMARY_DOMAIN` for your deployment.
-4. Install Nginx or Caddy on the host and reverse-proxy `mail.example.com` to Dmail on loopback. Example configurations will live under `deploy/`.
-5. Obtain a TLS certificate for `mail.example.com` and configure the deploy hook to copy it for Stalwart. The certificate must be trusted by mail clients and by other mail servers.
+3. Clone Dmail to `/opt/dmail` and run the setup script as a user with Docker access (or with `sudo` when using the system Docker daemon), setting `DMAIL_MAIL_HOSTNAME`, `DMAIL_PRIMARY_DOMAIN`, and `DMAIL_DOCTOR_DNS_SERVER` if needed:
+   ```bash
+   cd /opt/dmail
+   sudo DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh
+   ```
+4. Install Nginx or Caddy on the host and reverse-proxy `mail.example.com` to Dmail on loopback (`127.0.0.1:8080` by default). Example configurations under `deploy/` are planned.
+5. Obtain a TLS certificate for `mail.example.com` and configure Stalwart with it. Automated certificate deploy hooks are planned. The certificate must be trusted by mail clients and by other mail servers.
 6. Open ports 25, 465, 587, 143, and 993 in your firewall. Keep ports 80/443 for the reverse proxy.
 7. Continue with [First-run setup](#6-first-run-setup).
 
-Automatic update installation requires systemd on the host. Without systemd, Dmail runs in manual/notify-only update mode.
+Automatic update installation requires systemd on the host and is planned. Until `dmail-updater` is available, updates are manual.
 
 ## 6. First-run setup
 
-> [!NOTE]
-> Planned for Dmail `1.0.0`.
-
-1. Open `https://mail.example.com` and complete the one-time setup using the bootstrap token printed by the installer. There is no default password.
+1. Open `https://mail.example.com/setup` (or `http://127.0.0.1:8080/setup` locally) and complete the one-time setup using the `DMAIL_SETUP_TOKEN` from `.env`. There is no default password.
 2. Create the superadmin account. Strong password rules apply, and TOTP enrollment is required before the panel is fully usable.
-3. Enter the mail hostname (`mail.example.com`) and add your first domain.
-4. Choose how outbound mail is sent: direct SMTP on port 25, or an SMTP relay. The setup wizard includes a test.
-5. Create a test mailbox and copy the generated DNS records. The **Dmail Doctor** page shows which records have propagated and which are still missing.
-6. Configure a backup target (local and/or S3-compatible) and run a manual backup.
+3. Add your first domain. Dmail creates it in Stalwart and shows the generated DNS records (MX, SPF, DKIM, DMARC, autodiscover/autoconfig, and more) with a copy button.
+4. Create a test mailbox. You can add single-destination aliases, set one catch-all address per domain, and create mailing lists/distribution groups for multiple recipients.
+5. Run **Dmail Doctor** from the admin console, or from the host:
+   ```bash
+   cd /opt/dmail
+   sudo docker compose exec dmail dmail doctor
+   sudo docker compose exec dmail dmail doctor --json
+   ```
+   Resolve the reported DNS, port, TLS, clock, disk, and memory warnings as needed.
+6. Outbound relay configuration and backup target configuration are planned for the next pre-releases; until then Stalwart uses direct delivery and backups require manual procedures.
 
 ## 7. Connect a mail client
 
@@ -236,12 +243,12 @@ To disable update checks or change the mode, open **Admin → Settings → Updat
 ## 10. Verification
 
 > [!NOTE]
-> `dmail doctor` and the full verification flow are planned for Dmail `1.0.0`.
+> `dmail doctor` is available in `0.1.0-alpha.2`; the full end-to-end verification flow will be finalized for Dmail `1.0.0`.
 
 Before handing the server to users:
 
 1. Visit `/healthz` on the server. It should return HTTP 200 with the running Dmail version.
-2. Run Dmail Doctor and resolve every error.
+2. Run Dmail Doctor and resolve every error (and review warnings).
 3. Send a message from a test mailbox to an external provider (for example Gmail or Outlook) and reply.
 4. Check SPF, DKIM, and DMARC results in the message headers.
 5. Verify the PTR record for IPv4 and IPv6.
@@ -265,7 +272,7 @@ Before handing the server to users:
 ## 12. Upgrade, rollback, and uninstall
 
 > [!NOTE]
-> Detailed runbooks will be added before Dmail `1.0.0`.
+> Detailed runbooks will be added before Dmail `1.0.0`. In the current pre-alpha, automatic updates are not available; treat every pre-release as an evaluation build and keep `.env`, `secrets/`, and the Docker volumes backed up before changing versions.
 
 - Prefer the in-app update flow for eligible stable releases.
 - Before any manual upgrade, take a backup and read the release notes for manual steps.

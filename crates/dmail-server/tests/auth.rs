@@ -11,7 +11,8 @@ use axum::{
     routing::post,
 };
 use dmail_server::{
-    AppState, MasterKey, app, connect_in_memory_database, stalwart::StalwartClient, totp,
+    AppState, MasterKey, app, connect_in_memory_database, doctor::DoctorSettings,
+    stalwart::StalwartClient, totp,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -47,13 +48,27 @@ impl TestApp {
         Self::build(Some(client)).await
     }
 
+    async fn with_stalwart_and_doctor(base_url: &str, settings: DoctorSettings) -> Self {
+        let client = StalwartClient::new(base_url, "stalwart-test-token")
+            .expect("Stalwart client should build");
+        Self::build_with_settings(Some(client), settings).await
+    }
+
     async fn build(stalwart: Option<StalwartClient>) -> Self {
+        Self::build_with_settings(stalwart, DoctorSettings::default()).await
+    }
+
+    async fn build_with_settings(
+        stalwart: Option<StalwartClient>,
+        doctor_settings: DoctorSettings,
+    ) -> Self {
         let db = connect_in_memory_database()
             .await
             .expect("in-memory database should initialize");
         let master_key = MasterKey::from_hex(MASTER_KEY_HEX).expect("test master key should parse");
         let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true)
-            .with_stalwart(stalwart);
+            .with_stalwart(stalwart)
+            .with_doctor_settings(doctor_settings);
         Self {
             router: app(state, None),
             db,
@@ -817,6 +832,7 @@ async fn audit_logs_are_paginated_and_limits_are_clamped() {
 struct FakeStalwart {
     domains: Arc<Mutex<Vec<Value>>>,
     mailboxes: Arc<Mutex<Vec<Value>>>,
+    mailing_lists: Arc<Mutex<Vec<Value>>>,
 }
 
 async fn fake_jmap(
@@ -863,30 +879,168 @@ async fn fake_jmap(
         }
         "x:Domain/set" => {
             let mut domains = state.domains.lock().expect("fake domains lock");
-            let new_domain = &arguments["create"]["new1"];
-            let name = new_domain["name"].as_str().unwrap_or_default();
-            if domains.iter().any(|domain| domain["name"] == name) {
-                json!({
-                    "notCreated": {
-                        "new1": {
-                            "type": "invalidProperties",
-                            "description": "Domain already exists."
+            if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(domain) = domains
+                        .iter_mut()
+                        .find(|domain| domain["id"].as_str() == Some(id.as_str()))
+                    else {
+                        not_updated.insert(
+                            id.clone(),
+                            json!({ "type": "notFound", "description": "Domain not found." }),
+                        );
+                        continue;
+                    };
+                    if let Some(patch) = patch.as_object() {
+                        for (field, value) in patch {
+                            if field == "catchAllAddress" || field == "description" {
+                                domain[field] = value.clone();
+                            }
                         }
                     }
-                })
+                    updated.insert(id.clone(), Value::Null);
+                }
+                json!({ "updated": updated, "notUpdated": not_updated })
             } else {
-                let id = format!("d{}", domains.len() + 1);
-                domains.push(json!({
-                    "id": id,
-                    "name": name,
-                    "enable": true,
-                    "aliases": {},
-                    "description": null,
-                    "catchAllAddress": null,
-                    "createdAt": "2026-12-25T00:00:00Z",
-                    "dnsZoneFile": format!("{name}. IN MX 10 mail.example.test.\n{name}. IN TXT \"v=spf1 mx -all\"")
-                }));
-                json!({ "created": { "new1": { "id": id } } })
+                let new_domain = &arguments["create"]["new1"];
+                let name = new_domain["name"].as_str().unwrap_or_default();
+                if domains.iter().any(|domain| domain["name"] == name) {
+                    json!({
+                        "notCreated": {
+                            "new1": {
+                                "type": "invalidProperties",
+                                "description": "Domain already exists."
+                            }
+                        }
+                    })
+                } else {
+                    let id = format!("d{}", domains.len() + 1);
+                    domains.push(json!({
+                        "id": id,
+                        "name": name,
+                        "enable": true,
+                        "aliases": {},
+                        "description": null,
+                        "catchAllAddress": null,
+                        "createdAt": "2026-12-25T00:00:00Z",
+                        "dnsZoneFile": format!(
+                            "{name}. IN MX 10 mail.example.test.\n{name}. IN TXT \"v=spf1 mx -all\"\nselector1._domainkey.{name}. IN TXT \"v=DKIM1; k=ed25519; p=test\""
+                        )
+                    }));
+                    json!({ "created": { "new1": { "id": id } } })
+                }
+            }
+        }
+        "x:MailingList/query" => {
+            let lists = state.mailing_lists.lock().expect("fake lists lock");
+            let ids: Vec<Value> = lists.iter().map(|list| list["id"].clone()).collect();
+            json!({ "ids": ids })
+        }
+        "x:MailingList/get" => {
+            let lists = state.mailing_lists.lock().expect("fake lists lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = lists
+                .iter()
+                .filter(|list| ids.contains(&list["id"]))
+                .cloned()
+                .collect();
+            json!({ "list": list })
+        }
+        "x:MailingList/set" => {
+            let mut lists = state.mailing_lists.lock().expect("fake lists lock");
+            let domains = state.domains.lock().expect("fake domains lock");
+            if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(list) = lists
+                        .iter_mut()
+                        .find(|list| list["id"].as_str() == Some(id.as_str()))
+                    else {
+                        not_updated.insert(
+                            id.clone(),
+                            json!({ "type": "notFound", "description": "Mailing list not found." }),
+                        );
+                        continue;
+                    };
+                    if let Some(patch) = patch.as_object() {
+                        for (field, value) in patch {
+                            if field == "description" || field == "recipients" {
+                                list[field] = value.clone();
+                            }
+                        }
+                    }
+                    updated.insert(id.clone(), Value::Null);
+                }
+                json!({ "updated": updated, "notUpdated": not_updated })
+            } else if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut destroyed = Vec::new();
+                let mut not_destroyed = serde_json::Map::new();
+                for id in destroy {
+                    let Some(id) = id.as_str() else {
+                        continue;
+                    };
+                    if let Some(position) = lists
+                        .iter()
+                        .position(|list| list["id"].as_str() == Some(id))
+                    {
+                        lists.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(
+                            id.to_owned(),
+                            json!({ "type": "notFound", "description": "Mailing list not found." }),
+                        );
+                    }
+                }
+                json!({ "destroyed": destroyed, "notDestroyed": not_destroyed })
+            } else {
+                let new_list = &arguments["create"]["m1"];
+                let name = new_list["name"].as_str().unwrap_or_default();
+                let domain_id = new_list["domainId"].as_str().unwrap_or_default();
+                let domain_name = domains
+                    .iter()
+                    .find(|domain| domain["id"] == domain_id)
+                    .and_then(|domain| domain["name"].as_str());
+                if let Some(domain_name) = domain_name {
+                    if lists
+                        .iter()
+                        .any(|list| list["name"] == name && list["domainId"] == domain_id)
+                    {
+                        json!({
+                            "notCreated": {
+                                "m1": {
+                                    "type": "invalidProperties",
+                                    "description": "A mailing list with this name already exists."
+                                }
+                            }
+                        })
+                    } else {
+                        let id = format!("ml{}", lists.len() + 1);
+                        let email = format!("{name}@{domain_name}");
+                        lists.push(json!({
+                            "id": id,
+                            "name": name,
+                            "domainId": domain_id,
+                            "emailAddress": email,
+                            "description": new_list.get("description").cloned().unwrap_or(Value::Null),
+                            "recipients": new_list["recipients"].clone(),
+                            "aliases": {}
+                        }));
+                        json!({ "created": { "m1": { "id": id } } })
+                    }
+                } else {
+                    json!({
+                        "notCreated": {
+                            "m1": {
+                                "type": "invalidProperties",
+                                "description": "Domain does not exist."
+                            }
+                        }
+                    })
+                }
             }
         }
         "x:Account/query" => {
@@ -931,6 +1085,17 @@ async fn fake_jmap(
                                 mailbox["quotas"]["maxDiskQuota"] = value.clone();
                             } else if path == "description" {
                                 mailbox["description"] = value.clone();
+                            } else if let Some(key) = path.strip_prefix("aliases/") {
+                                if !mailbox["aliases"].is_object() {
+                                    mailbox["aliases"] = json!({});
+                                }
+                                if value.is_null() {
+                                    if let Some(aliases) = mailbox["aliases"].as_object_mut() {
+                                        aliases.remove(key);
+                                    }
+                                } else {
+                                    mailbox["aliases"][key] = value.clone();
+                                }
                             } else if let Some(rest) = path.strip_prefix("credentials/")
                                 && let Some((key, _)) = rest.split_once('/')
                             {
@@ -996,6 +1161,7 @@ async fn fake_jmap(
                             "emailAddress": email,
                             "credentials": new_mailbox["credentials"].clone(),
                             "description": new_mailbox.get("description").cloned().unwrap_or(Value::Null),
+                            "aliases": {},
                             "roles": { "@type": "User" },
                             "permissions": { "@type": "Inherit" },
                             "quotas": new_mailbox["quotas"].clone(),
@@ -1460,4 +1626,477 @@ async fn mailboxes_can_be_updated_suspended_and_deleted() {
         .await;
     assert_eq!(update_deleted.status, StatusCode::CONFLICT);
     assert_eq!(update_deleted.json["code"], "stalwart_rejected");
+}
+
+#[tokio::test]
+async fn aliases_catch_all_and_mailing_lists_are_managed_through_stalwart() {
+    let stalwart_url = spawn_fake_stalwart().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123"
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED);
+    assert_eq!(mailbox.json["aliases"].as_array().map(Vec::len), Some(0));
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/admin/mailboxes/u1/aliases",
+            Some(json!({ "name": "sales", "domain_id": "d1" })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+
+    let invalid_alias = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes/u1/aliases",
+            Some(json!({ "name": "Sales Team", "domain_id": "d1" })),
+        )
+        .await;
+    assert_eq!(invalid_alias.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_alias.json["code"], "validation_error");
+
+    let sales = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes/u1/aliases",
+            Some(json!({
+                "name": " Sales ",
+                "domain_id": "d1",
+                "description": "Sales team"
+            })),
+        )
+        .await;
+    assert_eq!(sales.status, StatusCode::CREATED, "{:?}", sales.json);
+    assert_eq!(sales.json["id"], "u1");
+    assert_eq!(sales.json["aliases"].as_array().map(Vec::len), Some(1));
+    assert_eq!(sales.json["aliases"][0]["key"], "0");
+    assert_eq!(sales.json["aliases"][0]["name"], "sales");
+    assert_eq!(sales.json["aliases"][0]["domain_id"], "d1");
+    assert_eq!(sales.json["aliases"][0]["description"], "Sales team");
+    assert_eq!(sales.json["aliases"][0]["enabled"], true);
+
+    let duplicate_alias = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes/u1/aliases",
+            Some(json!({ "name": "sales", "domain_id": "d1" })),
+        )
+        .await;
+    assert_eq!(duplicate_alias.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate_alias.json["code"], "stalwart_rejected");
+
+    let support = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes/u1/aliases",
+            Some(json!({ "name": "support", "domain_id": "d1" })),
+        )
+        .await;
+    assert_eq!(support.status, StatusCode::CREATED);
+    assert_eq!(support.json["aliases"].as_array().map(Vec::len), Some(2));
+
+    let delete_missing_alias = app
+        .send_csrf(
+            Method::DELETE,
+            "/api/v1/admin/mailboxes/u1/aliases/99",
+            None,
+        )
+        .await;
+    assert_eq!(delete_missing_alias.status, StatusCode::CONFLICT);
+
+    let remaining = app
+        .send_csrf(Method::DELETE, "/api/v1/admin/mailboxes/u1/aliases/0", None)
+        .await;
+    assert_eq!(remaining.status, StatusCode::OK, "{:?}", remaining.json);
+    assert_eq!(remaining.json["aliases"].as_array().map(Vec::len), Some(1));
+    assert_eq!(remaining.json["aliases"][0]["name"], "support");
+
+    let invalid_catch_all = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/domains/d1/catch-all",
+            Some(json!({ "address": "not-an-address" })),
+        )
+        .await;
+    assert_eq!(invalid_catch_all.status, StatusCode::BAD_REQUEST);
+
+    let catch_all = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/domains/d1/catch-all",
+            Some(json!({ "address": " Bounces@Example.COM " })),
+        )
+        .await;
+    assert_eq!(catch_all.status, StatusCode::OK, "{:?}", catch_all.json);
+    assert_eq!(catch_all.json["catch_all"], "bounces@example.com");
+
+    let cleared = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/domains/d1/catch-all",
+            Some(json!({ "address": null })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(cleared.json["catch_all"], Value::Null);
+
+    let missing_domain = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/domains/missing/catch-all",
+            Some(json!({ "address": "bounces@example.com" })),
+        )
+        .await;
+    assert_eq!(missing_domain.status, StatusCode::CONFLICT);
+
+    let no_recipients = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailing-lists",
+            Some(json!({
+                "name": "team",
+                "domain_id": "d1",
+                "recipients": []
+            })),
+        )
+        .await;
+    assert_eq!(no_recipients.status, StatusCode::BAD_REQUEST);
+    assert_eq!(no_recipients.json["code"], "validation_error");
+
+    let bad_recipient = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailing-lists",
+            Some(json!({
+                "name": "team",
+                "domain_id": "d1",
+                "recipients": ["alice@example.com", "not a recipient"]
+            })),
+        )
+        .await;
+    assert_eq!(bad_recipient.status, StatusCode::BAD_REQUEST);
+
+    let team = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailing-lists",
+            Some(json!({
+                "name": " Team ",
+                "domain_id": "d1",
+                "description": "Team distribution",
+                "recipients": [
+                    "ALICE@example.com",
+                    "alice@example.com",
+                    "partner@external.test"
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(team.status, StatusCode::CREATED, "{:?}", team.json);
+    assert_eq!(team.json["id"], "ml1");
+    assert_eq!(team.json["email"], "team@example.com");
+    assert_eq!(team.json["description"], "Team distribution");
+    assert_eq!(
+        team.json["recipients"],
+        json!(["alice@example.com", "partner@external.test"])
+    );
+
+    let duplicate_list = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailing-lists",
+            Some(json!({
+                "name": "team",
+                "domain_id": "d1",
+                "recipients": ["alice@example.com"]
+            })),
+        )
+        .await;
+    assert_eq!(duplicate_list.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate_list.json["code"], "stalwart_rejected");
+
+    let lists = app
+        .send(Method::GET, "/api/v1/admin/mailing-lists", None, &[])
+        .await;
+    assert_eq!(lists.status, StatusCode::OK);
+    assert_eq!(lists.json["items"].as_array().map(Vec::len), Some(1));
+
+    let empty_update = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailing-lists/ml1",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(empty_update.status, StatusCode::BAD_REQUEST);
+
+    let updated = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailing-lists/ml1",
+            Some(json!({
+                "description": "  ",
+                "recipients": ["carol@example.com", "alice@example.com"]
+            })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    assert_eq!(updated.json["description"], Value::Null);
+    assert_eq!(
+        updated.json["recipients"],
+        json!(["alice@example.com", "carol@example.com"])
+    );
+
+    let deleted_list = app
+        .send_csrf(Method::DELETE, "/api/v1/admin/mailing-lists/ml1", None)
+        .await;
+    assert_eq!(deleted_list.status, StatusCode::NO_CONTENT);
+    let empty_lists = app
+        .send(Method::GET, "/api/v1/admin/mailing-lists", None, &[])
+        .await;
+    assert_eq!(empty_lists.json["items"].as_array().map(Vec::len), Some(0));
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .expect("audit items")
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for expected in [
+        "mailbox.alias_created",
+        "mailbox.alias_deleted",
+        "domain.catch_all_updated",
+        "mailing_list.created",
+        "mailing_list.updated",
+        "mailing_list.deleted",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}"
+        );
+    }
+    assert!(!audit.json.to_string().contains("mailbox password 123"));
+    assert!(!audit.json.to_string().contains("stalwart-test-token"));
+}
+
+async fn spawn_fake_dns() -> std::net::SocketAddr {
+    use tokio::net::UdpSocket;
+
+    fn encode_name(name: &str, out: &mut Vec<u8>) {
+        for label in name.trim_end_matches('.').split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+    }
+
+    fn build_response(query: &[u8]) -> Vec<u8> {
+        if query.len() < 12 {
+            return Vec::new();
+        }
+        let mut offset = 12;
+        let mut labels = Vec::new();
+        while offset < query.len() {
+            let length = usize::from(query[offset]);
+            offset += 1;
+            if length == 0 {
+                break;
+            }
+            if offset + length > query.len() {
+                return Vec::new();
+            }
+            labels.push(String::from_utf8_lossy(&query[offset..offset + length]).into_owned());
+            offset += length;
+        }
+        let name = labels.join(".").to_ascii_lowercase();
+        if offset + 4 > query.len() {
+            return Vec::new();
+        }
+        let qtype = u16::from_be_bytes([query[offset], query[offset + 1]]);
+        let question_end = offset + 4;
+        let question = &query[12..question_end];
+
+        let mut rdata = Vec::new();
+        let mut rtype = qtype;
+        let mut rcode = 0u8;
+        match (name.as_str(), qtype) {
+            ("mail.example.com", 1) => {
+                rtype = 1;
+                rdata.extend_from_slice(&[127, 0, 0, 1]);
+            }
+            ("example.com", 15) => {
+                rtype = 15;
+                rdata.extend_from_slice(&10u16.to_be_bytes());
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("example.com", 16) => {
+                rtype = 16;
+                let text = b"v=spf1 mx -all";
+                rdata.push(text.len() as u8);
+                rdata.extend_from_slice(text);
+            }
+            ("_dmarc.example.com", 16) => {
+                rtype = 16;
+                let text = b"v=DMARC1; p=reject";
+                rdata.push(text.len() as u8);
+                rdata.extend_from_slice(text);
+            }
+            ("selector1._domainkey.example.com", 16) => {
+                rtype = 16;
+                let text = b"v=DKIM1; k=ed25519; p=test";
+                rdata.push(text.len() as u8);
+                rdata.extend_from_slice(text);
+            }
+            ("1.0.0.127.in-addr.arpa", 12) => {
+                rtype = 12;
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("mail.example.com", 28) => {
+                rtype = 28;
+            }
+            _ => rcode = 3,
+        }
+        let answer_count = if rdata.is_empty() { 0u16 } else { 1u16 };
+        let mut response = Vec::new();
+        response.extend_from_slice(&query[..2]);
+        response.extend_from_slice(&[0x81, 0x80 | rcode]);
+        response.extend_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&answer_count.to_be_bytes());
+        response.extend_from_slice(&0u16.to_be_bytes());
+        response.extend_from_slice(&0u16.to_be_bytes());
+        response.extend_from_slice(question);
+        if answer_count == 1 {
+            response.extend_from_slice(&[0xC0, 0x0C]);
+            response.extend_from_slice(&rtype.to_be_bytes());
+            response.extend_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&60u32.to_be_bytes());
+            response.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            response.extend_from_slice(&rdata);
+        }
+        response
+    }
+
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("fake DNS should bind");
+    let address = socket.local_addr().expect("fake DNS address");
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 512];
+        loop {
+            let Ok((length, peer)) = socket.recv_from(&mut buffer).await else {
+                break;
+            };
+            let response = build_response(&buffer[..length]);
+            if !response.is_empty() {
+                let _ = socket.send_to(&response, peer).await;
+            }
+        }
+    });
+    address
+}
+
+#[tokio::test]
+async fn doctor_reports_dns_mail_and_core_checks_without_leaking_secrets() {
+    let stalwart_url = spawn_fake_stalwart().await;
+    let dns_address = spawn_fake_dns().await;
+    let settings = DoctorSettings {
+        mail_hostname: Some("mail.example.com".to_owned()),
+        dns_server: Some(dns_address.to_string()),
+    };
+    let mut app = TestApp::with_stalwart_and_doctor(&stalwart_url, settings).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+
+    let report = app
+        .send(Method::GET, "/api/v1/admin/doctor", None, &[])
+        .await;
+    assert_eq!(report.status, StatusCode::OK, "{:?}", report.json);
+    assert_eq!(report.json["summary"]["error"], 0, "{:?}", report.json);
+    assert!(
+        report.json["generated_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+
+    let checks = report.json["checks"]
+        .as_array()
+        .expect("doctor checks should be an array");
+    let check = |id: &str| {
+        checks
+            .iter()
+            .find(|check| check["id"] == id)
+            .unwrap_or_else(|| panic!("missing doctor check {id}"))
+    };
+
+    assert_eq!(check("dmail.version")["status"], "ok");
+    assert_eq!(check("dmail.database")["status"], "ok");
+    assert_eq!(check("stalwart.api")["status"], "ok");
+    assert_eq!(
+        check("stalwart.api")["summary"],
+        "Stalwart management API is reachable (1 domain configured)."
+    );
+    assert_eq!(check("time.clock")["status"], "ok");
+    assert_eq!(check("dns.resolver")["status"], "ok");
+    assert_eq!(check("dns.mx.example.com")["status"], "ok");
+    assert_eq!(check("dns.spf.example.com")["status"], "ok");
+    assert_eq!(check("dns.dmarc.example.com")["status"], "ok");
+    assert_eq!(check("dns.dkim.example.com")["status"], "ok");
+    assert_eq!(check("dns.host.mail.example.com")["status"], "ok");
+    assert_eq!(check("dns.ptr.v4.mail.example.com")["status"], "ok");
+    assert_eq!(check("dns.ptr.v6.mail.example.com")["status"], "skipped");
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["id"] == "mail.ports.mail.example.com")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["id"] == "tls.cert.mail.example.com")
+    );
+    assert!(checks.iter().any(|check| check["id"] == "host.disk"));
+    assert!(checks.iter().any(|check| check["id"] == "host.memory"));
+    assert_eq!(check("relay.connectivity")["status"], "skipped");
+
+    let body = report.json.to_string();
+    assert!(!body.contains("stalwart-test-token"));
+    assert!(!body.contains(MASTER_KEY_HEX));
+    assert!(!body.contains(ADMIN_PASSWORD));
 }

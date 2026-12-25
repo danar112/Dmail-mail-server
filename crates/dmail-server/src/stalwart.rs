@@ -69,6 +69,15 @@ pub struct Domain {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MailboxAlias {
+    pub key: String,
+    pub name: String,
+    pub domain_id: String,
+    pub description: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Mailbox {
     pub id: String,
     pub name: String,
@@ -78,7 +87,32 @@ pub struct Mailbox {
     pub active: bool,
     pub used_disk_quota: u64,
     pub max_disk_quota: Option<u64>,
+    pub aliases: Vec<MailboxAlias>,
     pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MailingList {
+    pub id: String,
+    pub name: String,
+    pub email: String,
+    pub domain_id: String,
+    pub description: Option<String>,
+    pub recipients: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewMailingList<'a> {
+    pub name: &'a str,
+    pub domain_id: &'a str,
+    pub description: Option<&'a str>,
+    pub recipients: &'a [String],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MailingListChanges<'a> {
+    pub description: Option<Option<&'a str>>,
+    pub recipients: Option<&'a [String]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +181,26 @@ impl StalwartClient {
             base_url,
             token: token.trim().to_owned(),
             http,
+        })
+    }
+
+    /// Read the date reported by Stalwart's HTTP server for a clock sanity check.
+    pub async fn server_time(&self) -> Result<std::time::SystemTime, StalwartError> {
+        let response = self
+            .http
+            .get(&self.base_url)
+            .send()
+            .await
+            .map_err(|error| StalwartError::Transport(error.to_string()))?;
+        let date = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse("response has no Date header".to_owned())
+            })?;
+        parse_http_date(date).ok_or_else(|| {
+            StalwartError::InvalidResponse("response Date header could not be parsed".to_owned())
         })
     }
 
@@ -409,6 +463,252 @@ impl StalwartClient {
         Ok(())
     }
 
+    /// Add an alias address to an existing mailbox account.
+    pub async fn add_mailbox_alias(
+        &self,
+        account_id: &str,
+        name: &str,
+        domain_id: &str,
+        description: Option<&str>,
+    ) -> Result<Mailbox, StalwartError> {
+        let current = self
+            .get_account(account_id)
+            .await?
+            .ok_or_else(mailbox_not_found)?;
+        let mailbox = parse_mailbox(&current).ok_or_else(mailbox_not_found)?;
+
+        if mailbox
+            .aliases
+            .iter()
+            .any(|alias| alias.name.eq_ignore_ascii_case(name) && alias.domain_id == domain_id)
+        {
+            return Err(StalwartError::Rejected {
+                kind: "duplicateAlias".to_owned(),
+                description: Some("This mailbox already has that alias address.".to_owned()),
+            });
+        }
+
+        let next_key = next_alias_key(&current);
+        let mut alias = serde_json::Map::new();
+        alias.insert("enable".to_owned(), json!(true));
+        alias.insert("name".to_owned(), json!(name));
+        alias.insert("domainId".to_owned(), json!(domain_id));
+        if let Some(description) = description {
+            alias.insert("description".to_owned(), json!(description));
+        }
+
+        let mut patch = serde_json::Map::new();
+        patch.insert(format!("aliases/{next_key}"), Value::Object(alias));
+        let mut update = serde_json::Map::new();
+        update.insert(account_id.to_owned(), Value::Object(patch));
+        self.apply_account_patch(account_id, update).await?;
+
+        let updated = self
+            .get_account(account_id)
+            .await?
+            .ok_or_else(mailbox_not_found)?;
+        parse_mailbox(&updated).ok_or_else(|| {
+            StalwartError::InvalidResponse("updated account is not a user mailbox".to_owned())
+        })
+    }
+
+    /// Remove an alias from a mailbox account by its Stalwart map key.
+    pub async fn delete_mailbox_alias(
+        &self,
+        account_id: &str,
+        alias_key: &str,
+    ) -> Result<Mailbox, StalwartError> {
+        let current = self
+            .get_account(account_id)
+            .await?
+            .ok_or_else(mailbox_not_found)?;
+        let mailbox = parse_mailbox(&current).ok_or_else(mailbox_not_found)?;
+        if !mailbox.aliases.iter().any(|alias| alias.key == alias_key) {
+            return Err(StalwartError::Rejected {
+                kind: "notFound".to_owned(),
+                description: Some("Alias not found on this mailbox.".to_owned()),
+            });
+        }
+
+        let mut patch = serde_json::Map::new();
+        patch.insert(format!("aliases/{alias_key}"), Value::Null);
+        let mut update = serde_json::Map::new();
+        update.insert(account_id.to_owned(), Value::Object(patch));
+        self.apply_account_patch(account_id, update).await?;
+
+        let updated = self
+            .get_account(account_id)
+            .await?
+            .ok_or_else(mailbox_not_found)?;
+        parse_mailbox(&updated).ok_or_else(|| {
+            StalwartError::InvalidResponse("updated account is not a user mailbox".to_owned())
+        })
+    }
+
+    async fn apply_account_patch(
+        &self,
+        account_id: &str,
+        update: serde_json::Map<String, Value>,
+    ) -> Result<(), StalwartError> {
+        let payload = self
+            .call("x:Account/set", json!({ "update": Value::Object(update) }))
+            .await?;
+        check_update_result(&payload, account_id, "Account/set")
+    }
+
+    /// Set or clear the catch-all address for a domain.
+    pub async fn set_domain_catch_all(
+        &self,
+        domain_id: &str,
+        address: Option<&str>,
+    ) -> Result<Domain, StalwartError> {
+        let mut update = serde_json::Map::new();
+        update.insert(domain_id.to_owned(), json!({ "catchAllAddress": address }));
+        let payload = self
+            .call("x:Domain/set", json!({ "update": Value::Object(update) }))
+            .await?;
+        if let Some(error) = payload
+            .get("notUpdated")
+            .and_then(|value| value.get(domain_id))
+        {
+            return Err(rejected_error(error));
+        }
+        if payload
+            .get("updated")
+            .and_then(|value| value.get(domain_id))
+            .is_none()
+        {
+            return Err(StalwartError::InvalidResponse(
+                "Domain/set returned no updated entry".to_owned(),
+            ));
+        }
+
+        let get = self
+            .call("x:Domain/get", json!({ "ids": [domain_id] }))
+            .await?;
+        let domain = get
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .ok_or_else(|| StalwartError::Rejected {
+                kind: "notFound".to_owned(),
+                description: Some("Domain not found.".to_owned()),
+            })?;
+        parse_domain(domain)
+    }
+
+    /// List mailing lists (distribution groups) from Stalwart.
+    pub async fn list_mailing_lists(&self) -> Result<Vec<MailingList>, StalwartError> {
+        let query = self.call("x:MailingList/query", json!({})).await?;
+        let ids = extract_ids(&query, "MailingList/query")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let get = self
+            .call("x:MailingList/get", json!({ "ids": ids }))
+            .await?;
+        let list = get.get("list").and_then(Value::as_array).ok_or_else(|| {
+            StalwartError::InvalidResponse("MailingList/get has no list".to_owned())
+        })?;
+        list.iter().map(parse_mailing_list).collect()
+    }
+
+    /// Create a mailing list in Stalwart and return the stored object.
+    pub async fn create_mailing_list(
+        &self,
+        list: NewMailingList<'_>,
+    ) -> Result<MailingList, StalwartError> {
+        let mut new_list = json!({
+            "name": list.name,
+            "domainId": list.domain_id,
+            "recipients": recipients_map(list.recipients),
+            "aliases": {}
+        });
+        if let Some(description) = list.description {
+            new_list["description"] = json!(description);
+        }
+
+        let payload = self
+            .call("x:MailingList/set", json!({ "create": { "m1": new_list } }))
+            .await?;
+        if let Some(error) = set_error(&payload, "m1") {
+            return Err(error);
+        }
+        let id = created_id(&payload, "m1", "MailingList/set")?;
+        self.get_mailing_list_required(&id).await
+    }
+
+    /// Update the recipients and/or description of a mailing list.
+    pub async fn update_mailing_list(
+        &self,
+        id: &str,
+        changes: MailingListChanges<'_>,
+    ) -> Result<MailingList, StalwartError> {
+        // Ensure the list exists so a missing id maps to a clear conflict.
+        self.get_mailing_list_required(id).await?;
+
+        let mut patch = serde_json::Map::new();
+        if let Some(recipients) = changes.recipients {
+            patch.insert("recipients".to_owned(), json!(recipients_map(recipients)));
+        }
+        if let Some(description) = changes.description {
+            patch.insert("description".to_owned(), json!(description));
+        }
+        if patch.is_empty() {
+            return Err(StalwartError::InvalidConfiguration(
+                "no mailing list changes were requested".to_owned(),
+            ));
+        }
+
+        let mut update = serde_json::Map::new();
+        update.insert(id.to_owned(), Value::Object(patch));
+        let payload = self
+            .call(
+                "x:MailingList/set",
+                json!({ "update": Value::Object(update) }),
+            )
+            .await?;
+        check_update_result(&payload, id, "MailingList/set")?;
+
+        self.get_mailing_list_required(id).await
+    }
+
+    /// Delete a mailing list from Stalwart.
+    pub async fn delete_mailing_list(&self, id: &str) -> Result<(), StalwartError> {
+        self.get_mailing_list_required(id).await?;
+        let payload = self
+            .call("x:MailingList/set", json!({ "destroy": [id] }))
+            .await?;
+        if let Some(error) = payload.get("notDestroyed").and_then(|value| value.get(id)) {
+            return Err(rejected_error(error));
+        }
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .is_some_and(|destroyed| destroyed.iter().any(|value| value == id));
+        if !destroyed {
+            return Err(StalwartError::InvalidResponse(
+                "MailingList/set did not confirm deletion".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn get_mailing_list_required(&self, id: &str) -> Result<MailingList, StalwartError> {
+        let get = self
+            .call("x:MailingList/get", json!({ "ids": [id] }))
+            .await?;
+        let value = get
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .ok_or_else(|| StalwartError::Rejected {
+                kind: "notFound".to_owned(),
+                description: Some("Mailing list not found.".to_owned()),
+            })?;
+        parse_mailing_list(value)
+    }
+
     async fn get_account(&self, id: &str) -> Result<Option<Value>, StalwartError> {
         let get = self.call("x:Account/get", json!({ "ids": [id] })).await?;
         Ok(get
@@ -542,6 +842,165 @@ pub fn normalize_mailbox_name(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// Normalize and validate a full email address.
+pub fn normalize_email_address(raw: &str) -> Result<String, String> {
+    let address = raw.trim().to_ascii_lowercase();
+    if address.is_empty() {
+        return Err("Enter an email address.".to_owned());
+    }
+    if address.len() > 254 {
+        return Err("Email address must be at most 254 characters.".to_owned());
+    }
+    let Some((local, domain)) = address.split_once('@') else {
+        return Err("Enter a valid email address, for example alice@example.com.".to_owned());
+    };
+    if domain.contains('@') {
+        return Err("Enter a valid email address with a single @ symbol.".to_owned());
+    }
+    if local.is_empty() || local.len() > 64 {
+        return Err("The part before @ must be between 1 and 64 characters.".to_owned());
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return Err(
+            "The part before @ cannot start or end with a dot or contain two dots.".to_owned(),
+        );
+    }
+    if !local.bytes().all(|byte| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || matches!(
+                byte,
+                b'.' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'/'
+                    | b'='
+                    | b'?'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+            )
+    }) {
+        return Err(
+            "The part before @ contains characters that are not allowed in an email address."
+                .to_owned(),
+        );
+    }
+    let domain = normalize_domain_name(domain)?;
+    Ok(format!("{local}@{domain}"))
+}
+
+fn recipients_map(recipients: &[String]) -> Value {
+    let mut map = serde_json::Map::new();
+    for recipient in recipients {
+        map.insert(recipient.clone(), Value::Bool(true));
+    }
+    Value::Object(map)
+}
+
+fn rejected_error(error: &Value) -> StalwartError {
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let description = error
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    StalwartError::Rejected { kind, description }
+}
+
+fn check_update_result(payload: &Value, id: &str, method: &str) -> Result<(), StalwartError> {
+    if let Some(error) = payload.get("notUpdated").and_then(|value| value.get(id)) {
+        return Err(rejected_error(error));
+    }
+    if payload
+        .get("updated")
+        .and_then(|value| value.get(id))
+        .is_none()
+    {
+        return Err(StalwartError::InvalidResponse(format!(
+            "{method} returned no updated entry"
+        )));
+    }
+    Ok(())
+}
+
+fn next_alias_key(account: &Value) -> usize {
+    let used: Vec<usize> = account
+        .get("aliases")
+        .and_then(Value::as_object)
+        .map(|aliases| {
+            aliases
+                .keys()
+                .filter_map(|key| key.parse::<usize>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    (0..)
+        .find(|candidate| !used.contains(candidate))
+        .unwrap_or(0)
+}
+
+fn parse_http_date(value: &str) -> Option<std::time::SystemTime> {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let (_, rest) = value.split_once(", ")?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut time = parts.next()?.split(':');
+    let hour: u64 = time.next()?.parse().ok()?;
+    let minute: u64 = time.next()?.parse().ok()?;
+    let second: u64 = time.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(
+        days as u64 * 86_400 + hour * 3_600 + minute * 60 + second,
+    ))
+}
+
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    // Howard Hinnant's civil-date algorithm; month is 1..=12.
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 fn extract_ids(payload: &Value, method: &str) -> Result<Vec<String>, StalwartError> {
     let ids = payload
         .get("ids")
@@ -626,10 +1085,89 @@ fn parse_mailbox(value: &Value) -> Option<Mailbox> {
             .get("quotas")
             .and_then(|quotas| quotas.get("maxDiskQuota"))
             .and_then(Value::as_u64),
+        aliases: parse_mailbox_aliases(value),
         created_at: value
             .get("createdAt")
             .and_then(Value::as_str)
             .map(str::to_owned),
+    })
+}
+
+fn parse_mailbox_aliases(value: &Value) -> Vec<MailboxAlias> {
+    let mut aliases: Vec<MailboxAlias> = value
+        .get("aliases")
+        .and_then(Value::as_object)
+        .map(|aliases| {
+            aliases
+                .iter()
+                .filter_map(|(key, alias)| {
+                    Some(MailboxAlias {
+                        key: key.clone(),
+                        name: alias.get("name")?.as_str()?.to_owned(),
+                        domain_id: alias.get("domainId")?.as_str()?.to_owned(),
+                        description: alias
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .filter(|description| !description.is_empty())
+                            .map(str::to_owned),
+                        enabled: alias.get("enable").and_then(Value::as_bool).unwrap_or(true),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    aliases.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.domain_id.cmp(&right.domain_id))
+    });
+    aliases
+}
+
+fn parse_mailing_list(value: &Value) -> Result<MailingList, StalwartError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("mailing list has no id".to_owned()))?
+        .to_owned();
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("mailing list has no name".to_owned()))?
+        .to_owned();
+    let domain_id = value
+        .get("domainId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("mailing list has no domainId".to_owned()))?
+        .to_owned();
+    let email = value
+        .get("emailAddress")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{name}@?"));
+    let mut recipients: Vec<String> = value
+        .get("recipients")
+        .and_then(Value::as_object)
+        .map(|recipients| {
+            recipients
+                .iter()
+                .filter(|(_, enabled)| enabled.as_bool().unwrap_or(true))
+                .map(|(address, _)| address.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    recipients.sort();
+    Ok(MailingList {
+        id,
+        name,
+        email,
+        domain_id,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+            .map(str::to_owned),
+        recipients,
     })
 }
 
@@ -731,6 +1269,42 @@ mod tests {
                 "{input:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn normalizes_and_validates_email_addresses() {
+        assert_eq!(
+            normalize_email_address(" Support+Team@Example.COM ").unwrap(),
+            "support+team@example.com"
+        );
+        for input in [
+            "",
+            "alice",
+            "@example.com",
+            "alice@",
+            "alice@@example.com",
+            "alice@example",
+            ".alice@example.com",
+            "alice..smith@example.com",
+            "alice smith@example.com",
+        ] {
+            assert!(
+                normalize_email_address(input).is_err(),
+                "{input:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_http_dates() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs()),
+            Some(784_111_777)
+        );
+        assert!(parse_http_date("not a date").is_none());
+        assert!(parse_http_date("Sun, 06 Foo 1994 08:49:37 GMT").is_none());
     }
 
     #[test]

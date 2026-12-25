@@ -4,6 +4,7 @@ mod admin;
 mod auth;
 pub mod crypto;
 mod db;
+pub mod doctor;
 mod error;
 mod password;
 mod setup;
@@ -27,6 +28,7 @@ use tower_http::{
 
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
+use doctor::DoctorSettings;
 use stalwart::StalwartClient;
 
 /// Short service name used in health and metadata responses.
@@ -51,6 +53,7 @@ pub struct AppState {
     pub(crate) master_key: Arc<MasterKey>,
     pub(crate) cookie_secure: bool,
     pub(crate) stalwart: Option<StalwartClient>,
+    pub(crate) doctor_settings: DoctorSettings,
 }
 
 impl AppState {
@@ -66,6 +69,7 @@ impl AppState {
             master_key: Arc::new(master_key),
             cookie_secure,
             stalwart: None,
+            doctor_settings: DoctorSettings::default(),
         }
     }
 
@@ -73,6 +77,13 @@ impl AppState {
     #[must_use]
     pub fn with_stalwart(mut self, stalwart: Option<StalwartClient>) -> Self {
         self.stalwart = stalwart;
+        self
+    }
+
+    /// Configure Dmail Doctor hostname and DNS settings.
+    #[must_use]
+    pub fn with_doctor_settings(mut self, settings: DoctorSettings) -> Self {
+        self.doctor_settings = settings;
         self
     }
 }
@@ -159,7 +170,28 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/admin/mailboxes/{id}",
             patch(admin::update_mailbox).delete(admin::delete_mailbox),
-        );
+        )
+        .route(
+            "/admin/mailboxes/{id}/aliases",
+            post(admin::create_mailbox_alias),
+        )
+        .route(
+            "/admin/mailboxes/{id}/aliases/{key}",
+            axum::routing::delete(admin::delete_mailbox_alias),
+        )
+        .route(
+            "/admin/domains/{id}/catch-all",
+            patch(admin::update_domain_catch_all),
+        )
+        .route(
+            "/admin/mailing-lists",
+            get(admin::list_mailing_lists).post(admin::create_mailing_list),
+        )
+        .route(
+            "/admin/mailing-lists/{id}",
+            patch(admin::update_mailing_list).delete(admin::delete_mailing_list),
+        )
+        .route("/admin/doctor", get(admin::doctor));
 
     let api = Router::new()
         .nest("/v1", api_v1)
