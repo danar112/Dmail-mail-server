@@ -129,6 +129,22 @@ Domain and mailbox operations have been verified against a live **Stalwart v1.3.
 
 The web client includes the first-run setup screen (`/setup`), password sign-in (`/login`), TOTP enrollment and verification with QR code and recovery codes (`/login/totp`), and the authenticated admin page (`/admin`) with system overview, recent security activity, administrator management for superadmins, and single-session/all-session sign-out. Setup → TOTP enrollment → sign-out → TOTP sign-in → admin creation → second-admin TOTP enrollment has been verified end-to-end in a headless Chrome browser against the local server.
 
+### Run with Docker Compose (pre-alpha)
+
+The repository includes a two-service Compose stack (`stalwartlabs/stalwart:v1.3.2` + `dmail-mail-server:local`) and a multi-stage `Dockerfile`. The stack has been built and exercised end-to-end on rootless Docker 29.1.3: setup, TOTP, login, domain DNS records, mailbox creation, password reset, quota update, suspend/activate, deletion, and a second administrator all worked against the containerized Stalwart engine.
+
+```bash
+cp .env.example .env
+# Set DMAIL_MASTER_KEY (openssl rand -hex 32) and DMAIL_SETUP_TOKEN (openssl rand -hex 24).
+docker compose up -d --build
+# Dmail is published on 127.0.0.1:${DMAIL_HTTP_PORT:-8080};
+# Stalwart HTTP is published on 127.0.0.1:${STALWART_HTTP_PORT:-8081} only for local administration.
+```
+
+On a fresh volume Stalwart starts in bootstrap mode. Complete its bootstrap through the loopback HTTP endpoint, restart the Stalwart service, create an API key with `x:ApiKey/set`, add it as `DMAIL_STALWART_TOKEN` in `.env`, then run `docker compose up -d dmail`. A guided setup script that automates this bootstrap is the next milestone; the Compose stack is intended for development and validation until that script and the production guide are complete.
+
+Measured idle memory on the development host during the Compose validation: about **157 MiB for Stalwart** and **82 MiB for Dmail** (~239 MiB total). This is an initial development measurement, not a VPS benchmark.
+
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 
 ## Versioning and changelog

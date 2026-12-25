@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add `PATCH`/`DELETE /api/v1/admin/mailboxes/{id}` for password reset, quota changes, suspend/activate, and deletion, with CSRF enforcement, validation, Stalwart JMAP patch semantics, audit entries (`mailbox.updated`, `mailbox.deleted`), and safe handling of administrator accounts.
 - Add a per-mailbox Manage panel in the admin console for resetting passwords, updating quotas, suspending/reactivating mailboxes, and deleting with explicit confirmation.
 - Verify domain creation, DNS record display, mailbox creation, password reset, quota update, suspend/activate, deletion, and administrator-role restrictions end-to-end in a real browser against a live local Stalwart v1.3.2 server using a management API key.
+- Add a multi-stage `Dockerfile` (SvelteKit static build, Rust release build on `rust:1.100.1-bookworm`, non-root Debian slim runtime with health check) and `.dockerignore`.
+- Add a two-service `compose.yaml` with pinned `stalwartlabs/stalwart:v1.3.2`, loopback-only HTTP administration ports, configurable public mail ports, persistent volumes, health checks, and `.env.example`.
+- Treat an empty `DMAIL_STALWART_TOKEN` as integration-disabled so Compose can boot before Stalwart is bootstrapped; only a token without a URL is a configuration error.
+- Validate the full Docker Compose stack on rootless Docker 29.1.3: image build, Stalwart bootstrap, API key creation, full browser flow, and mailbox lifecycle. Measured idle memory: ~157 MiB Stalwart + ~82 MiB Dmail.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

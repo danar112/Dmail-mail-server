@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.env
+.env.*
+!.env.example
+target
+data
+node_modules
+apps/web/node_modules
+apps/web/.svelte-kit
+apps/web/build
+*.log
+*.db
+*.sqlite
+tmp

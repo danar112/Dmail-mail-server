@@ -92,11 +92,15 @@ fn read_stalwart_client() -> Result<Option<StalwartClient>, Box<dyn std::error::
         .filter(|value| !value.is_empty());
 
     match (url, token) {
-        (None, None) => Ok(None),
+        // An empty token disables the integration. This keeps first boot simple:
+        // the token is added after Stalwart has been bootstrapped.
+        (_, None) => Ok(None),
         (Some(url), Some(token)) => StalwartClient::new(&url, &token)
             .map(Some)
             .map_err(|error| format!("invalid Stalwart configuration: {error}").into()),
-        _ => Err("DMAIL_STALWART_URL and DMAIL_STALWART_TOKEN must be configured together".into()),
+        (None, Some(_)) => {
+            Err("DMAIL_STALWART_URL is required when DMAIL_STALWART_TOKEN is set".into())
+        }
     }
 }
 
