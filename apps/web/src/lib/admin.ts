@@ -18,6 +18,7 @@ export type Domain = {
 	aliases: string[];
 	catch_all: string | null;
 	created_at: string | null;
+	dns_zone_file: string | null;
 };
 
 export type DomainListResponse = {

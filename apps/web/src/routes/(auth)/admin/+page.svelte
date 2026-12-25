@@ -29,6 +29,7 @@
 	let creatingDomain = $state(false);
 	let domainFormError = $state('');
 	let domainFormSuccess = $state('');
+	let copiedDomainId = $state<string | null>(null);
 
 	let mailboxes = $state<Mailbox[]>([]);
 	let mailboxesError = $state('');
@@ -185,6 +186,16 @@
 			mailboxFormError = messageFor(error);
 		} finally {
 			creatingMailbox = false;
+		}
+	}
+
+	async function copyDomainRecords(domain: Domain) {
+		if (!domain.dns_zone_file) return;
+		try {
+			await navigator.clipboard.writeText(domain.dns_zone_file);
+			copiedDomainId = domain.id;
+		} catch {
+			copiedDomainId = null;
 		}
 	}
 
@@ -533,8 +544,28 @@
 								<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
 									{#each domains as domain (domain.id)}
 										<tr>
-											<td class="px-3 py-3 font-medium text-slate-900 dark:text-slate-100">
-												{domain.name}
+											<td class="px-3 py-3 align-top">
+												<p class="font-medium text-slate-900 dark:text-slate-100">{domain.name}</p>
+												{#if domain.dns_zone_file}
+													<details class="mt-1">
+														<summary
+															class="cursor-pointer text-xs font-semibold text-blue-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300"
+														>
+															DNS records
+														</summary>
+														<div class="mt-2 max-w-xl">
+															<pre
+																class="overflow-x-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-5 text-slate-200">{domain.dns_zone_file}</pre>
+															<button
+																type="button"
+																class="mt-2 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+																onclick={() => void copyDomainRecords(domain)}
+															>
+																{copiedDomainId === domain.id ? 'Copied' : 'Copy DNS records'}
+															</button>
+														</div>
+													</details>
+												{/if}
 											</td>
 											<td class="px-3 py-3">
 												<span

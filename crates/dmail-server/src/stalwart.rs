@@ -65,6 +65,7 @@ pub struct Domain {
     pub aliases: Vec<String>,
     pub catch_all: Option<String>,
     pub created_at: Option<String>,
+    pub dns_zone_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -501,6 +502,10 @@ fn parse_domain(value: &Value) -> Result<Domain, StalwartError> {
             .map(str::to_owned),
         created_at: value
             .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        dns_zone_file: value
+            .get("dnsZoneFile")
             .and_then(Value::as_str)
             .map(str::to_owned),
     })

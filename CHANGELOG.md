@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a Domains section to the admin console for adding and listing Stalwart domains, plus a Stalwart engine status card; verified end-to-end against a local JMAP stub.
 - Extend the Stalwart client with mailbox listing and creation (`x:Account/query/get/set`), excluding administrator and group accounts, with local-part normalization, password rules, quota bounds (default 1024 MB, maximum 102400 MB), and safe error mapping.
 - Add `GET`/`POST /api/v1/admin/mailboxes` with CSRF enforcement, audit logging as `mailbox.created`, and a Mailboxes section in the admin console for creating mailboxes and viewing storage usage.
-- Verify domain and mailbox creation end-to-end in a real browser against a live local Stalwart v1.3.2 server using a management API key.
+- Include each domain's Stalwart-generated DNS zone file in the domain list and add an expandable DNS records view with a copy button in the admin console.
+- Verify domain creation, DNS record display, and mailbox creation end-to-end in a real browser against a live local Stalwart v1.3.2 server using a management API key.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

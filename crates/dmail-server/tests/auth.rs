@@ -883,7 +883,8 @@ async fn fake_jmap(
                     "aliases": {},
                     "description": null,
                     "catchAllAddress": null,
-                    "createdAt": "2026-12-25T00:00:00Z"
+                    "createdAt": "2026-12-25T00:00:00Z",
+                    "dnsZoneFile": format!("{name}. IN MX 10 mail.example.test.\n{name}. IN TXT \"v=spf1 mx -all\"")
                 }));
                 json!({ "created": { "new1": { "id": id } } })
             }
@@ -1056,6 +1057,11 @@ async fn domains_require_stalwart_configuration_and_are_created_through_the_engi
     assert_eq!(created.json["id"], "d1");
     assert_eq!(created.json["name"], "example.com");
     assert_eq!(created.json["enabled"], true);
+    assert!(
+        created.json["dns_zone_file"]
+            .as_str()
+            .is_some_and(|zone| zone.contains("MX 10 mail.example.test."))
+    );
 
     let list = app
         .send(Method::GET, "/api/v1/admin/domains", None, &[])

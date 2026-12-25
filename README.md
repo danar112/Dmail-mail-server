@@ -123,7 +123,7 @@ export DMAIL_STALWART_URL="http://127.0.0.1:8080"      # internal Stalwart base 
 export DMAIL_STALWART_TOKEN="<management API token>"  # sent as a bearer token to /jmap/
 ```
 
-When both are present, the admin console can list and create domains and mailboxes through Stalwart's JMAP management API. When they are absent, these endpoints return `503 stalwart_not_configured` and the rest of Dmail continues to work.
+When both are present, the admin console can list and create domains and mailboxes through Stalwart's JMAP management API and display the DNS zone file Stalwart generates for each domain. When they are absent, these endpoints return `503 stalwart_not_configured` and the rest of Dmail continues to work.
 
 Domain and mailbox operations have been verified against a live **Stalwart v1.3.2** server running locally (bootstrapped from the official release binary, with an API key issued through the management API) as well as against an in-process JMAP stub in automated tests. Docker Compose packaging and the full CloudPanel deployment remain the next validation step.
 
