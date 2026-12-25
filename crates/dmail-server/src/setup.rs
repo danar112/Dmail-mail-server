@@ -40,10 +40,52 @@ struct AdminResponse {
     role: &'static str,
 }
 
-struct ValidatedSetup {
-    name: String,
-    email: String,
-    password: String,
+pub(crate) struct ValidatedAdmin {
+    pub(crate) name: String,
+    pub(crate) email: String,
+    pub(crate) password: String,
+}
+
+impl ValidatedAdmin {
+    pub(crate) fn parse(name: String, email: String, password: String) -> Result<Self, ApiError> {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name.chars().count() > MAX_NAME_LENGTH {
+            return Err(ApiError::bad_request(format!(
+                "Name must be between 1 and {MAX_NAME_LENGTH} characters."
+            )));
+        }
+
+        let email = email.trim().to_ascii_lowercase();
+        if !is_valid_email(&email) {
+            return Err(ApiError::bad_request("Enter a valid email address."));
+        }
+
+        let password_length = password.chars().count();
+        if password_length < MIN_PASSWORD_LENGTH {
+            return Err(ApiError::bad_request(format!(
+                "Password must be at least {MIN_PASSWORD_LENGTH} characters."
+            )));
+        }
+        if password_length > MAX_PASSWORD_LENGTH {
+            return Err(ApiError::bad_request(format!(
+                "Password must be at most {MAX_PASSWORD_LENGTH} characters."
+            )));
+        }
+        if password.chars().all(char::is_whitespace) {
+            return Err(ApiError::bad_request("Password cannot be only whitespace."));
+        }
+        if password.eq_ignore_ascii_case(&email) {
+            return Err(ApiError::bad_request(
+                "Password must not be the same as the email address.",
+            ));
+        }
+
+        Ok(Self {
+            name,
+            email,
+            password,
+        })
+    }
 }
 
 pub(crate) async fn status(
@@ -92,7 +134,7 @@ pub(crate) async fn complete(
 
     let Json(payload) =
         payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
-    let validated = validate_request(payload)?;
+    let validated = ValidatedAdmin::parse(payload.name, payload.email, payload.password)?;
 
     let password_hash = hash_password(validated.password).await.map_err(|error| {
         tracing::error!(%error, "password hashing failed during setup");
@@ -168,47 +210,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         return false;
     }
     bool::from(left.ct_eq(right))
-}
-
-fn validate_request(payload: SetupRequest) -> Result<ValidatedSetup, ApiError> {
-    let name = payload.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > MAX_NAME_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "Name must be between 1 and {MAX_NAME_LENGTH} characters."
-        )));
-    }
-
-    let email = payload.email.trim().to_ascii_lowercase();
-    if !is_valid_email(&email) {
-        return Err(ApiError::bad_request("Enter a valid email address."));
-    }
-
-    let password = payload.password;
-    let password_length = password.chars().count();
-    if password_length < MIN_PASSWORD_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "Password must be at least {MIN_PASSWORD_LENGTH} characters."
-        )));
-    }
-    if password_length > MAX_PASSWORD_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "Password must be at most {MAX_PASSWORD_LENGTH} characters."
-        )));
-    }
-    if password.chars().all(char::is_whitespace) {
-        return Err(ApiError::bad_request("Password cannot be only whitespace."));
-    }
-    if password.eq_ignore_ascii_case(&email) {
-        return Err(ApiError::bad_request(
-            "Password must not be the same as the email address.",
-        ));
-    }
-
-    Ok(ValidatedSetup {
-        name,
-        email,
-        password,
-    })
 }
 
 fn is_valid_email(email: &str) -> bool {

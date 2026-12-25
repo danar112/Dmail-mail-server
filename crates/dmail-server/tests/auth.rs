@@ -152,11 +152,15 @@ impl TestApp {
     }
 
     async fn login(&mut self, password: &str) -> TestResponse {
+        self.login_as(ADMIN_EMAIL, password).await
+    }
+
+    async fn login_as(&mut self, email: &str, password: &str) -> TestResponse {
         self.send(
             Method::POST,
             "/api/v1/auth/login",
             Some(json!({
-                "email": ADMIN_EMAIL,
+                "email": email,
                 "password": password
             })),
             &[],
@@ -539,4 +543,254 @@ async fn idle_and_expired_sessions_are_rejected() {
     .await
     .expect("session should update");
     assert_eq!(app.session().await.json["authenticated"], false);
+}
+
+#[tokio::test]
+async fn admin_api_requires_verified_session_and_csrf() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+
+    let unauthenticated = app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthenticated.json["code"], "not_authenticated");
+
+    app.login_ok().await;
+    let partial = app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(partial.status, StatusCode::FORBIDDEN);
+    assert_eq!(partial.json["code"], "totp_required");
+
+    complete_totp_enrollment(&mut app).await;
+
+    let overview = app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(overview.status, StatusCode::OK);
+    assert_eq!(overview.json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(overview.json["setup_completed"], true);
+    assert_eq!(overview.json["admin_count"], 1);
+    assert_eq!(overview.json["active_admin_count"], 1);
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "No CSRF",
+                "email": "nocsrf@example.com",
+                "password": "another correct horse battery"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+}
+
+#[tokio::test]
+async fn superadmin_manages_admins_and_regular_admin_is_forbidden() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let new_admin = json!({
+        "name": "Second Admin",
+        "email": "Second@Example.com",
+        "password": "another correct horse battery",
+        "role": "admin"
+    });
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(new_admin.clone()),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json);
+    assert_eq!(created.json["email"], "second@example.com");
+    assert_eq!(created.json["role"], "admin");
+    assert_eq!(created.json["is_active"], true);
+    assert_eq!(created.json["totp_enabled"], false);
+    let second_admin_id = created.json["id"]
+        .as_i64()
+        .expect("created admin should have an id");
+
+    let duplicate = app
+        .send_csrf(Method::POST, "/api/v1/admin/admins", Some(new_admin))
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.json["code"], "email_in_use");
+
+    let invalid_role = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Bad Role",
+                "email": "bad-role@example.com",
+                "password": "another correct horse battery",
+                "role": "owner"
+            })),
+        )
+        .await;
+    assert_eq!(invalid_role.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_role.json["code"], "validation_error");
+
+    let weak_password = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Weak Password",
+                "email": "weak@example.com",
+                "password": "short",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(weak_password.status, StatusCode::BAD_REQUEST);
+    assert_eq!(weak_password.json["code"], "validation_error");
+
+    let admins = app
+        .send(Method::GET, "/api/v1/admin/admins", None, &[])
+        .await;
+    assert_eq!(admins.status, StatusCode::OK);
+    let items = admins.json["items"]
+        .as_array()
+        .expect("admin list should contain items");
+    assert_eq!(items.len(), 2);
+    let admins_body = admins.json.to_string();
+    assert!(!admins_body.contains("password_hash"));
+    assert!(!admins_body.contains("$argon2"));
+    assert!(!admins_body.contains("totp_secret"));
+    assert!(!admins_body.contains("correct horse battery"));
+    assert!(!admins_body.contains("another correct horse battery"));
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert_eq!(audit.json["items"][0]["action"], "admin.created");
+    assert_eq!(audit.json["items"][0]["actor_id"], 1);
+    assert_eq!(
+        audit.json["items"][0]["target_id"],
+        second_admin_id.to_string()
+    );
+    let audit_body = audit.json.to_string();
+    assert!(!audit_body.contains("$argon2"));
+    assert!(!audit_body.contains("another correct horse battery"));
+
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+
+    let new_admin_login = app
+        .login_as("second@example.com", "another correct horse battery")
+        .await;
+    assert_eq!(new_admin_login.status, StatusCode::OK);
+    assert_eq!(new_admin_login.json["next"], "totp_setup");
+
+    let partial_overview = app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(partial_overview.status, StatusCode::FORBIDDEN);
+    assert_eq!(partial_overview.json["code"], "totp_required");
+
+    complete_totp_enrollment(&mut app).await;
+
+    let overview = app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(overview.status, StatusCode::OK);
+    assert_eq!(overview.json["admin_count"], 2);
+
+    let list_forbidden = app
+        .send(Method::GET, "/api/v1/admin/admins", None, &[])
+        .await;
+    assert_eq!(list_forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(list_forbidden.json["code"], "forbidden");
+
+    let create_forbidden = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Third Admin",
+                "email": "third@example.com",
+                "password": "another correct horse battery",
+                "role": "superadmin"
+            })),
+        )
+        .await;
+    assert_eq!(create_forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(create_forbidden.json["code"], "forbidden");
+
+    let audit_for_regular_admin = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit_for_regular_admin.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn audit_logs_are_paginated_and_limits_are_clamped() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let first_page = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?limit=2&offset=0",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(first_page.status, StatusCode::OK);
+    assert_eq!(first_page.json["limit"], 2);
+    assert_eq!(first_page.json["offset"], 0);
+    assert_eq!(first_page.json["items"].as_array().map(Vec::len), Some(2));
+    assert!(first_page.json["total"].as_i64().unwrap_or(0) >= 3);
+
+    let second_page = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?limit=2&offset=2",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(second_page.status, StatusCode::OK);
+    assert_ne!(
+        first_page.json["items"][0]["id"],
+        second_page.json["items"][0]["id"]
+    );
+
+    let clamped = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?limit=1000&offset=-5",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(clamped.status, StatusCode::OK);
+    assert_eq!(clamped.json["limit"], 100);
+    assert_eq!(clamped.json["offset"], 0);
+
+    let invalid = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?limit=not-a-number",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid.json["code"], "validation_error");
 }

@@ -1,5 +1,6 @@
 //! HTTP application for Dmail Mail Server.
 
+mod admin;
 mod auth;
 pub mod crypto;
 mod db;
@@ -129,7 +130,13 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/auth/session", get(auth::session_info))
         .route("/auth/totp/setup", post(auth::totp_setup))
         .route("/auth/totp/enable", post(auth::totp_enable))
-        .route("/auth/totp/verify", post(auth::totp_verify));
+        .route("/auth/totp/verify", post(auth::totp_verify))
+        .route("/admin/overview", get(admin::overview))
+        .route(
+            "/admin/admins",
+            get(admin::list_admins).post(admin::create_admin),
+        )
+        .route("/admin/audit-logs", get(admin::audit_logs));
 
     let api = Router::new()
         .nest("/v1", api_v1)

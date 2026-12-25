@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Add required `DMAIL_MASTER_KEY` configuration and `DMAIL_COOKIE_SECURE` for local HTTP development.
 - Add web client screens for first-run setup (`/setup`), password sign-in (`/login`), TOTP enrollment and verification (`/login/totp`) with QR code and recovery-code handoff, and an authenticated admin landing page (`/admin`) with sign-out and sign-out-all actions.
 - Add a shared browser API helper with JSON error handling, same-origin credentials, and automatic `X-CSRF-Token` header support, plus a landing-page sign-in link.
+- Add a verified-session admin extractor and protected admin API: `GET /api/v1/admin/overview`, `GET /api/v1/admin/audit-logs` with pagination and clamped limits, and superadmin-only `GET`/`POST /api/v1/admin/admins` with shared credential validation, Argon2id hashing, duplicate-email protection, and audit entries.
+- Expand the admin console with system overview cards, recent security activity, an administrator directory with TOTP status, and a superadmin-only add-administrator form; regular admins cannot manage administrator accounts.
 - Add `scripts/preflight.sh` for checking Docker, Compose, mail ports, time sync, disk, and network before installation.
 - Add repository trust files: security policy, contribution guide, code of conduct, issue and pull request templates, Dependabot configuration, and CI checks.
 

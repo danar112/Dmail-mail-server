@@ -1,19 +1,49 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import dmailMark from '../../../lib/assets/dmail-mark.svg';
+	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../../lib/api';
 	import { fetchSession, logout, type AdminSummary } from '../../../lib/auth';
+	import {
+		createAdmin,
+		fetchAdmins,
+		fetchAuditLogs,
+		fetchOverview,
+		type AdminListItem,
+		type AuditLogItem,
+		type Overview
+	} from '../../../lib/admin';
 
 	let admin = $state<AdminSummary | null>(null);
+	let overview = $state<Overview | null>(null);
+	let admins = $state<AdminListItem[]>([]);
+	let auditLogs = $state<AuditLogItem[]>([]);
+	let auditTotal = $state(0);
 	let loading = $state(true);
+	let dashboardLoading = $state(false);
 	let loadError = $state('');
 	let actionError = $state('');
 	let actionInProgress = $state<'current' | 'all' | null>(null);
 
+	let formOpen = $state(false);
+	let newName = $state('');
+	let newEmail = $state('');
+	let newPassword = $state('');
+	let newRole = $state<'admin' | 'superadmin'>('admin');
+	let creating = $state(false);
+	let formError = $state('');
+	let formSuccess = $state('');
+
+	const isSuperadmin = $derived(admin?.role === 'superadmin');
+
 	onMount(() => {
 		void initialise();
 	});
+
+	function messageFor(error: unknown): string {
+		if (error instanceof ApiError) return error.message;
+		return 'Something went wrong. Please try again.';
+	}
 
 	async function initialise() {
 		loading = true;
@@ -29,11 +59,32 @@
 				return;
 			}
 			admin = session.admin;
+			await refreshDashboard();
 		} catch (error) {
-			loadError =
-				error instanceof ApiError ? error.message : 'Unable to load your session. Please try again.';
+			loadError = messageFor(error);
 		} finally {
 			loading = false;
+		}
+	}
+
+	async function refreshDashboard() {
+		if (!admin) return;
+		dashboardLoading = true;
+		actionError = '';
+		try {
+			const [nextOverview, nextAudit, nextAdmins] = await Promise.all([
+				fetchOverview(),
+				fetchAuditLogs(12, 0),
+				admin.role === 'superadmin' ? fetchAdmins() : Promise.resolve({ items: [] })
+			]);
+			overview = nextOverview;
+			auditLogs = nextAudit.items;
+			auditTotal = nextAudit.total;
+			admins = nextAdmins.items;
+		} catch (error) {
+			actionError = messageFor(error);
+		} finally {
+			dashboardLoading = false;
 		}
 	}
 
@@ -44,15 +95,98 @@
 			await logout(scope);
 			await goto('/login', { replaceState: true });
 		} catch (error) {
-			actionError =
-				error instanceof ApiError ? error.message : 'Unable to sign out. Please try again.';
+			actionError = messageFor(error);
 		} finally {
 			actionInProgress = null;
 		}
 	}
 
+	function toggleAddForm() {
+		formOpen = !formOpen;
+		formError = '';
+		formSuccess = '';
+	}
+
+	async function handleCreateAdmin(event: SubmitEvent) {
+		event.preventDefault();
+		formError = '';
+		formSuccess = '';
+
+		if (!newName.trim()) {
+			formError = 'Enter the administrator name.';
+			return;
+		}
+		if (newPassword.length < 12) {
+			formError = 'Password must be at least 12 characters.';
+			return;
+		}
+
+		creating = true;
+		try {
+			const created = await createAdmin({
+				name: newName,
+				email: newEmail,
+				password: newPassword,
+				role: newRole
+			});
+			formSuccess = `${created.email} was added as ${created.role}. They must enroll two-factor authentication at first sign-in.`;
+			newName = '';
+			newEmail = '';
+			newPassword = '';
+			newRole = 'admin';
+			await refreshDashboard();
+		} catch (error) {
+			formError = messageFor(error);
+		} finally {
+			creating = false;
+		}
+	}
+
+	const actionLabels: Record<string, string> = {
+		'setup.completed': 'Initial administrator created',
+		'auth.password_accepted': 'Password accepted',
+		'auth.login_succeeded': 'Signed in',
+		'auth.login_failed': 'Sign-in failed',
+		'auth.totp_enabled': 'Two-factor authentication enabled',
+		'auth.totp_failed': 'TOTP verification failed',
+		'auth.recovery_code_failed': 'Recovery code failed',
+		'auth.logout': 'Signed out',
+		'auth.logout_all': 'Signed out of all sessions',
+		'admin.created': 'Administrator created'
+	};
+
+	function actionLabel(action: string): string {
+		return actionLabels[action] ?? action;
+	}
+
+	function actorLabel(entry: AuditLogItem): string {
+		if (entry.actor_type === 'admin') {
+			const match = admins.find((item) => item.id === entry.actor_id);
+			return match ? match.email : `Administrator #${entry.actor_id}`;
+		}
+		if (entry.actor_type === 'setup') return 'Initial setup';
+		if (entry.actor_type === 'system') return 'Dmail';
+		return 'Unauthenticated';
+	}
+
+	function formatDate(value: string | null): string {
+		if (!value) return 'Never';
+		const date = new Date(value);
+		if (Number.isNaN(date.getTime())) return value;
+		return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(
+			date
+		);
+	}
+
+	const inputClass =
+		'mt-1.5 block w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100 dark:placeholder:text-slate-500';
+	const labelClass = 'block text-sm font-medium text-slate-700 dark:text-slate-200';
+	const primaryButtonClass =
+		'inline-flex items-center justify-center rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:focus-visible:ring-offset-slate-900';
 	const secondaryButtonClass =
 		'inline-flex items-center justify-center rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800';
+	const cardClass =
+		'rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60';
 </script>
 
 <svelte:head>
@@ -61,7 +195,7 @@
 
 <div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
 	<header class="border-b border-slate-200 bg-white/80 backdrop-blur dark:border-slate-800 dark:bg-slate-900/70">
-		<div class="mx-auto flex max-w-5xl items-center justify-between gap-4 px-6 py-4">
+		<div class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-6 py-4">
 			<a
 				href="/admin"
 				class="flex items-center gap-3 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
@@ -90,7 +224,7 @@
 		</div>
 	</header>
 
-	<main class="mx-auto max-w-5xl px-6 py-10">
+	<main class="mx-auto max-w-6xl px-6 py-10">
 		{#if loading}
 			<p class="text-sm text-slate-600 dark:text-slate-300" role="status">Loading admin session…</p>
 		{:else if loadError}
@@ -104,18 +238,22 @@
 				Try again
 			</button>
 		{:else if admin}
-			<div class="max-w-2xl">
-				<p class="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">
-					Admin console
-				</p>
-				<h1 class="mt-3 text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
-					Welcome, {admin.name}
-				</h1>
-				<p class="mt-4 leading-7 text-slate-600 dark:text-slate-300">
-					You are signed in as a superadmin with verified two-factor authentication. The admin
-					console is being built in small, tested steps; domain, mailbox, and mail-server management
-					will appear here as each part is completed.
-				</p>
+			<div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+				<div class="max-w-2xl">
+					<p class="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">
+						Admin console
+					</p>
+					<h1 class="mt-3 text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
+						Welcome, {admin.name}
+					</h1>
+					<p class="mt-3 leading-7 text-slate-600 dark:text-slate-300">
+						Signed in as a {admin.role} with verified two-factor authentication. This is the
+						foundation of the admin console; mail-server management is added in the next milestones.
+					</p>
+				</div>
+				{#if dashboardLoading}
+					<span class="text-xs text-slate-500 dark:text-slate-400" role="status">Refreshing data…</span>
+				{/if}
 			</div>
 
 			{#if actionError}
@@ -127,8 +265,30 @@
 				</div>
 			{/if}
 
-			<div class="mt-8 grid gap-5 md:grid-cols-2">
-				<section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
+			<div class="mt-8 grid gap-4 sm:grid-cols-3">
+				<div class={cardClass}>
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Dmail version</p>
+					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.version ?? '—'}</p>
+					<p class="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+						build {overview?.build_commit?.slice(0, 12) ?? 'dev'}
+					</p>
+				</div>
+				<div class={cardClass}>
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Administrators</p>
+					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.admin_count ?? '—'}</p>
+					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+						{overview ? `${overview.active_admin_count} active` : 'Loading…'}
+					</p>
+				</div>
+				<div class={cardClass}>
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Audit events</p>
+					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.audit_event_count ?? '—'}</p>
+					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Recorded security activity</p>
+				</div>
+			</div>
+
+			<div class="mt-5 grid gap-5 lg:grid-cols-2">
+				<section class={cardClass}>
 					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Account security</h2>
 					<dl class="mt-4 space-y-3 text-sm">
 						<div class="flex items-center justify-between gap-4">
@@ -160,7 +320,7 @@
 					</button>
 				</section>
 
-				<section class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
+				<section class={cardClass}>
 					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Coming next</h2>
 					<ul class="mt-4 space-y-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
 						<li class="flex gap-3">
@@ -183,10 +343,202 @@
 				</section>
 			</div>
 
-			<p class="mt-8 text-xs text-slate-500 dark:text-slate-400">
-				Session status: authenticated and TOTP-verified. Sessions expire after 12 hours or 30
-				minutes of inactivity.
-			</p>
+			{#if isSuperadmin}
+				<section class="{cardClass} mt-5">
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h2 class="text-base font-semibold text-slate-950 dark:text-white">Administrators</h2>
+							<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+								Superadmins can add accounts. New administrators enroll TOTP on first sign-in.
+							</p>
+						</div>
+						<button
+							type="button"
+							class="{primaryButtonClass} px-4 py-2 text-xs"
+							onclick={toggleAddForm}
+						>
+							{formOpen ? 'Close form' : 'Add administrator'}
+						</button>
+					</div>
+
+					{#if formSuccess}
+						<div
+							role="status"
+							class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+						>
+							{formSuccess}
+						</div>
+					{/if}
+
+					{#if formOpen}
+						<form
+							class="mt-5 grid gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-5 sm:grid-cols-2 dark:border-slate-700 dark:bg-slate-950/40"
+							onsubmit={handleCreateAdmin}
+							novalidate
+						>
+							{#if formError}
+								<div
+									role="alert"
+									class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 sm:col-span-2 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+								>
+									{formError}
+								</div>
+							{/if}
+							<div>
+								<label for="new-admin-name" class={labelClass}>Name</label>
+								<input
+									id="new-admin-name"
+									type="text"
+									autocomplete="off"
+									required
+									maxlength="100"
+									bind:value={newName}
+									class={inputClass}
+									disabled={creating}
+								/>
+							</div>
+							<div>
+								<label for="new-admin-email" class={labelClass}>Email</label>
+								<input
+									id="new-admin-email"
+									type="email"
+									autocomplete="off"
+									required
+									maxlength="254"
+									bind:value={newEmail}
+									class={inputClass}
+									disabled={creating}
+								/>
+							</div>
+							<div>
+								<label for="new-admin-password" class={labelClass}>Temporary password</label>
+								<input
+									id="new-admin-password"
+									type="password"
+									autocomplete="new-password"
+									required
+									minlength="12"
+									maxlength="128"
+									bind:value={newPassword}
+									class={inputClass}
+									placeholder="At least 12 characters"
+									disabled={creating}
+								/>
+							</div>
+							<div>
+								<label for="new-admin-role" class={labelClass}>Role</label>
+								<select
+									id="new-admin-role"
+									bind:value={newRole}
+									class={inputClass}
+									disabled={creating}
+								>
+									<option value="admin">Admin</option>
+									<option value="superadmin">Superadmin</option>
+								</select>
+							</div>
+							<div class="flex flex-wrap gap-3 sm:col-span-2">
+								<button type="submit" class={primaryButtonClass} disabled={creating}>
+									{creating ? 'Creating…' : 'Create administrator'}
+								</button>
+								<button
+									type="button"
+									class={secondaryButtonClass}
+									disabled={creating}
+									onclick={toggleAddForm}
+								>
+									Cancel
+								</button>
+							</div>
+						</form>
+					{/if}
+
+					<div class="mt-5 overflow-x-auto">
+						<table class="min-w-full text-left text-sm">
+							<thead class="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
+								<tr>
+									<th scope="col" class="px-3 py-2 font-semibold">Administrator</th>
+									<th scope="col" class="px-3 py-2 font-semibold">Role</th>
+									<th scope="col" class="px-3 py-2 font-semibold">2FA</th>
+									<th scope="col" class="px-3 py-2 font-semibold">Last sign-in</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+								{#each admins as item (item.id)}
+									<tr>
+										<td class="px-3 py-3">
+											<p class="font-medium text-slate-900 dark:text-slate-100">
+												{item.name}
+												{#if item.id === admin.id}
+													<span class="ml-1 text-xs font-normal text-slate-500 dark:text-slate-400">(you)</span>
+												{/if}
+											</p>
+											<p class="text-xs text-slate-500 dark:text-slate-400">{item.email}</p>
+										</td>
+										<td class="px-3 py-3">
+											<span class="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold capitalize text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+												{item.role}
+											</span>
+										</td>
+										<td class="px-3 py-3">
+											<span
+												class={item.totp_enabled
+													? 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
+													: 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300'}
+											>
+												{item.totp_enabled ? 'Enabled' : 'Pending'}
+											</span>
+										</td>
+										<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
+											{formatDate(item.last_login_at)}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			{/if}
+
+			<section class="{cardClass} mt-5">
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Recent security activity</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Showing the latest {auditLogs.length} of {auditTotal} audit events.
+						</p>
+					</div>
+					<button
+						type="button"
+						class="{secondaryButtonClass} px-3 py-2 text-xs"
+						disabled={dashboardLoading}
+						onclick={() => void refreshDashboard()}
+					>
+						Refresh
+					</button>
+				</div>
+				<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+					{#each auditLogs as entry (entry.id)}
+						<li class="flex flex-col gap-1 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+							<div class="min-w-0">
+								<p class="text-sm font-medium text-slate-900 dark:text-slate-100">
+									{actionLabel(entry.action)}
+								</p>
+								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+									{actorLabel(entry)} · {formatDate(entry.created_at)}
+								</p>
+							</div>
+							<span
+								class={entry.result === 'success'
+									? 'w-fit shrink-0 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
+									: 'w-fit shrink-0 rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300'}
+							>
+								{entry.result}
+							</span>
+						</li>
+					{/each}
+				</ul>
+			</section>
 		{/if}
 	</main>
 </div>

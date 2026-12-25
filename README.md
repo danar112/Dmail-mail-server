@@ -114,7 +114,9 @@ Admin authentication endpoints live under `/api/v1/auth`:
 - `GET /session` reports the current session; `POST /logout` and `POST /logout-all` revoke sessions.
 - Authenticated state-changing requests must send the `dmail_csrf` cookie value in the `X-CSRF-Token` header. Sessions are valid for at most 12 hours and expire after 30 minutes of inactivity.
 
-The web client includes the first-run setup screen (`/setup`), password sign-in (`/login`), TOTP enrollment and verification with QR code and recovery codes (`/login/totp`), and an initial authenticated admin page (`/admin`) with single-session and all-session sign-out. A full setup → TOTP enrollment → sign-out → TOTP sign-in flow has been verified in a headless Chrome browser against the local server.
+Verified administrators can use the admin API under `/api/v1/admin`: `GET /overview`, `GET /audit-logs`, and `GET`/`POST /admins` (superadmin only). Partial sessions that have not completed TOTP verification are rejected with `totp_required`.
+
+The web client includes the first-run setup screen (`/setup`), password sign-in (`/login`), TOTP enrollment and verification with QR code and recovery codes (`/login/totp`), and the authenticated admin page (`/admin`) with system overview, recent security activity, administrator management for superadmins, and single-session/all-session sign-out. Setup → TOTP enrollment → sign-out → TOTP sign-in → admin creation → second-admin TOTP enrollment has been verified end-to-end in a headless Chrome browser against the local server.
 
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 

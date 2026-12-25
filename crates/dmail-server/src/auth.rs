@@ -1,7 +1,7 @@
 use axum::{
     Json,
-    extract::{State, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{FromRequestParts, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use data_encoding::BASE32_NOPAD;
@@ -123,6 +123,34 @@ impl SessionContext {
             name: self.name.clone(),
             role: self.role.clone(),
         }
+    }
+}
+
+/// A verified, TOTP-complete administrator extracted from the session cookie.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedAdmin {
+    pub(crate) admin_id: i64,
+    pub(crate) role: String,
+}
+
+impl FromRequestParts<AppState> for VerifiedAdmin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let session = require_session(state, &parts.headers).await?;
+        if !session.verified {
+            return Err(ApiError::forbidden(
+                "totp_required",
+                "Verify two-factor authentication before using the admin API.",
+            ));
+        }
+        Ok(Self {
+            admin_id: session.admin_id,
+            role: session.role,
+        })
     }
 }
 
@@ -840,7 +868,7 @@ async fn require_session(
         .ok_or_else(not_authenticated)
 }
 
-fn verify_csrf(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn verify_csrf(headers: &HeaderMap) -> Result<(), ApiError> {
     let cookie = cookie_value(headers, CSRF_COOKIE).unwrap_or_default();
     let header_value = headers
         .get(CSRF_HEADER)
@@ -985,17 +1013,17 @@ fn normalize_recovery_code(input: &str) -> String {
     }
 }
 
-struct AuditEntry<'a> {
-    actor_type: &'a str,
-    actor_id: Option<i64>,
-    action: &'a str,
-    target_type: &'a str,
-    target_id: &'a str,
-    result: &'a str,
-    metadata: Option<&'a str>,
+pub(crate) struct AuditEntry<'a> {
+    pub(crate) actor_type: &'a str,
+    pub(crate) actor_id: Option<i64>,
+    pub(crate) action: &'a str,
+    pub(crate) target_type: &'a str,
+    pub(crate) target_id: &'a str,
+    pub(crate) result: &'a str,
+    pub(crate) metadata: Option<&'a str>,
 }
 
-async fn insert_audit(
+pub(crate) async fn insert_audit(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     entry: AuditEntry<'_>,
 ) -> Result<(), sqlx::Error> {
