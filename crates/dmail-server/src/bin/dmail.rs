@@ -3,7 +3,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use dmail_server::{
-    connect_database,
+    MasterKey, connect_database,
     doctor::{DoctorContext, DoctorSettings, render_doctor_text, run_doctor},
     stalwart::StalwartClient,
 };
@@ -81,10 +81,14 @@ async fn run_doctor_command(args: &[String]) -> ExitCode {
         }
     };
     let settings = DoctorSettings::from_env();
+    let master_key = std::env::var("DMAIL_MASTER_KEY")
+        .ok()
+        .and_then(|value| MasterKey::from_hex(&value).ok());
     let context = DoctorContext {
         db: Some(&pool),
         stalwart: stalwart.as_ref(),
         settings: &settings,
+        master_key: master_key.as_ref(),
     };
     let report = run_doctor(context).await;
 

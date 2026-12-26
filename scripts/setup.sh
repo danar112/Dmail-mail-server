@@ -93,6 +93,115 @@ wait_for_stalwart_http() {
   return 1
 }
 
+ensure_stalwart_runtime() {
+  local admin_username="$1"
+  local admin_password="$2"
+  STALWART_BASE="$STALWART_HTTP_BASE" \
+    STALWART_ADMIN_USERNAME="$admin_username" \
+    STALWART_ADMIN_PASSWORD="$admin_password" \
+    python3 - <<'PY'
+import base64
+import json
+import os
+import sys
+import urllib.request
+
+base = os.environ["STALWART_BASE"]
+credentials = f'{os.environ["STALWART_ADMIN_USERNAME"]}:{os.environ["STALWART_ADMIN_PASSWORD"]}'
+authorization = "Basic " + base64.b64encode(credentials.encode()).decode()
+
+
+def call(method, arguments):
+    payload = {
+        "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"],
+        "methodCalls": [[method, arguments, "c0"]],
+    }
+    request = urllib.request.Request(
+        base + "/jmap/",
+        data=json.dumps(payload).encode(),
+        headers={"content-type": "application/json", "Authorization": authorization},
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        body = json.loads(response.read())
+    return body["methodResponses"][0][1]
+
+
+listener_ids = call("x:NetworkListener/query", {}).get("ids", [])
+existing_listeners = set()
+if listener_ids:
+    for listener in call("x:NetworkListener/get", {"ids": listener_ids}).get("list", []):
+        if listener.get("name"):
+            existing_listeners.add(listener["name"])
+
+listeners = {
+    "submission": {
+        "name": "submission",
+        "bind": {"[::]:587": True},
+        "protocol": "smtp",
+        "useTls": True,
+        "implicitTls": False,
+    },
+    "imap": {
+        "name": "imap",
+        "bind": {"[::]:143": True},
+        "protocol": "imap",
+        "useTls": True,
+        "implicitTls": False,
+    },
+}
+to_create = {
+    key: value for key, value in listeners.items() if value["name"] not in existing_listeners
+}
+created_listeners = 0
+if to_create:
+    result = call("x:NetworkListener/set", {"create": to_create})
+    if "created" not in result:
+        raise SystemExit("Stalwart did not accept new mail listeners: " + json.dumps(result)[:300])
+    created_listeners = len(to_create)
+
+tracer_ids = call("x:Tracer/query", {}).get("ids", [])
+tracers = call("x:Tracer/get", {"ids": tracer_ids}).get("list", []) if tracer_ids else []
+log_tracer = next((tracer for tracer in tracers if tracer.get("@type") == "Log"), None)
+target_log_path = "/var/lib/stalwart/logs/"
+changed_logging = 0
+if log_tracer is None:
+    result = call(
+        "x:Tracer/set",
+        {
+            "create": {
+                "t1": {
+                    "@type": "Log",
+                    "path": target_log_path,
+                    "prefix": "stalwart.log",
+                    "rotate": "daily",
+                    "ansi": False,
+                    "multiline": False,
+                    "enable": True,
+                    "level": "info",
+                }
+            }
+        },
+    )
+    if "created" not in result:
+        raise SystemExit("Stalwart did not accept a log tracer: " + json.dumps(result)[:300])
+    changed_logging = 1
+else:
+    current_path = log_tracer.get("path") or ""
+    patch = {}
+    if current_path in ("", "/var/log/stalwart", "/var/log/stalwart/"):
+        patch["path"] = target_log_path
+    if log_tracer.get("enable") is False:
+        patch["enable"] = True
+    if patch:
+        result = call("x:Tracer/set", {"update": {log_tracer["id"]: patch}})
+        if "updated" not in result:
+            raise SystemExit("Stalwart did not accept log tracer changes: " + json.dumps(result)[:300])
+        changed_logging = 1
+
+print(f"{created_listeners} {changed_logging}")
+PY
+}
+
 if [[ -f "$ENV_FILE" ]]; then
   set -a
   # shellcheck disable=SC1090
@@ -253,6 +362,24 @@ if not updated:
 path.write_text("\n".join(result) + "\n", encoding="utf-8")
 PY
   chmod 600 "$ENV_FILE"
+fi
+
+if [[ -f "$STALWART_CREDS_FILE" ]]; then
+  admin_username="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["username"])' "$STALWART_CREDS_FILE")"
+  admin_password="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["password"])' "$STALWART_CREDS_FILE")"
+  info "Checking Stalwart mail listeners and log directory"
+  compose exec -T stalwart mkdir -p /var/lib/stalwart/logs >/dev/null \
+    || die "Could not create the Stalwart log directory in its data volume."
+  runtime_changes="$(ensure_stalwart_runtime "$admin_username" "$admin_password")" \
+    || die "Could not configure Stalwart mail listeners and log viewer."
+  read -r listeners_created logging_changed <<<"$runtime_changes"
+  if [[ "${listeners_created:-0}" != "0" || "${logging_changed:-0}" != "0" ]]; then
+    info "Restarting Stalwart to apply listener and logging settings"
+    compose restart stalwart >/dev/null
+    wait_for_stalwart_http || die "Stalwart did not restart at $STALWART_HTTP_BASE."
+  fi
+else
+  warn "Stalwart admin credential file not found; skipped listener and log viewer checks."
 fi
 
 info "Building and starting Dmail"

@@ -833,6 +833,20 @@ struct FakeStalwart {
     domains: Arc<Mutex<Vec<Value>>>,
     mailboxes: Arc<Mutex<Vec<Value>>>,
     mailing_lists: Arc<Mutex<Vec<Value>>>,
+    routes: Arc<Mutex<Vec<Value>>>,
+    outbound_strategy: Arc<Mutex<Value>>,
+    queued: Arc<Mutex<Vec<Value>>>,
+    logs: Arc<Mutex<Vec<Value>>>,
+    reload_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn default_outbound_strategy() -> Value {
+    json!({
+        "route": {
+            "match": { "0": { "if": "is_local_domain(rcpt_domain)", "then": "'local'" } },
+            "else": "'mx'"
+        }
+    })
 }
 
 async fn fake_jmap(
@@ -862,6 +876,250 @@ async fn fake_jmap(
         .to_owned();
 
     let payload = match method.as_str() {
+        "x:Log/query" => {
+            let logs = state.logs.lock().expect("fake logs lock");
+            let search = arguments["filter"]["text"]
+                .as_str()
+                .map(|value| value.to_ascii_lowercase());
+            let level = arguments["filter"]["level"].as_str();
+            let limit = arguments["limit"].as_u64().map(|value| value as usize);
+            let ids: Vec<Value> = logs
+                .iter()
+                .filter(|entry| {
+                    let matches_search = match &search {
+                        Some(search) => {
+                            entry["details"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .contains(search)
+                                || entry["event"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase()
+                                    .contains(search)
+                        }
+                        None => true,
+                    };
+                    let matches_level = level.is_none_or(|level| entry["level"] == level);
+                    matches_search && matches_level
+                })
+                .take(limit.unwrap_or(usize::MAX))
+                .map(|entry| entry["id"].clone())
+                .collect();
+            json!({ "ids": ids })
+        }
+        "x:Log/get" => {
+            let logs = state.logs.lock().expect("fake logs lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = logs
+                .iter()
+                .filter(|entry| ids.contains(&entry["id"]))
+                .cloned()
+                .collect();
+            json!({ "list": list, "notFound": [] })
+        }
+        "x:Action/set" => {
+            let action = arguments["create"]["r"]["@type"]
+                .as_str()
+                .unwrap_or_default();
+            if action == "ReloadSettings" {
+                state
+                    .reload_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({ "created": { "r": { "id": "a1", "warnings": {} } } })
+            } else {
+                json!({
+                    "notCreated": {
+                        "r": { "type": "invalidPatch", "description": "Unknown action." }
+                    }
+                })
+            }
+        }
+        "x:MtaRoute/query" => {
+            let routes = state.routes.lock().expect("fake routes lock");
+            let ids: Vec<Value> = routes.iter().map(|route| route["id"].clone()).collect();
+            json!({ "ids": ids })
+        }
+        "x:MtaRoute/get" => {
+            let routes = state.routes.lock().expect("fake routes lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = routes
+                .iter()
+                .filter(|route| ids.contains(&route["id"]))
+                .cloned()
+                .collect();
+            json!({ "list": list })
+        }
+        "x:MtaRoute/set" => {
+            let mut routes = state.routes.lock().expect("fake routes lock");
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                let mut created = serde_json::Map::new();
+                for (key, value) in create {
+                    let id = format!("rt{}", routes.len() + 1);
+                    let mut route = value.clone();
+                    route["id"] = json!(id);
+                    routes.push(route);
+                    created.insert(key.clone(), json!({ "id": id }));
+                }
+                json!({ "created": created })
+            } else if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(route) = routes
+                        .iter_mut()
+                        .find(|route| route["id"].as_str() == Some(id.as_str()))
+                    else {
+                        not_updated.insert(
+                            id.clone(),
+                            json!({ "type": "notFound", "description": "Route not found." }),
+                        );
+                        continue;
+                    };
+                    if let (Some(route), Some(patch)) = (route.as_object_mut(), patch.as_object()) {
+                        for (field, value) in patch {
+                            route.insert(field.clone(), value.clone());
+                        }
+                    }
+                    updated.insert(id.clone(), Value::Null);
+                }
+                json!({ "updated": updated, "notUpdated": not_updated })
+            } else if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut destroyed = Vec::new();
+                let mut not_destroyed = serde_json::Map::new();
+                for id in destroy {
+                    let Some(id) = id.as_str() else { continue };
+                    if let Some(position) = routes
+                        .iter()
+                        .position(|route| route["id"].as_str() == Some(id))
+                    {
+                        routes.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(
+                            id.to_owned(),
+                            json!({ "type": "notFound", "description": "Route not found." }),
+                        );
+                    }
+                }
+                json!({ "destroyed": destroyed, "notDestroyed": not_destroyed })
+            } else {
+                json!({ "notCreated": { "r1": { "type": "invalidPatch" } } })
+            }
+        }
+        "x:MtaOutboundStrategy/get" => {
+            let strategy = state.outbound_strategy.lock().expect("fake strategy lock");
+            let value = if strategy.is_null() {
+                default_outbound_strategy()
+            } else {
+                strategy.clone()
+            };
+            let mut singleton = value;
+            singleton["id"] = json!("singleton");
+            json!({ "list": [singleton], "notFound": [] })
+        }
+        "x:MtaOutboundStrategy/set" => {
+            let mut strategy = state.outbound_strategy.lock().expect("fake strategy lock");
+            if strategy.is_null() {
+                *strategy = default_outbound_strategy();
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object()
+                && let Some(target) = strategy.as_object_mut()
+            {
+                for (field, value) in patch {
+                    target.insert(field.clone(), value.clone());
+                }
+            }
+            json!({ "updated": { "singleton": null } })
+        }
+        "x:QueuedMessage/query" => {
+            let queued = state.queued.lock().expect("fake queue lock");
+            let search = arguments["filter"]["text"]
+                .as_str()
+                .map(|value| value.to_ascii_lowercase());
+            let ids: Vec<Value> = queued
+                .iter()
+                .filter(|message| match &search {
+                    Some(search) => {
+                        message["returnPath"]
+                            .as_str()
+                            .is_some_and(|value| value.to_ascii_lowercase().contains(search))
+                            || message["recipients"].as_object().is_some_and(|recipients| {
+                                recipients
+                                    .keys()
+                                    .any(|address| address.to_ascii_lowercase().contains(search))
+                            })
+                    }
+                    None => true,
+                })
+                .map(|message| message["id"].clone())
+                .collect();
+            json!({ "ids": ids })
+        }
+        "x:QueuedMessage/get" => {
+            let queued = state.queued.lock().expect("fake queue lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = queued
+                .iter()
+                .filter(|message| ids.contains(&message["id"]))
+                .cloned()
+                .collect();
+            json!({ "list": list, "notFound": [] })
+        }
+        "x:QueuedMessage/set" => {
+            let mut queued = state.queued.lock().expect("fake queue lock");
+            if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(message) = queued
+                        .iter_mut()
+                        .find(|message| message["id"].as_str() == Some(id.as_str()))
+                    else {
+                        not_updated.insert(
+                            id.clone(),
+                            json!({ "type": "notFound", "description": "Message not found." }),
+                        );
+                        continue;
+                    };
+                    if let Some(patch) = patch.as_object() {
+                        for (path, value) in patch {
+                            if path == "nextRetry" {
+                                message["nextRetry"] = value.clone();
+                            } else if let Some(rest) = path.strip_prefix("recipients/")
+                                && let Some((address, field)) = rest.split_once('/')
+                            {
+                                message["recipients"][address][field] = value.clone();
+                            }
+                        }
+                    }
+                    updated.insert(id.clone(), Value::Null);
+                }
+                json!({ "updated": updated, "notUpdated": not_updated })
+            } else if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut destroyed = Vec::new();
+                let mut not_destroyed = serde_json::Map::new();
+                for id in destroy {
+                    let Some(id) = id.as_str() else { continue };
+                    if let Some(position) = queued
+                        .iter()
+                        .position(|message| message["id"].as_str() == Some(id))
+                    {
+                        queued.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(
+                            id.to_owned(),
+                            json!({ "type": "notFound", "description": "Message not found." }),
+                        );
+                    }
+                }
+                json!({ "destroyed": destroyed, "notDestroyed": not_destroyed })
+            } else {
+                json!({})
+            }
+        }
         "x:Domain/query" => {
             let domains = state.domains.lock().expect("fake domains lock");
             let ids: Vec<Value> = domains.iter().map(|domain| domain["id"].clone()).collect();
@@ -1191,11 +1449,11 @@ async fn fake_jmap(
     )
 }
 
-async fn spawn_fake_stalwart() -> String {
+async fn spawn_fake_stalwart_with_state() -> (String, FakeStalwart) {
     let fake = FakeStalwart::default();
     let fake_router = Router::new()
         .route("/jmap/", post(fake_jmap))
-        .with_state(fake);
+        .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("fake Stalwart should bind");
@@ -1203,7 +1461,11 @@ async fn spawn_fake_stalwart() -> String {
     tokio::spawn(async move {
         let _ = axum::serve(listener, fake_router).await;
     });
-    format!("http://{address}")
+    (format!("http://{address}"), fake)
+}
+
+async fn spawn_fake_stalwart() -> String {
+    spawn_fake_stalwart_with_state().await.0
 }
 
 #[tokio::test]
@@ -2099,4 +2361,582 @@ async fn doctor_reports_dns_mail_and_core_checks_without_leaking_secrets() {
     assert!(!body.contains("stalwart-test-token"));
     assert!(!body.contains(MASTER_KEY_HEX));
     assert!(!body.contains(ADMIN_PASSWORD));
+}
+
+#[tokio::test]
+async fn outbound_relay_settings_are_encrypted_validated_and_applied_to_stalwart() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let initial = app
+        .send(Method::GET, "/api/v1/admin/outbound", None, &[])
+        .await;
+    assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
+    assert_eq!(initial.json["mode"], "direct");
+    assert_eq!(initial.json["relay_host"], Value::Null);
+    assert_eq!(initial.json["relay_port"], 587);
+    assert_eq!(initial.json["relay_tls"], "starttls");
+    assert_eq!(initial.json["relay_username"], Value::Null);
+    assert_eq!(initial.json["relay_password_set"], false);
+
+    let missing_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({ "mode": "direct" })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let invalid_host = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": "smtp://smtp.example.com",
+                "relay_port": 587,
+                "relay_tls": "starttls"
+            })),
+        )
+        .await;
+    assert_eq!(invalid_host.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_host.json["code"], "validation_error");
+
+    let invalid_port = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": "smtp.example.com",
+                "relay_port": 0,
+                "relay_tls": "starttls"
+            })),
+        )
+        .await;
+    assert_eq!(invalid_port.status, StatusCode::BAD_REQUEST);
+
+    let password_without_user = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": "smtp.example.com",
+                "relay_port": 587,
+                "relay_tls": "starttls",
+                "relay_password": "relay-secret-pass-123"
+            })),
+        )
+        .await;
+    assert_eq!(password_without_user.status, StatusCode::BAD_REQUEST);
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": " SMTP.Example.COM ",
+                "relay_port": 587,
+                "relay_tls": "starttls",
+                "relay_username": " relay-user ",
+                "relay_password": "relay-secret-pass-123"
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["mode"], "relay");
+    assert_eq!(saved.json["relay_host"], "smtp.example.com");
+    assert_eq!(saved.json["relay_port"], 587);
+    assert_eq!(saved.json["relay_tls"], "starttls");
+    assert_eq!(saved.json["relay_username"], "relay-user");
+    assert_eq!(saved.json["relay_password_set"], true);
+    assert!(!saved.json.to_string().contains("relay-secret-pass-123"));
+
+    {
+        let routes = fake.routes.lock().expect("fake routes lock");
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["name"], "dmail-relay");
+        assert_eq!(routes[0]["@type"], "Relay");
+        assert_eq!(routes[0]["host"], "smtp.example.com");
+        assert_eq!(routes[0]["port"], 587);
+        assert_eq!(routes[0]["implicitTls"], false);
+        assert_eq!(routes[0]["allowInvalidCerts"], false);
+        assert_eq!(routes[0]["auth"]["@type"], "Basic");
+        assert_eq!(routes[0]["auth"]["username"], "relay-user");
+        assert_eq!(routes[0]["auth"]["secret"]["@type"], "Value");
+        assert_eq!(
+            routes[0]["auth"]["secret"]["secret"],
+            "relay-secret-pass-123"
+        );
+        let strategy = fake.outbound_strategy.lock().expect("fake strategy lock");
+        assert_eq!(strategy["route"]["else"], "'dmail-relay'");
+        assert_eq!(
+            strategy["route"]["match"]["0"]["if"],
+            "is_local_domain(rcpt_domain)"
+        );
+        assert_eq!(
+            fake.reload_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    let same_endpoint_blank_password = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": "smtp.example.com",
+                "relay_port": 587,
+                "relay_tls": "starttls",
+                "relay_username": "relay-user",
+                "relay_password": ""
+            })),
+        )
+        .await;
+    assert_eq!(
+        same_endpoint_blank_password.status,
+        StatusCode::OK,
+        "{:?}",
+        same_endpoint_blank_password.json
+    );
+    assert_eq!(
+        same_endpoint_blank_password.json["relay_password_set"],
+        true
+    );
+    {
+        let routes = fake.routes.lock().expect("fake routes lock");
+        assert_eq!(
+            routes[0]["auth"]["secret"]["secret"],
+            "relay-secret-pass-123"
+        );
+    }
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    assert_eq!(audit.json["items"][0]["action"], "outbound.updated");
+    let metadata: Value =
+        serde_json::from_str(audit.json["items"][0]["metadata"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["mode"], "relay");
+    assert_eq!(metadata["password_changed"], false);
+    assert!(!audit.json.to_string().contains("relay-secret-pass-123"));
+
+    let changed_host_without_password = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": "smtp2.example.com",
+                "relay_port": 587,
+                "relay_tls": "starttls",
+                "relay_username": "relay-user"
+            })),
+        )
+        .await;
+    assert_eq!(
+        changed_host_without_password.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        changed_host_without_password.json["code"],
+        "validation_error"
+    );
+
+    let changed_username_without_password = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({
+                "mode": "relay",
+                "relay_host": "smtp.example.com",
+                "relay_port": 587,
+                "relay_tls": "starttls",
+                "relay_username": "other-user"
+            })),
+        )
+        .await;
+    assert_eq!(
+        changed_username_without_password.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    let test_missing_password = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/outbound/test",
+            Some(json!({
+                "relay_host": "127.0.0.1",
+                "relay_port": 1,
+                "relay_tls": "starttls",
+                "relay_username": "relay-user"
+            })),
+        )
+        .await;
+    assert_eq!(test_missing_password.status, StatusCode::BAD_REQUEST);
+
+    let test_unreachable = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/outbound/test",
+            Some(json!({
+                "relay_host": "127.0.0.1",
+                "relay_port": 1,
+                "relay_tls": "starttls",
+                "relay_username": "relay-user",
+                "relay_password": "test-secret-xyz"
+            })),
+        )
+        .await;
+    assert_eq!(
+        test_unreachable.status,
+        StatusCode::OK,
+        "{:?}",
+        test_unreachable.json
+    );
+    assert_eq!(test_unreachable.json["ok"], false);
+    assert_eq!(test_unreachable.json["tls"], false);
+    assert!(
+        test_unreachable.json["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Could not connect to relay 127.0.0.1:1"))
+    );
+    assert!(
+        !test_unreachable
+            .json
+            .to_string()
+            .contains("test-secret-xyz")
+    );
+
+    let direct = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({ "mode": "direct" })),
+        )
+        .await;
+    assert_eq!(direct.status, StatusCode::OK, "{:?}", direct.json);
+    assert_eq!(direct.json["mode"], "direct");
+    assert_eq!(direct.json["relay_password_set"], false);
+    assert_eq!(direct.json["relay_host"], "smtp.example.com");
+    {
+        let routes = fake.routes.lock().expect("fake routes lock");
+        assert!(routes.is_empty());
+        let strategy = fake.outbound_strategy.lock().expect("fake strategy lock");
+        assert_eq!(strategy["route"]["else"], "'mx'");
+    }
+    assert_eq!(
+        fake.reload_count.load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
+        .await;
+    let metadata: Value =
+        serde_json::from_str(audit.json["items"][0]["metadata"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["mode"], "direct");
+    assert_eq!(metadata["password_cleared"], true);
+    assert!(!audit.json.to_string().contains("relay-secret-pass-123"));
+
+    let second = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Regular Admin",
+                "email": "regular@example.com",
+                "password": "another correct horse battery",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let login = app
+        .login_as("regular@example.com", "another correct horse battery")
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    complete_totp_enrollment(&mut app).await;
+
+    let forbidden_get = app
+        .send(Method::GET, "/api/v1/admin/outbound", None, &[])
+        .await;
+    assert_eq!(forbidden_get.status, StatusCode::FORBIDDEN);
+    let forbidden_put = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/outbound",
+            Some(json!({ "mode": "direct" })),
+        )
+        .await;
+    assert_eq!(forbidden_put.status, StatusCode::FORBIDDEN);
+    let forbidden_test = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/outbound/test",
+            Some(json!({
+                "relay_host": "smtp.example.com",
+                "relay_port": 587,
+                "relay_tls": "starttls"
+            })),
+        )
+        .await;
+    assert_eq!(forbidden_test.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn queue_lists_searches_retries_and_deletes_messages_with_audit() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    {
+        let mut queued = fake.queued.lock().expect("fake queue lock");
+        queued.push(json!({
+            "id": "q1",
+            "createdAt": "2026-12-26T00:01:00Z",
+            "nextRetry": "2026-12-26T00:05:00Z",
+            "returnPath": "bounce@example.com",
+            "size": 4096,
+            "priority": 0,
+            "recipients": {
+                "bob@example.net": {
+                    "retryCount": 2,
+                    "retryDue": "2026-12-26T00:05:00Z",
+                    "notifyDue": "2026-12-27T00:00:00Z",
+                    "queueName": "remote",
+                    "status": {
+                        "@type": "TemporaryFailure",
+                        "errorType": "connectionError",
+                        "errorMessage": "connection refused"
+                    }
+                },
+                "carol@example.net": {
+                    "retryCount": 1,
+                    "status": {
+                        "@type": "PermanentFailure",
+                        "errorType": "unexpectedResponse",
+                        "responseCode": 550,
+                        "responseEnhanced": "5.1.1",
+                        "responseMessage": "No such user",
+                        "responseHostname": "mx.example.net"
+                    }
+                }
+            }
+        }));
+        queued.push(json!({
+            "id": "q2",
+            "createdAt": "2026-12-26T00:02:00Z",
+            "returnPath": "alice@example.com",
+            "size": 1024,
+            "priority": 1,
+            "recipients": {
+                "dave@example.org": {
+                    "retryCount": 0,
+                    "queueName": "remote",
+                    "status": { "@type": "Scheduled" }
+                }
+            }
+        }));
+    }
+
+    let list = app
+        .send(Method::GET, "/api/v1/admin/queue", None, &[])
+        .await;
+    assert_eq!(list.status, StatusCode::OK, "{:?}", list.json);
+    assert_eq!(list.json["total"], 2);
+    let items = list.json["items"].as_array().expect("queue items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], "q1");
+    assert_eq!(items[0]["return_path"], "bounce@example.com");
+    assert_eq!(items[0]["recipients"][0]["address"], "bob@example.net");
+    assert_eq!(items[0]["recipients"][0]["status"], "temporary_failure");
+    assert_eq!(
+        items[0]["recipients"][0]["last_error"],
+        "Could not connect to the remote server; connection refused"
+    );
+    assert_eq!(items[0]["recipients"][1]["status"], "permanent_failure");
+    assert_eq!(
+        items[0]["recipients"][1]["last_error"],
+        "Remote server returned an unexpected response; SMTP response 550 5.1.1 No such user; from mx.example.net"
+    );
+    assert_eq!(items[1]["id"], "q2");
+
+    let search = app
+        .send(Method::GET, "/api/v1/admin/queue?search=alice", None, &[])
+        .await;
+    assert_eq!(search.status, StatusCode::OK);
+    assert_eq!(search.json["total"], 1);
+    assert_eq!(search.json["items"][0]["id"], "q2");
+
+    let too_long_search = format!("/api/v1/admin/queue?search={}", "x".repeat(101));
+    let too_long_search = app.send(Method::GET, &too_long_search, None, &[]).await;
+    assert_eq!(too_long_search.status, StatusCode::BAD_REQUEST);
+
+    let retry_without_csrf = app
+        .send(Method::POST, "/api/v1/admin/queue/q1/retry", None, &[])
+        .await;
+    assert_eq!(retry_without_csrf.status, StatusCode::FORBIDDEN);
+
+    let retried = app
+        .send_csrf(Method::POST, "/api/v1/admin/queue/q1/retry", None)
+        .await;
+    assert_eq!(retried.status, StatusCode::OK, "{:?}", retried.json);
+    assert_eq!(retried.json["id"], "q1");
+    assert!(retried.json["next_retry"].is_string());
+    let recipients = retried.json["recipients"].as_array().unwrap();
+    assert_eq!(recipients[1]["address"], "carol@example.net");
+    assert_eq!(recipients[1]["status"], "scheduled");
+    {
+        let queued = fake.queued.lock().expect("fake queue lock");
+        assert_eq!(
+            queued[0]["recipients"]["carol@example.net"]["status"]["@type"],
+            "Scheduled"
+        );
+        assert!(queued[0]["nextRetry"].is_string());
+    }
+
+    let delete_without_csrf = app
+        .send(Method::DELETE, "/api/v1/admin/queue/q1", None, &[])
+        .await;
+    assert_eq!(delete_without_csrf.status, StatusCode::FORBIDDEN);
+
+    let deleted = app
+        .send_csrf(Method::DELETE, "/api/v1/admin/queue/q1", None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let list = app
+        .send(Method::GET, "/api/v1/admin/queue", None, &[])
+        .await;
+    assert_eq!(list.json["total"], 1);
+    assert_eq!(list.json["items"][0]["id"], "q2");
+
+    let missing_retry = app
+        .send_csrf(Method::POST, "/api/v1/admin/queue/q1/retry", None)
+        .await;
+    assert_eq!(missing_retry.status, StatusCode::CONFLICT);
+    assert_eq!(missing_retry.json["code"], "stalwart_rejected");
+
+    let missing_delete = app
+        .send_csrf(Method::DELETE, "/api/v1/admin/queue/q1", None)
+        .await;
+    assert_eq!(missing_delete.status, StatusCode::CONFLICT);
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=20", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"queue.message_retried"));
+    assert!(actions.contains(&"queue.message_deleted"));
+    assert!(audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["action"] == "queue.message_deleted" && item["target_type"] == "queue"));
+
+    let mut unconfigured = TestApp::new().await;
+    unconfigured.setup_admin().await;
+    unconfigured.login_ok().await;
+    complete_totp_enrollment(&mut unconfigured).await;
+    let unavailable = unconfigured
+        .send(Method::GET, "/api/v1/admin/queue", None, &[])
+        .await;
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.json["code"], "stalwart_not_configured");
+}
+
+#[tokio::test]
+async fn logs_lists_searches_and_validates_queries() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    {
+        let mut logs = fake.logs.lock().expect("fake logs lock");
+        logs.push(json!({
+            "id": "l1",
+            "timestamp": "2026-12-26T10:00:00Z",
+            "level": "warn",
+            "event": "delivery.failed",
+            "details": "queueId = 1, to = \"bob@example.net\", error = connection refused"
+        }));
+        logs.push(json!({
+            "id": "l2",
+            "timestamp": "2026-12-26T10:02:00Z",
+            "level": "error",
+            "event": "delivery.error",
+            "details": "queueId = 2, relay smtp.example.com timed out"
+        }));
+        logs.push(json!({
+            "id": "l3",
+            "timestamp": "2026-12-26T10:01:00Z",
+            "level": "info",
+            "event": "delivery.delivered",
+            "details": "queueId = 3, to = \"carol@example.org\", code = 250"
+        }));
+    }
+
+    let all = app.send(Method::GET, "/api/v1/admin/logs", None, &[]).await;
+    assert_eq!(all.status, StatusCode::OK, "{:?}", all.json);
+    assert_eq!(all.json["limit"], 50);
+    let items = all.json["items"].as_array().expect("log items");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["id"], "l2");
+    assert_eq!(items[1]["id"], "l3");
+    assert_eq!(items[2]["id"], "l1");
+    assert_eq!(items[0]["level"], "error");
+    assert_eq!(items[0]["event"], "delivery.error");
+
+    let filtered = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/logs?search=relay&level=error&limit=1",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK);
+    assert_eq!(filtered.json["limit"], 1);
+    assert_eq!(filtered.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filtered.json["items"][0]["id"], "l2");
+
+    let bad_level = app
+        .send(Method::GET, "/api/v1/admin/logs?level=fatal", None, &[])
+        .await;
+    assert_eq!(bad_level.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_level.json["code"], "validation_error");
+
+    let long_search = format!("/api/v1/admin/logs?search={}", "x".repeat(101));
+    let long_search = app.send(Method::GET, &long_search, None, &[]).await;
+    assert_eq!(long_search.status, StatusCode::BAD_REQUEST);
+
+    let mut unconfigured = TestApp::new().await;
+    unconfigured.setup_admin().await;
+    unconfigured.login_ok().await;
+    complete_totp_enrollment(&mut unconfigured).await;
+    let unavailable = unconfigured
+        .send(Method::GET, "/api/v1/admin/logs", None, &[])
+        .await;
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.json["code"], "stalwart_not_configured");
 }

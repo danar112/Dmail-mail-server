@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "dmail-server"
-version = "0.1.0-alpha.2"
+version = "0.2.0-alpha.1"
 dependencies = [
  "argon2",
  "axum",
@@ -403,6 +403,8 @@ dependencies = [
  "hmac",
  "http-body-util",
  "reqwest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1",
@@ -410,6 +412,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tower-http",
  "tracing",
@@ -1454,6 +1457,7 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

@@ -16,7 +16,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Dmail is in active pre-alpha.** The first public pre-release, **`0.1.0-alpha.2`**, includes the Docker Compose stack, automated setup script, admin authentication, domains, mailboxes, aliases, catch-all addresses, mailing lists, and Dmail Doctor. It is **not production-ready yet**: webmail/self-service, outbound relay and backup settings, notifications, verified automatic updates, and real-server CloudPanel validation are still in progress. Pre-releases are never installed by the planned auto-updater.
+> **Dmail is in active pre-alpha.** The current pre-release, **`0.2.0-alpha.1`**, includes the Docker Compose stack, automated setup script, admin authentication, domains, mailboxes, aliases, catch-all addresses, mailing lists, superadmin outbound relay settings with connectivity tests, a mail queue and log viewer, and an expanded Dmail Doctor. It is **not production-ready yet**: webmail/self-service, backups, notifications, antispam controls, verified automatic updates, and real-server CloudPanel validation are still in progress. Pre-releases are never installed by the planned auto-updater.
 
 ## What is Dmail?
 
@@ -39,25 +39,26 @@ Dmail is currently **pre-alpha**. Product requirements, architecture, and the re
 
 | Version | Milestone | Status |
 |---|---|---|
-| `0.1.0-alpha.2` | Foundation, Docker Compose and setup, admin authentication, domains, mailboxes, aliases, catch-all, mailing lists, Dmail Doctor | Pre-release available |
-| `0.2.0-alpha` | Outbound relay, queue and antispam controls, backup, notifications, remaining admin hardening | Planned |
+| `0.2.0-alpha.1` | F2 admin core: foundation, Docker Compose and setup, admin authentication, domains, mailboxes, aliases, catch-all, mailing lists, outbound relay, queue/logs, Dmail Doctor | Pre-release available |
 | `0.3.0-beta` | Self-service portal, webmail, 2FA, app passwords | Planned |
-| `1.0.0` | Hardening, RAM benchmarks, CloudPanel validation, documentation, first stable release | Planned |
+| `1.0.0` | Backups, antispam, notifications, hardening, RAM benchmarks, CloudPanel validation, documentation, first stable release | Planned |
 | `1.1.0` | Calendars, contacts, sharing, CalDAV/CardDAV | Planned |
 
-## Current features (`0.1.0-alpha.2`)
+## Current features (`0.2.0-alpha.1`)
 
 - **Admin security:** one-time setup token, Argon2id hashing, mandatory TOTP with encrypted secrets, single-use recovery codes, hashed sessions, CSRF protection, login lockout, audit logging, superadmin/admin roles.
 - **Mail management through Stalwart:** domains with generated DNS records, mailboxes with quota and lifecycle controls, single-destination aliases, per-domain catch-all, and multi-recipient mailing lists/distribution groups.
-- **Dmail Doctor:** web panel and `dmail doctor [--json]` CLI checking the Stalwart API, MX/SPF/DKIM/DMARC, hostname A/AAAA, IPv4/IPv6 PTR, mail ports, TLS expiry, clock skew, disk, and memory without exposing secrets.
-- **Deployment:** multi-stage Dockerfile, Compose stack with pinned `stalwartlabs/stalwart:v1.3.2`, automated first-run setup script, environment template, and preflight script.
+- **Outbound delivery:** superadmin-only direct MX or authenticated SMTP relay settings (STARTTLS or implicit TLS), encrypted relay password storage, Stalwart route/strategy automation with immediate settings reload, and a real SMTP/TLS/AUTH connectivity test.
+- **Operations:** mail queue inspection, search, immediate retry (including permanently failed recipients), two-step delivery cancellation, and Stalwart server/delivery log search with level filtering and a 100-entry cap.
+- **Dmail Doctor:** web panel and `dmail doctor [--json]` CLI checking the Stalwart API, MX/SPF/DKIM/DMARC, hostname A/AAAA, IPv4/IPv6 PTR, mail ports, TLS expiry, clock skew, outbound relay connectivity, disk, and memory without exposing secrets.
+- **Deployment:** multi-stage Dockerfile, Compose stack with pinned `stalwartlabs/stalwart:v1.3.2`, automated first-run setup script (including Stalwart 587/143 listeners and persistent log configuration), environment template, and preflight script.
 
 ## Planned features for upcoming releases
 
-- **Administration:** outbound relay settings, queue and log views, antispam controls, searchable audit filters, and remaining domain/mailbox hardening
+- **Administration:** antispam controls, DNS record verification/rotation helpers, searchable audit filters, and remaining domain/mailbox hardening
 - **Webmail and self-service:** responsive webmail, folders and labels, search, drafts, attachments, filters, vacation replies, TOTP, recovery codes, and app passwords for IMAP/SMTP clients
 - **Deliverability and security:** expanded DNS guidance, built-in Stalwart spam filtering controls, and outbound abuse limits; no antivirus engine in the default stack
-- **Dmail Doctor:** relay-connectivity checks and additional diagnostics on top of the current DNS, port, TLS, clock, disk, and memory checks
+- **Dmail Doctor:** additional diagnostics on top of the current DNS, relay, port, TLS, clock, disk, and memory checks
 - **Backup:** encrypted scheduled backups to local storage and any S3-compatible target, with documented CLI restore
 - **Operations:** failure notifications, outbound abuse limits, break-glass admin recovery, and structured logs
 - **Safe updates:** automatic checks for stable GitHub releases, with optional unattended updates protected by signature verification, pre-update backups, health checks, and automatic rollback
@@ -83,6 +84,7 @@ GitHub Releases ── HTTPS ──► dmail-updater (host) ──► Docker Eng
 - **Dmail** is a Rust/Axum application with a SvelteKit static frontend, SQLite for panel data, and SVG icons.
 - **No ClamAV, no separate SQL/Redis containers, and no extra Nginx container** are required by the default stack.
 - **`dmail-updater`** (planned) is a small host-side component that will handle verified updates. The web container never receives access to the Docker socket.
+- **Outbound delivery** is configured through Stalwart's MTA route/strategy API, and the web container still talks only to Stalwart's JMAP management API.
 - A long-term target is **≤500 MB RAM at idle** for the Dmail containers. Initial development measurements are about 175–239 MiB total; full VPS benchmarks will be published before `1.0.0`.
 
 ## Getting started
@@ -121,7 +123,7 @@ Admin authentication endpoints live under `/api/v1/auth`:
 - `GET /session` reports the current session; `POST /logout` and `POST /logout-all` revoke sessions.
 - Authenticated state-changing requests must send the `dmail_csrf` cookie value in the `X-CSRF-Token` header. Sessions are valid for at most 12 hours and expire after 30 minutes of inactivity.
 
-Verified administrators can use the admin API under `/api/v1/admin`: `GET /overview`, `GET /audit-logs`, `GET`/`POST /domains`, `PATCH /domains/{id}/catch-all`, `GET`/`POST /mailboxes`, `PATCH`/`DELETE /mailboxes/{id}`, `POST /mailboxes/{id}/aliases`, `DELETE /mailboxes/{id}/aliases/{key}`, `GET`/`POST /mailing-lists`, `PATCH`/`DELETE /mailing-lists/{id}`, `GET /doctor`, and `GET`/`POST /admins` (superadmin only). Partial sessions that have not completed TOTP verification are rejected with `totp_required`.
+Verified administrators can use the admin API under `/api/v1/admin`: `GET /overview`, `GET /audit-logs`, `GET`/`POST /domains`, `PATCH /domains/{id}/catch-all`, `GET`/`POST /mailboxes`, `PATCH`/`DELETE /mailboxes/{id}`, `POST /mailboxes/{id}/aliases`, `DELETE /mailboxes/{id}/aliases/{key}`, `GET`/`POST /mailing-lists`, `PATCH`/`DELETE /mailing-lists/{id}`, `GET`/`PUT /outbound`, `POST /outbound/test`, `GET /queue`, `POST /queue/{id}/retry`, `DELETE /queue/{id}`, `GET /logs`, `GET /doctor`, and `GET`/`POST /admins` (superadmin only). Outbound settings and relay tests are also superadmin-only. Partial sessions that have not completed TOTP verification are rejected with `totp_required`.
 
 Stalwart integration is configured with two optional environment variables that must be set together:
 
@@ -130,17 +132,17 @@ export DMAIL_STALWART_URL="http://127.0.0.1:8080"      # internal Stalwart base 
 export DMAIL_STALWART_TOKEN="<management API token>"  # sent as a bearer token to /jmap/
 ```
 
-When both are present, the admin console can manage domains, DNS zone records, mailboxes, aliases, catch-all addresses, and mailing lists through Stalwart's JMAP management API. When they are absent, the Stalwart-backed endpoints return `503 stalwart_not_configured` and the rest of Dmail continues to work.
+When both are present, the admin console can manage domains, DNS zone records, mailboxes, aliases, catch-all addresses, mailing lists, outbound MTA routes/strategies, the outbound queue, and server/delivery logs through Stalwart's JMAP management API. Outbound changes call Stalwart's `ReloadSettings` action so they apply without a restart. When Stalwart is not configured, the Stalwart-backed endpoints return `503 stalwart_not_configured` and the rest of Dmail continues to work. Log viewing requires a Stalwart `Log` tracer with a readable directory; `scripts/setup.sh` configures one in the Stalwart data volume.
 
 Optional Doctor settings: `DMAIL_MAIL_HOSTNAME` sets the public mail hostname checked by Dmail Doctor (when unset, `mail.<domain>` is checked for each domain), and `DMAIL_DOCTOR_DNS_SERVER` overrides the DNS resolver (`IP` or `IP:port`). The CLI is available as `dmail doctor` / `dmail doctor --json` in the server image or from `cargo run --bin dmail -- doctor --json`.
 
-Domain, mailbox, alias, catch-all, mailing list, and Doctor workflows have been verified against a live **Stalwart v1.3.2** server running locally (bootstrapped from the official release binary, with an API key issued through the management API), against an in-process JMAP stub and fake DNS server in automated tests, and in a real browser against the Docker Compose stack. Real-server CloudPanel deployment remains a later validation step.
+Domain, mailbox, alias, catch-all, mailing list, outbound relay, queue, log, and Doctor workflows have been verified against a live **Stalwart v1.3.2** server in Docker (with an API key issued through the management API), against an in-process JMAP stub, fake DNS server, and real local TLS SMTP relay in automated/manual tests, and in a real browser against the running server. Real-server CloudPanel deployment remains a later validation step.
 
-The web client includes the first-run setup screen (`/setup`), password sign-in (`/login`), TOTP enrollment and verification with QR code and recovery codes (`/login/totp`), and the authenticated admin page (`/admin`) with system overview, recent security activity, domains and catch-all controls, mailbox management, alias management, mailing lists, Dmail Doctor, administrator management for superadmins, and single-session/all-session sign-out. Setup → TOTP enrollment → sign-out → TOTP sign-in → domain and mailbox lifecycle → aliases and catch-all → mailing list lifecycle → Dmail Doctor → admin creation → regular-admin restrictions have been verified end-to-end in headless Chrome.
+The web client includes the first-run setup screen (`/setup`), password sign-in (`/login`), TOTP enrollment and verification with QR code and recovery codes (`/login/totp`), and the authenticated admin page (`/admin`) with system overview, recent security activity, domains and catch-all controls, mailbox management, alias management, mailing lists, superadmin outbound settings, mail queue, server/delivery logs, Dmail Doctor, administrator management for superadmins, and single-session/all-session sign-out. Setup → TOTP enrollment → sign-out → TOTP sign-in → domain and mailbox lifecycle → aliases and catch-all → mailing list lifecycle → outbound relay test/save → Dmail Doctor relay check → SMTP submission → queue inspection/retry/delete → log search → admin roles have been verified end-to-end in headless Chrome.
 
 ### Run with Docker Compose (pre-alpha)
 
-The repository includes a two-service Compose stack (`stalwartlabs/stalwart:v1.3.2` + `dmail-mail-server:local`), a multi-stage `Dockerfile`, and a first-run setup script. The stack has been built and exercised end-to-end on rootless Docker 29.1.3: setup, TOTP, login, domain DNS records, mailbox lifecycle, aliases, catch-all, mailing list lifecycle, Dmail Doctor (UI and `dmail doctor` CLI inside the container), and administrator roles all worked against the containerized Stalwart engine.
+The repository includes a two-service Compose stack (`stalwartlabs/stalwart:v1.3.2` + `dmail-mail-server:local`), a multi-stage `Dockerfile`, and a first-run setup script. The stack has been built and exercised end-to-end on rootless Docker 29.1.3: setup from an empty state (including Stalwart 587/143 listeners and persistent log files), setup re-run idempotency, TOTP, login, domain DNS records, mailbox lifecycle, aliases, catch-all, mailing list lifecycle, outbound relay settings and test, mail queue retry/delete, server log search, Dmail Doctor (UI and `dmail doctor` CLI inside the container), and administrator roles all worked against the containerized Stalwart engine.
 
 ```bash
 # From a fresh clone, with access to a Docker daemon:
@@ -153,6 +155,7 @@ DMAIL_COOKIE_SECURE=false ./scripts/setup.sh   # local HTTP development only
 - creates `.env` with generated `DMAIL_MASTER_KEY`, `DMAIL_SETUP_TOKEN`, hostname, and port defaults (if `.env` does not exist),
 - starts Stalwart, bootstraps it via its JMAP API, and restarts it into normal mode,
 - creates a Stalwart management API key and stores it as `DMAIL_STALWART_TOKEN` in `.env`,
+- ensures the Stalwart `submission` (587) and `imap` (143) listeners exist, creates `/var/lib/stalwart/logs` in the Stalwart data volume, points Stalwart's `Log` tracer there, and restarts Stalwart when those settings changed,
 - builds and starts Dmail, waiting for its health check to pass.
 
 Bootstrap defaults can be overridden with `DMAIL_MAIL_HOSTNAME` and `DMAIL_PRIMARY_DOMAIN` (defaults: `mail.example.test` and `example.test`). The generated Stalwart administrator credential is stored privately in `secrets/stalwart-admin.json` (mode 600, git-ignored); the Dmail setup token is in `.env`. Open `http://127.0.0.1:8080/setup` locally, or the corresponding HTTPS URL behind a reverse proxy.
@@ -166,7 +169,9 @@ docker compose exec dmail dmail doctor
 docker compose exec dmail dmail doctor --json
 ```
 
-Doctor uses the container's `/etc/resolv.conf` by default; set `DMAIL_MAIL_HOSTNAME` in `.env` to the real mail hostname (for example `mail.example.com`) and restart the stack so checks target the public records.
+Doctor uses the container's `/etc/resolv.conf` by default; set `DMAIL_MAIL_HOSTNAME` in `.env` to the real mail hostname (for example `mail.example.com`) and restart the stack so checks target the public records. The compose Dmail container has `DMAIL_MASTER_KEY` in its environment, which Doctor uses to decrypt the stored relay password for the relay connectivity check.
+
+Outbound relay settings, mail queue actions, and log viewing are available in the admin console. Outbound settings are superadmin-only; relay passwords are encrypted in Dmail's SQLite database, sent to Stalwart as the `dmail-relay` route, and never displayed again.
 
 Measured idle memory during Compose validation on the development host: about **130–157 MiB for Stalwart** and **44–82 MiB for Dmail** (~175–239 MiB total, depending on recent activity). This is an initial development measurement, not a VPS benchmark.
 

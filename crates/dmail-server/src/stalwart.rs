@@ -101,6 +101,66 @@ pub struct MailingList {
     pub recipients: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MtaRouteInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub description: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub implicit_tls: bool,
+    pub auth_kind: Option<String>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RelayRouteConfig<'a> {
+    pub name: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub implicit_tls: bool,
+    pub username: Option<&'a str>,
+    pub password: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub level: String,
+    pub event: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct QueuedRecipient {
+    pub address: String,
+    pub status: String,
+    pub retry_count: u64,
+    pub retry_due: Option<String>,
+    pub next_notify: Option<String>,
+    pub queue_name: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct QueuedMessage {
+    pub id: String,
+    pub created_at: Option<String>,
+    pub next_retry: Option<String>,
+    pub return_path: String,
+    pub size: u64,
+    pub priority: i64,
+    pub recipients: Vec<QueuedRecipient>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct QueuedMessagePage {
+    pub total: usize,
+    pub items: Vec<QueuedMessage>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NewMailingList<'a> {
     pub name: &'a str,
@@ -182,6 +242,349 @@ impl StalwartClient {
             token: token.trim().to_owned(),
             http,
         })
+    }
+
+    /// List MTA routes configured in Stalwart.
+    pub async fn list_mta_routes(&self) -> Result<Vec<MtaRouteInfo>, StalwartError> {
+        let query = self.call("x:MtaRoute/query", json!({})).await?;
+        let ids = extract_ids(&query, "MtaRoute/query")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let get = self.call("x:MtaRoute/get", json!({ "ids": ids })).await?;
+        let list = get
+            .get("list")
+            .and_then(Value::as_array)
+            .ok_or_else(|| StalwartError::InvalidResponse("MtaRoute/get has no list".to_owned()))?;
+        list.iter().map(parse_mta_route).collect()
+    }
+
+    async fn find_mta_route(&self, name: &str) -> Result<Option<MtaRouteInfo>, StalwartError> {
+        Ok(self
+            .list_mta_routes()
+            .await?
+            .into_iter()
+            .find(|route| route.name == name))
+    }
+
+    /// Create or update the named outbound relay route.
+    pub async fn upsert_relay_route(
+        &self,
+        config: RelayRouteConfig<'_>,
+    ) -> Result<MtaRouteInfo, StalwartError> {
+        if config.username.is_some() != config.password.is_some() {
+            return Err(StalwartError::InvalidConfiguration(
+                "relay username and password must be configured together".to_owned(),
+            ));
+        }
+        let auth = match (config.username, config.password) {
+            (Some(username), Some(password)) => json!({
+                "@type": "Basic",
+                "username": username,
+                "secret": { "@type": "Value", "secret": password }
+            }),
+            _ => json!({ "@type": "None" }),
+        };
+        let relay_fields = json!({
+            "host": config.host,
+            "port": config.port,
+            "protocol": "smtp",
+            "implicitTls": config.implicit_tls,
+            "allowInvalidCerts": false,
+            "description": "Dmail outbound relay",
+            "auth": auth
+        });
+
+        let existing = self.find_mta_route(config.name).await?;
+        match existing {
+            Some(route) => {
+                if route.kind != "Relay" {
+                    return Err(StalwartError::Rejected {
+                        kind: "conflict".to_owned(),
+                        description: Some(format!(
+                            "A non-relay MTA route named `{}` already exists in Stalwart.",
+                            config.name
+                        )),
+                    });
+                }
+                let mut update = serde_json::Map::new();
+                update.insert(route.id.clone(), relay_fields);
+                let payload = self
+                    .call("x:MtaRoute/set", json!({ "update": Value::Object(update) }))
+                    .await?;
+                check_update_result(&payload, &route.id, "MtaRoute/set")?;
+                self.find_mta_route(config.name)
+                    .await?
+                    .ok_or_else(mta_route_not_found)
+            }
+            None => {
+                let mut create = serde_json::Map::new();
+                create.insert("@type".to_owned(), Value::String("Relay".to_owned()));
+                create.insert("name".to_owned(), Value::String(config.name.to_owned()));
+                if let Value::Object(fields) = relay_fields {
+                    create.extend(fields);
+                }
+                let payload = self
+                    .call(
+                        "x:MtaRoute/set",
+                        json!({ "create": { "r1": Value::Object(create) } }),
+                    )
+                    .await?;
+                if let Some(error) = set_error(&payload, "r1") {
+                    return Err(error);
+                }
+                created_id(&payload, "r1", "MtaRoute/set")?;
+                self.find_mta_route(config.name)
+                    .await?
+                    .ok_or_else(mta_route_not_found)
+            }
+        }
+    }
+
+    /// Delete the named relay route if it exists.
+    pub async fn delete_relay_route(&self, name: &str) -> Result<(), StalwartError> {
+        let Some(route) = self.find_mta_route(name).await? else {
+            return Ok(());
+        };
+        if route.kind != "Relay" {
+            return Err(StalwartError::Rejected {
+                kind: "conflict".to_owned(),
+                description: Some(format!(
+                    "A non-relay MTA route named `{name}` already exists in Stalwart."
+                )),
+            });
+        }
+        let payload = self
+            .call("x:MtaRoute/set", json!({ "destroy": [route.id] }))
+            .await?;
+        if let Some(error) = payload
+            .get("notDestroyed")
+            .and_then(|value| value.get(&route.id))
+        {
+            return Err(rejected_error(error));
+        }
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .is_some_and(|destroyed| destroyed.iter().any(|value| value == &route.id));
+        if !destroyed {
+            return Err(StalwartError::InvalidResponse(
+                "MtaRoute/set did not confirm relay deletion".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask Stalwart to reload compiled settings after changing MTA routes or strategies.
+    pub async fn reload_settings(&self) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:Action/set",
+                json!({ "create": { "r": { "@type": "ReloadSettings" } } }),
+            )
+            .await?;
+        if let Some(error) = set_error(&payload, "r") {
+            return Err(error);
+        }
+        if payload
+            .get("created")
+            .and_then(|value| value.get("r"))
+            .is_none()
+        {
+            return Err(StalwartError::InvalidResponse(
+                "Action/set did not confirm ReloadSettings".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Switch Stalwart's outbound route expression between direct MX delivery and a relay.
+    pub async fn set_outbound_route_relay(
+        &self,
+        relay_name: Option<&str>,
+    ) -> Result<(), StalwartError> {
+        let fallback = match relay_name {
+            Some(name) => format!("'{name}'"),
+            None => "'mx'".to_owned(),
+        };
+        let route = json!({
+            "match": {
+                "0": {
+                    "if": "is_local_domain(rcpt_domain)",
+                    "then": "'local'"
+                }
+            },
+            "else": fallback
+        });
+        let payload = self
+            .call(
+                "x:MtaOutboundStrategy/set",
+                json!({ "update": { "singleton": { "route": route } } }),
+            )
+            .await?;
+        check_update_result(&payload, "singleton", "MtaOutboundStrategy/set")
+    }
+
+    /// Read recent Stalwart log entries, newest first.
+    pub async fn list_logs(
+        &self,
+        search: Option<&str>,
+        level: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LogEntry>, StalwartError> {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("limit".to_owned(), json!(limit));
+        let mut filter = serde_json::Map::new();
+        if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
+            filter.insert("text".to_owned(), json!(search));
+        }
+        if let Some(level) = level.map(str::trim).filter(|value| !value.is_empty()) {
+            filter.insert("level".to_owned(), json!(level));
+        }
+        if !filter.is_empty() {
+            arguments.insert("filter".to_owned(), Value::Object(filter));
+        }
+        let query = self.call("x:Log/query", Value::Object(arguments)).await?;
+        let ids = extract_ids(&query, "Log/query")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let get = self.call("x:Log/get", json!({ "ids": ids })).await?;
+        let list = get
+            .get("list")
+            .and_then(Value::as_array)
+            .ok_or_else(|| StalwartError::InvalidResponse("Log/get has no list".to_owned()))?;
+        let mut entries = list
+            .iter()
+            .map(parse_log_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
+        Ok(entries)
+    }
+
+    /// List queued outbound messages with optional text search and pagination.
+    pub async fn list_queued_messages(
+        &self,
+        search: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<QueuedMessagePage, StalwartError> {
+        let arguments = match search.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(search) => json!({ "filter": { "text": search } }),
+            None => json!({}),
+        };
+        let query = self.call("x:QueuedMessage/query", arguments).await?;
+        let ids = extract_ids(&query, "QueuedMessage/query")?;
+        let total = ids.len();
+        let page_ids: Vec<String> = ids.into_iter().skip(offset).take(limit).collect();
+        if page_ids.is_empty() {
+            return Ok(QueuedMessagePage {
+                total,
+                items: Vec::new(),
+            });
+        }
+        let get = self
+            .call("x:QueuedMessage/get", json!({ "ids": page_ids }))
+            .await?;
+        let list = get.get("list").and_then(Value::as_array).ok_or_else(|| {
+            StalwartError::InvalidResponse("QueuedMessage/get has no list".to_owned())
+        })?;
+        let mut items = list
+            .iter()
+            .map(parse_queued_message)
+            .collect::<Result<Vec<_>, _>>()?;
+        items.sort_by(|left, right| left.created_at.cmp(&right.created_at));
+        Ok(QueuedMessagePage { total, items })
+    }
+
+    async fn get_queued_message_raw(&self, id: &str) -> Result<Option<Value>, StalwartError> {
+        let get = self
+            .call("x:QueuedMessage/get", json!({ "ids": [id] }))
+            .await?;
+        Ok(get
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .cloned())
+    }
+
+    /// Reschedule all non-delivered recipients of a queued message for immediate delivery.
+    pub async fn retry_queued_message(&self, id: &str) -> Result<QueuedMessage, StalwartError> {
+        let Some(current) = self.get_queued_message_raw(id).await? else {
+            return Err(queued_message_not_found());
+        };
+
+        let permanent: Vec<String> = current
+            .get("recipients")
+            .and_then(Value::as_object)
+            .map(|recipients| {
+                recipients
+                    .iter()
+                    .filter(|(_, recipient)| {
+                        recipient
+                            .get("status")
+                            .and_then(|status| status.get("@type"))
+                            .and_then(Value::as_str)
+                            == Some("PermanentFailure")
+                    })
+                    .map(|(address, _)| address.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !permanent.is_empty() {
+            let mut patch = serde_json::Map::new();
+            for address in permanent {
+                patch.insert(
+                    format!("recipients/{address}/status"),
+                    json!({ "@type": "Scheduled" }),
+                );
+            }
+            let mut update = serde_json::Map::new();
+            update.insert(id.to_owned(), Value::Object(patch));
+            let payload = self
+                .call(
+                    "x:QueuedMessage/set",
+                    json!({ "update": Value::Object(update) }),
+                )
+                .await?;
+            check_update_result(&payload, id, "QueuedMessage/set")?;
+        }
+
+        let now = crate::doctor::format_rfc3339(std::time::SystemTime::now());
+        let payload = self
+            .call(
+                "x:QueuedMessage/set",
+                json!({ "update": { id: { "nextRetry": now } } }),
+            )
+            .await?;
+        check_update_result(&payload, id, "QueuedMessage/set")?;
+
+        let updated = self
+            .get_queued_message_raw(id)
+            .await?
+            .ok_or_else(queued_message_not_found)?;
+        parse_queued_message(&updated)
+    }
+
+    /// Delete a queued outbound message and cancel all its recipients.
+    pub async fn delete_queued_message(&self, id: &str) -> Result<(), StalwartError> {
+        let payload = self
+            .call("x:QueuedMessage/set", json!({ "destroy": [id] }))
+            .await?;
+        if let Some(error) = payload.get("notDestroyed").and_then(|value| value.get(id)) {
+            return Err(rejected_error(error));
+        }
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .is_some_and(|destroyed| destroyed.iter().any(|value| value == id));
+        if !destroyed {
+            return Err(StalwartError::InvalidResponse(
+                "QueuedMessage/set did not confirm deletion".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Read the date reported by Stalwart's HTTP server for a clock sanity check.
@@ -900,6 +1303,241 @@ pub fn normalize_email_address(raw: &str) -> Result<String, String> {
     Ok(format!("{local}@{domain}"))
 }
 
+fn mta_route_not_found() -> StalwartError {
+    StalwartError::Rejected {
+        kind: "notFound".to_owned(),
+        description: Some("Stalwart relay route was not found after saving.".to_owned()),
+    }
+}
+
+fn queued_message_not_found() -> StalwartError {
+    StalwartError::Rejected {
+        kind: "notFound".to_owned(),
+        description: Some("Queued message not found.".to_owned()),
+    }
+}
+
+fn parse_mta_route(value: &Value) -> Result<MtaRouteInfo, StalwartError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("MTA route has no id".to_owned()))?
+        .to_owned();
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("MTA route has no name".to_owned()))?
+        .to_owned();
+    let kind = value
+        .get("@type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let auth = value.get("auth");
+    Ok(MtaRouteInfo {
+        id,
+        name,
+        kind,
+        description: value
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+            .map(str::to_owned),
+        host: value.get("host").and_then(Value::as_str).map(str::to_owned),
+        port: value
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok()),
+        implicit_tls: value
+            .get("implicitTls")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        auth_kind: auth
+            .and_then(|auth| auth.get("@type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        username: auth
+            .and_then(|auth| auth.get("username"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn parse_log_entry(value: &Value) -> Result<LogEntry, StalwartError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("log entry has no id".to_owned()))?
+        .to_owned();
+    let details: String = value
+        .get("details")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(2_000)
+        .collect();
+    Ok(LogEntry {
+        id,
+        timestamp: value
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        level: value
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or("info")
+            .to_ascii_lowercase(),
+        event: value
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        details,
+    })
+}
+
+fn parse_queued_message(value: &Value) -> Result<QueuedMessage, StalwartError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("queued message has no id".to_owned()))?
+        .to_owned();
+    let mut recipients: Vec<QueuedRecipient> = value
+        .get("recipients")
+        .and_then(Value::as_object)
+        .map(|recipients| {
+            recipients
+                .iter()
+                .map(|(address, recipient)| parse_queued_recipient(address, recipient))
+                .collect()
+        })
+        .unwrap_or_default();
+    recipients.sort_by(|left, right| left.address.cmp(&right.address));
+    Ok(QueuedMessage {
+        id,
+        created_at: value
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        next_retry: value
+            .get("nextRetry")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        return_path: value
+            .get("returnPath")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
+        priority: value.get("priority").and_then(Value::as_i64).unwrap_or(0),
+        recipients,
+    })
+}
+
+fn parse_queued_recipient(address: &str, value: &Value) -> QueuedRecipient {
+    let status_value = value.get("status").unwrap_or(value);
+    let raw_status = status_value
+        .get("@type")
+        .and_then(Value::as_str)
+        .unwrap_or("Scheduled");
+    let status = match raw_status {
+        "Scheduled" => "scheduled",
+        "Completed" => "completed",
+        "TemporaryFailure" => "temporary_failure",
+        "PermanentFailure" => "permanent_failure",
+        other => other,
+    }
+    .to_owned();
+    let last_error = if matches!(status.as_str(), "temporary_failure" | "permanent_failure") {
+        Some(summarize_delivery_error(status_value))
+    } else {
+        None
+    };
+    QueuedRecipient {
+        address: address.to_owned(),
+        status,
+        retry_count: value.get("retryCount").and_then(Value::as_u64).unwrap_or(0),
+        retry_due: value
+            .get("retryDue")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        next_notify: value
+            .get("notifyDue")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        queue_name: value
+            .get("queueName")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        last_error,
+    }
+}
+
+fn summarize_delivery_error(status: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(kind) = status.get("errorType").and_then(Value::as_str) {
+        let label = match kind {
+            "dnsError" => "DNS resolution failed",
+            "unexpectedResponse" => "Remote server returned an unexpected response",
+            "connectionError" => "Could not connect to the remote server",
+            "tlsError" => "TLS handshake failed",
+            "daneError" => "DANE validation failed",
+            "mtaStsError" => "MTA-STS policy validation failed",
+            "rateLimited" => "Delivery rate limited",
+            "concurrencyLimited" => "Delivery concurrency limited",
+            "io" => "Network I/O error",
+            "encryptionError" => "Encryption gateway rejected the recipient",
+            other => other,
+        };
+        parts.push(label.to_owned());
+    }
+    if let Some(code) = status.get("responseCode").and_then(Value::as_u64) {
+        let mut response = code.to_string();
+        if let Some(enhanced) = status.get("responseEnhanced").and_then(Value::as_str) {
+            response.push(' ');
+            response.push_str(enhanced);
+        }
+        if let Some(message) = status.get("responseMessage").and_then(Value::as_str) {
+            response.push(' ');
+            response.push_str(message);
+        }
+        parts.push(format!("SMTP response {response}"));
+    } else if let Some(message) = status
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .filter(|message| !message.trim().is_empty())
+    {
+        parts.push(message.trim().to_owned());
+    }
+    if let Some(hostname) = status.get("responseHostname").and_then(Value::as_str) {
+        parts.push(format!("from {hostname}"));
+    }
+    if parts.is_empty() {
+        return "Delivery failed without a detailed error.".to_owned();
+    }
+    let joined: String = parts
+        .join("; ")
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(300)
+        .collect();
+    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn recipients_map(recipients: &[String]) -> Value {
     let mut map = serde_json::Map::new();
     for recipient in recipients {
@@ -1293,6 +1931,80 @@ mod tests {
                 "{input:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_queued_messages_with_safe_error_summaries() {
+        let message = parse_queued_message(&json!({
+            "id": "q1",
+            "createdAt": "2026-12-26T00:00:00Z",
+            "nextRetry": "2026-12-26T00:05:00Z",
+            "returnPath": "alice@example.com",
+            "size": 2048,
+            "priority": 1,
+            "recipients": {
+                "bob@example.net": {
+                    "retryCount": 2,
+                    "retryDue": "2026-12-26T00:05:00Z",
+                    "notifyDue": "2026-12-27T00:00:00Z",
+                    "queueName": "remote",
+                    "status": {
+                        "@type": "TemporaryFailure",
+                        "errorType": "unexpectedResponse",
+                        "responseCode": 450,
+                        "responseEnhanced": "4.2.0",
+                        "responseMessage": "Try again later\nplease",
+                        "responseHostname": "mx.example.net"
+                    }
+                },
+                "carol@example.net": {
+                    "retryCount": 0,
+                    "status": { "@type": "Scheduled" }
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(message.id, "q1");
+        assert_eq!(message.return_path, "alice@example.com");
+        assert_eq!(message.recipients.len(), 2);
+        assert_eq!(message.recipients[1].address, "carol@example.net");
+        assert_eq!(message.recipients[1].status, "scheduled");
+        assert_eq!(message.recipients[1].last_error, None);
+        assert_eq!(message.recipients[0].status, "temporary_failure");
+        assert_eq!(
+            message.recipients[0].last_error.as_deref(),
+            Some(
+                "Remote server returned an unexpected response; SMTP response 450 4.2.0 Try again later please; from mx.example.net"
+            )
+        );
+    }
+
+    #[test]
+    fn parses_mta_routes_without_exposing_secrets() {
+        let route = parse_mta_route(&json!({
+            "id": "r1",
+            "@type": "Relay",
+            "name": "dmail-relay",
+            "host": "smtp.example.com",
+            "port": 587,
+            "implicitTls": false,
+            "auth": {
+                "@type": "Basic",
+                "username": "relay-user",
+                "secret": { "@type": "Value", "secret": "super-secret" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(route.kind, "Relay");
+        assert_eq!(route.host.as_deref(), Some("smtp.example.com"));
+        assert_eq!(route.port, Some(587));
+        assert_eq!(route.auth_kind.as_deref(), Some("Basic"));
+        assert_eq!(route.username.as_deref(), Some("relay-user"));
+        assert!(
+            !serde_json::to_string(&route)
+                .unwrap()
+                .contains("super-secret")
+        );
     }
 
     #[test]

@@ -24,7 +24,9 @@ use tokio::{
 };
 
 use crate::{
-    BUILD_COMMIT, VERSION,
+    BUILD_COMMIT, MasterKey, VERSION,
+    outbound::{OutboundMode, load_outbound},
+    relay::{RelayTestConfig, test_relay_connection},
     stalwart::{Domain, StalwartClient, days_from_civil},
 };
 
@@ -79,6 +81,7 @@ pub struct DoctorContext<'a> {
     pub db: Option<&'a SqlitePool>,
     pub stalwart: Option<&'a StalwartClient>,
     pub settings: &'a DoctorSettings,
+    pub master_key: Option<&'a MasterKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -392,15 +395,9 @@ pub async fn run_doctor(context: DoctorContext<'_>) -> DoctorReport {
         }
     }
 
+    checks.push(check_relay(context).await);
     checks.push(check_disk().await);
     checks.push(check_memory());
-    checks.push(DoctorCheck::new(
-        "relay.connectivity",
-        "Mail",
-        "Outbound relay connectivity",
-        CheckStatus::Skipped,
-        "Outbound relay settings are not configured yet; Stalwart delivers directly.",
-    ));
 
     let mut summary = DoctorSummary {
         status: "ok".to_owned(),
@@ -1217,6 +1214,143 @@ fn parse_openssl_date(value: &str) -> Result<SystemTime, String> {
         .ok_or_else(|| "certificate expiry date is out of range".to_owned())
 }
 
+async fn check_relay(context: DoctorContext<'_>) -> DoctorCheck {
+    let Some(db) = context.db else {
+        return DoctorCheck::new(
+            "relay.connectivity",
+            "Mail",
+            "Outbound relay connectivity",
+            CheckStatus::Skipped,
+            "Relay check skipped because no database is available.",
+        );
+    };
+    let stored = match load_outbound(db).await {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(%error, "could not read outbound settings for doctor");
+            return DoctorCheck::new(
+                "relay.connectivity",
+                "Mail",
+                "Outbound relay connectivity",
+                CheckStatus::Warning,
+                "Outbound settings could not be read from the Dmail database.",
+            )
+            .remediation("Check the SQLite database and run migrations by restarting Dmail.");
+        }
+    };
+    if stored.mode == OutboundMode::Direct {
+        return DoctorCheck::new(
+            "relay.connectivity",
+            "Mail",
+            "Outbound relay connectivity",
+            CheckStatus::Skipped,
+            "Direct MX delivery is configured; relay test skipped.",
+        );
+    }
+    let Some(host) = stored
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+    else {
+        return DoctorCheck::new(
+            "relay.connectivity",
+            "Mail",
+            "Outbound relay connectivity",
+            CheckStatus::Error,
+            "Relay mode is enabled but no relay host is configured.",
+        )
+        .remediation("Set the relay host in Outbound settings.");
+    };
+
+    let password = match stored.password_encrypted.as_deref() {
+        Some(encrypted) => match context.master_key {
+            Some(key) => match key
+                .decrypt_secret(encrypted)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            {
+                Some(password) => Some(password),
+                None => {
+                    return DoctorCheck::new(
+                        "relay.connectivity",
+                        "Mail",
+                        "Outbound relay connectivity",
+                        CheckStatus::Error,
+                        "The stored relay password could not be decrypted.",
+                    )
+                    .remediation(
+                        "Re-enter the relay password in Outbound settings (DMAIL_MASTER_KEY may have changed).",
+                    );
+                }
+            },
+            None => {
+                return DoctorCheck::new(
+                    "relay.connectivity",
+                    "Mail",
+                    "Outbound relay connectivity",
+                    CheckStatus::Warning,
+                    "Relay password is configured but DMAIL_MASTER_KEY is unavailable for decryption.",
+                )
+                .remediation(
+                    "Run dmail doctor with DMAIL_MASTER_KEY set, or test the relay from the admin console.",
+                );
+            }
+        },
+        None => None,
+    };
+
+    let ehlo_domain = context
+        .settings
+        .mail_hostname
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("localhost");
+    match test_relay_connection(&RelayTestConfig {
+        host,
+        port: stored.port,
+        tls: stored.tls,
+        username: stored.username.as_deref(),
+        password: password.as_deref(),
+        ehlo_domain,
+    })
+    .await
+    {
+        Ok(outcome) => {
+            let summary = if outcome.authenticated {
+                format!(
+                    "Relay {host}:{} accepted TLS and authenticated using AUTH {}.",
+                    stored.port,
+                    outcome.mechanism.as_deref().unwrap_or("PLAIN")
+                )
+            } else {
+                format!(
+                    "Relay {host}:{} accepted TLS without authentication.",
+                    stored.port
+                )
+            };
+            DoctorCheck::new(
+                "relay.connectivity",
+                "Mail",
+                "Outbound relay connectivity",
+                CheckStatus::Ok,
+                summary,
+            )
+        }
+        Err(error) => DoctorCheck::new(
+            "relay.connectivity",
+            "Mail",
+            "Outbound relay connectivity",
+            CheckStatus::Error,
+            format!("Relay {host}:{} connectivity test failed.", stored.port),
+        )
+        .detail(error.to_string())
+        .remediation(
+            "Verify the relay host, port, TLS mode, username, and password in Outbound settings, and allow outbound connections to the relay.",
+        ),
+    }
+}
+
 async fn check_disk() -> DoctorCheck {
     let path = if Path::new("/data").is_dir() {
         "/data"
@@ -1883,6 +2017,58 @@ mod tests {
         assert!(text.contains("Status: WARNING"));
         assert!(text.contains("[OK] Version - Dmail test"));
         assert!(text.contains("Fix: Publish MX"));
+    }
+
+    #[tokio::test]
+    async fn checks_direct_delivery_and_configured_relay_without_leaking_password() {
+        let db = crate::connect_in_memory_database().await.unwrap();
+        let key =
+            MasterKey::from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .unwrap();
+        let settings = DoctorSettings::default();
+        let context = DoctorContext {
+            db: Some(&db),
+            stalwart: None,
+            settings: &settings,
+            master_key: Some(&key),
+        };
+        let direct = check_relay(context).await;
+        assert_eq!(direct.status, CheckStatus::Skipped);
+        assert!(direct.summary.contains("Direct MX delivery"));
+
+        let secret = "relay-test-secret-password";
+        let encrypted = key.encrypt_secret(secret.as_bytes()).unwrap();
+        sqlx::query(
+            "UPDATE outbound_settings
+             SET mode = 'relay', relay_host = '127.0.0.1', relay_port = 1,
+                 relay_tls = 'starttls', relay_username = 'relay-user',
+                 relay_password_encrypted = ?
+             WHERE id = 1",
+        )
+        .bind(&encrypted)
+        .execute(&db)
+        .await
+        .unwrap();
+        let failed = check_relay(context).await;
+        assert_eq!(failed.status, CheckStatus::Error);
+        assert_eq!(
+            failed.summary,
+            "Relay 127.0.0.1:1 connectivity test failed."
+        );
+        assert!(
+            failed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Could not connect to relay 127.0.0.1:1"))
+        );
+        assert!(failed.remediation.is_some());
+        assert!(
+            !failed
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(secret)
+        );
     }
 
     #[test]

@@ -6,7 +6,11 @@ pub mod crypto;
 mod db;
 pub mod doctor;
 mod error;
+mod logs;
+mod outbound;
 mod password;
+mod queue;
+mod relay;
 mod setup;
 pub mod stalwart;
 pub mod totp;
@@ -190,6 +194,18 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/admin/mailing-lists/{id}",
             patch(admin::update_mailing_list).delete(admin::delete_mailing_list),
+        )
+        .route(
+            "/admin/outbound",
+            get(outbound::get_outbound).put(outbound::update_outbound),
+        )
+        .route("/admin/outbound/test", post(outbound::test_outbound))
+        .route("/admin/logs", get(logs::list_logs))
+        .route("/admin/queue", get(queue::list_queue))
+        .route("/admin/queue/{id}/retry", post(queue::retry_queued_message))
+        .route(
+            "/admin/queue/{id}",
+            axum::routing::delete(queue::delete_queued_message),
         )
         .route("/admin/doctor", get(admin::doctor));
 

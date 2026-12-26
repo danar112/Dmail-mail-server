@@ -976,11 +976,12 @@ pub(crate) async fn doctor(
         db: Some(&state.db),
         stalwart: state.stalwart.as_ref(),
         settings: &state.doctor_settings,
+        master_key: Some(state.master_key.as_ref()),
     };
     Json(run_doctor(context).await)
 }
 
-fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {
+pub(crate) fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {
     state.stalwart.as_ref().ok_or_else(|| {
         ApiError::service_unavailable(
             "stalwart_not_configured",
@@ -989,7 +990,7 @@ fn require_stalwart(state: &AppState) -> Result<&StalwartClient, ApiError> {
     })
 }
 
-fn map_stalwart_error(error: StalwartError) -> ApiError {
+pub(crate) fn map_stalwart_error(error: StalwartError) -> ApiError {
     match error {
         StalwartError::Rejected { kind, description } => {
             tracing::warn!(%kind, "Stalwart rejected a management request");
@@ -1021,13 +1022,13 @@ fn map_stalwart_error(error: StalwartError) -> ApiError {
     }
 }
 
-fn require_superadmin(admin: &VerifiedAdmin) -> Result<(), ApiError> {
+pub(crate) fn require_superadmin(admin: &VerifiedAdmin) -> Result<(), ApiError> {
     if admin.role == "superadmin" {
         Ok(())
     } else {
         Err(ApiError::forbidden(
             "forbidden",
-            "Only a superadmin can manage administrator accounts.",
+            "Only a superadmin can change this server setting.",
         ))
     }
 }

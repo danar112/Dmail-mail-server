@@ -117,6 +117,71 @@ export type AuditLogResponse = {
 	offset: number;
 };
 
+export type OutboundSettings = {
+	mode: 'direct' | 'relay';
+	relay_host: string | null;
+	relay_port: number;
+	relay_tls: 'starttls' | 'implicit';
+	relay_username: string | null;
+	relay_password_set: boolean;
+	updated_at: string | null;
+};
+
+export type UpdateOutboundInput = {
+	mode: 'direct' | 'relay';
+	relay_host?: string;
+	relay_port?: number;
+	relay_tls?: 'starttls' | 'implicit';
+	relay_username?: string;
+	relay_password?: string;
+};
+
+export type OutboundTestResult = {
+	ok: boolean;
+	message: string;
+	tls: boolean;
+	authenticated: boolean;
+	mechanism?: string;
+};
+
+export type LogEntry = {
+	id: string;
+	timestamp: string;
+	level: string;
+	event: string;
+	details: string;
+};
+
+export type LogListResponse = {
+	items: LogEntry[];
+	limit: number;
+};
+
+export type QueuedRecipient = {
+	address: string;
+	status: string;
+	retry_count: number;
+	retry_due: string | null;
+	next_notify: string | null;
+	queue_name: string | null;
+	last_error: string | null;
+};
+
+export type QueuedMessage = {
+	id: string;
+	created_at: string | null;
+	next_retry: string | null;
+	return_path: string;
+	size: number;
+	priority: number;
+	recipients: QueuedRecipient[];
+};
+
+export type QueuedMessagePage = {
+	total: number;
+	items: QueuedMessage[];
+};
+
 export type DoctorCheckStatus = 'ok' | 'warning' | 'error' | 'skipped';
 
 export type DoctorCheck = {
@@ -257,6 +322,58 @@ export function deleteMailingList(id: string): Promise<void> {
 
 export function fetchDoctor(): Promise<DoctorReport> {
 	return apiRequest<DoctorReport>('/api/v1/admin/doctor');
+}
+
+export function fetchOutbound(): Promise<OutboundSettings> {
+	return apiRequest<OutboundSettings>('/api/v1/admin/outbound');
+}
+
+export function updateOutbound(input: UpdateOutboundInput): Promise<OutboundSettings> {
+	return apiRequest<OutboundSettings>('/api/v1/admin/outbound', {
+		method: 'PUT',
+		body: input
+	});
+}
+
+export function testOutbound(input: Omit<UpdateOutboundInput, 'mode'>): Promise<OutboundTestResult> {
+	return apiRequest<OutboundTestResult>('/api/v1/admin/outbound/test', {
+		method: 'POST',
+		body: input
+	});
+}
+
+export function fetchQueue(
+	options: { search?: string; limit?: number; offset?: number } = {}
+): Promise<QueuedMessagePage> {
+	const params = new URLSearchParams();
+	if (options.search) params.set('search', options.search);
+	if (options.limit !== undefined) params.set('limit', String(options.limit));
+	if (options.offset !== undefined) params.set('offset', String(options.offset));
+	const query = params.toString();
+	return apiRequest<QueuedMessagePage>(`/api/v1/admin/queue${query ? `?${query}` : ''}`);
+}
+
+export function fetchLogs(
+	options: { search?: string; level?: string; limit?: number } = {}
+): Promise<LogListResponse> {
+	const params = new URLSearchParams();
+	if (options.search) params.set('search', options.search);
+	if (options.level) params.set('level', options.level);
+	if (options.limit !== undefined) params.set('limit', String(options.limit));
+	const query = params.toString();
+	return apiRequest<LogListResponse>(`/api/v1/admin/logs${query ? `?${query}` : ''}`);
+}
+
+export function retryQueuedMessage(id: string): Promise<QueuedMessage> {
+	return apiRequest<QueuedMessage>(`/api/v1/admin/queue/${encodeURIComponent(id)}/retry`, {
+		method: 'POST'
+	});
+}
+
+export function deleteQueuedMessage(id: string): Promise<void> {
+	return apiRequest<void>(`/api/v1/admin/queue/${encodeURIComponent(id)}`, {
+		method: 'DELETE'
+	});
 }
 
 export function fetchAuditLogs(limit = 12, offset = 0): Promise<AuditLogResponse> {

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2026-12-26
+
+### Added
+
+- Add superadmin-only outbound delivery settings (`GET`/`PUT /api/v1/admin/outbound`) with direct MX delivery or an authenticated SMTP relay, TLS mode selection (STARTTLS or implicit TLS), validation, CSRF enforcement, encrypted relay passwords in SQLite, audit logging, and automatic Stalwart route/strategy updates.
+- Add `POST /api/v1/admin/outbound/test`: a real SMTP relay connectivity test that resolves the relay, verifies the TLS certificate chain against system CAs, optionally authenticates with AUTH PLAIN or AUTH LOGIN, returns actionable failures, and never exposes the relay password or auth payloads.
+- Add Stalwart outbound management through `x:MtaRoute/set` (`dmail-relay` route), `x:MtaOutboundStrategy/set` (local delivery stays local, remote mail uses `dmail-relay` or `mx`), and `x:Action/set` `ReloadSettings` so changes apply immediately without restarting Stalwart.
+- Add outbound relay UI for superadmins in the admin console with delivery mode selection, relay host/port/TLS/username/password fields, stored-password indicator, test result feedback, and saved-state refresh.
+- Add mail queue API under `/api/v1/admin/queue`: paginated listing with search, safe recipient status and delivery-error summaries, retry (`POST /api/v1/admin/queue/{id}/retry`) including permanent-failure reset, and delete (`DELETE /api/v1/admin/queue/{id}`), with CSRF enforcement and audit entries (`queue.message_retried`, `queue.message_deleted`).
+- Add mail queue UI with refresh, sender/recipient search, recipient status badges, attempt counts, next-attempt times, safe error details, retry, and two-step delete confirmation.
+- Add log search (`GET /api/v1/admin/logs`) backed by Stalwart's `x:Log/query`/`x:Log/get` with text search, level filtering, a 100-entry cap, input validation, sanitized details, and an explicit `logs_unavailable` error when no readable Log tracer is configured.
+- Add server and delivery logs UI with text search, level filter, level badges, event names, timestamps, and safe details.
+- Upgrade Dmail Doctor's `relay.connectivity` check to decrypt the stored relay password (when needed) and run the real relay connectivity test, with secret-free errors and remediation; update `dmail doctor` output accordingly.
+- Extend the Docker Compose setup script to create the missing Stalwart `submission` (587) and `imap` (143) listeners, create the `/var/lib/stalwart/logs` directory, configure a persistent `Log` tracer inside the Stalwart data volume, and restart Stalwart when listener or logging settings change.
+- Add automated tests for outbound settings (validation, encryption/preservation, Stalwart route/strategy updates, reload action, audit, superadmin restriction, CSRF), relay failure reporting, queue search/retry/delete, log search/filtering/validation, and Doctor relay failure without secret leakage.
+- Validate outbound settings and a real TLS/AUTH relay test (STARTTLS and implicit modes), immediate Stalwart `ReloadSettings`, SMTP submission queueing, queue retry/delete, log search/level filtering, Doctor relay checks, and the `dmail doctor` CLI end-to-end in a browser against live Stalwart v1.3.2 and in the Docker Compose stack; verify `scripts/setup.sh` from an empty state creates working 587/143 listeners and persistent log files and remains idempotent on re-run.
+
+### Changed
+
+- `scripts/setup.sh` now persists `DMAIL_MAIL_HOSTNAME`, `DMAIL_PRIMARY_DOMAIN`, and `DMAIL_DOCTOR_DNS_SERVER`, and configures Stalwart listeners and logging so ports 587/143 and the log viewer work out of the box on the Docker Compose stack.
+- Dmail Doctor and the admin console now report real relay connectivity instead of a skipped placeholder.
+
 ## [0.1.0-alpha.2] - 2026-12-25
 
 ### Added
@@ -54,5 +76,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.2.0-alpha.1...HEAD
+[0.2.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.2.0-alpha.1
 [0.1.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.1.0-alpha.2

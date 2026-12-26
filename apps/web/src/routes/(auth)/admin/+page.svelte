@@ -17,21 +17,33 @@
 		fetchAuditLogs,
 		fetchDoctor,
 		fetchDomains,
+		fetchLogs,
 		fetchMailboxes,
 		fetchMailingLists,
+		fetchOutbound,
 		fetchOverview,
+		fetchQueue,
+		deleteQueuedMessage,
+		retryQueuedMessage,
 		setDomainCatchAll,
+		testOutbound,
 		updateMailbox,
 		updateMailingList,
+		updateOutbound,
 		type AdminListItem,
 		type AuditLogItem,
 		type DoctorCheck,
 		type DoctorReport,
 		type Domain,
+		type LogEntry,
 		type Mailbox,
 		type MailboxAlias,
 		type MailingList,
-		type Overview
+		type OutboundSettings,
+		type OutboundTestResult,
+		type Overview,
+		type QueuedMessage,
+		type UpdateOutboundInput
 	} from '../../../lib/admin';
 
 	let admin = $state<AdminSummary | null>(null);
@@ -93,6 +105,36 @@
 	let doctorLoading = $state(false);
 	let doctorError = $state('');
 	let doctorCopied = $state(false);
+
+	let outbound = $state<OutboundSettings | null>(null);
+	let outboundError = $state('');
+	let outboundMode = $state<'direct' | 'relay'>('direct');
+	let outboundHost = $state('');
+	let outboundPort = $state('587');
+	let outboundTls = $state<'starttls' | 'implicit'>('starttls');
+	let outboundUsername = $state('');
+	let outboundPassword = $state('');
+	let outboundPasswordSet = $state(false);
+	let outboundSaving = $state(false);
+	let outboundTesting = $state(false);
+	let outboundFormError = $state('');
+	let outboundFormSuccess = $state('');
+	let outboundTestResult = $state<OutboundTestResult | null>(null);
+
+	let queueItems = $state<QueuedMessage[]>([]);
+	let queueTotal = $state(0);
+	let queueSearch = $state('');
+	let queueError = $state('');
+	let queueActionError = $state('');
+	let queueActionSuccess = $state('');
+	let queueBusyId = $state<string | null>(null);
+	let queueConfirmDeleteId = $state<string | null>(null);
+
+	let logEntries = $state<LogEntry[]>([]);
+	let logsError = $state('');
+	let logsLoading = $state(false);
+	let logsSearch = $state('');
+	let logsLevel = $state('');
 
 	let auditLogs = $state<AuditLogItem[]>([]);
 	let auditTotal = $state(0);
@@ -196,6 +238,22 @@
 					mailingLists = [];
 					mailingListsError = messageFor(error);
 				}
+
+				await loadQueue();
+				await loadLogs();
+
+				if (isSuperadmin) {
+					try {
+						applyOutbound(await fetchOutbound());
+						outboundError = '';
+					} catch (error) {
+						outbound = null;
+						outboundError = messageFor(error);
+					}
+				} else {
+					outbound = null;
+					outboundError = '';
+				}
 			} else {
 				domains = [];
 				domainsError = '';
@@ -203,6 +261,13 @@
 				mailboxesError = '';
 				mailingLists = [];
 				mailingListsError = '';
+				queueItems = [];
+				queueTotal = 0;
+				queueError = '';
+				logEntries = [];
+				logsError = '';
+				outbound = null;
+				outboundError = '';
 			}
 		} catch (error) {
 			actionError = messageFor(error);
@@ -589,6 +654,230 @@
 		}
 	}
 
+	function applyOutbound(data: OutboundSettings) {
+		outbound = data;
+		outboundMode = data.mode;
+		outboundHost = data.relay_host ?? '';
+		outboundPort = String(data.relay_port);
+		outboundTls = data.relay_tls;
+		outboundUsername = data.relay_username ?? '';
+		outboundPassword = '';
+		outboundPasswordSet = data.relay_password_set;
+		outboundTestResult = null;
+	}
+
+	async function loadQueue() {
+		try {
+			const page = await fetchQueue({
+				search: queueSearch.trim() || undefined,
+				limit: 50,
+				offset: 0
+			});
+			queueItems = page.items;
+			queueTotal = page.total;
+			queueError = '';
+		} catch (error) {
+			queueItems = [];
+			queueTotal = 0;
+			queueError = messageFor(error);
+		}
+	}
+
+	async function handleSearchQueue(event: SubmitEvent) {
+		event.preventDefault();
+		queueActionError = '';
+		queueActionSuccess = '';
+		await loadQueue();
+	}
+
+	async function loadLogs() {
+		logsLoading = true;
+		try {
+			const result = await fetchLogs({
+				search: logsSearch.trim() || undefined,
+				level: logsLevel || undefined,
+				limit: 50
+			});
+			logEntries = result.items;
+			logsError = '';
+		} catch (error) {
+			logEntries = [];
+			logsError = messageFor(error);
+		} finally {
+			logsLoading = false;
+		}
+	}
+
+	async function handleSearchLogs(event: SubmitEvent) {
+		event.preventDefault();
+		await loadLogs();
+	}
+
+	function logLevelClass(level: string): string {
+		switch (level) {
+			case 'error':
+				return 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-red-700 dark:text-red-300';
+			case 'warn':
+				return 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-amber-700 dark:text-amber-300';
+			case 'info':
+				return 'rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-blue-700 dark:text-blue-300';
+			default:
+				return 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-slate-600 dark:text-slate-300';
+		}
+	}
+
+	function outboundRelayError(): string {
+		const host = outboundHost.trim();
+		if (!host) return 'Enter a relay hostname or IP address.';
+		const port = Number.parseInt(outboundPort, 10);
+		if (!Number.isFinite(port) || port < 1 || port > 65535) {
+			return 'Relay port must be a whole number between 1 and 65535.';
+		}
+		const username = outboundUsername.trim();
+		if (!username && outboundPassword) {
+			return 'Enter a relay username when providing a relay password.';
+		}
+		if (username && !outboundPassword) {
+			const sameEndpoint =
+				outbound?.relay_host === host &&
+				outbound?.relay_port === port &&
+				outbound?.relay_tls === outboundTls &&
+				(outbound?.relay_username ?? '') === username;
+			if (!outboundPasswordSet || !sameEndpoint) {
+				return 'Enter the relay password. It is required when changing the relay endpoint or username.';
+			}
+		}
+		return '';
+	}
+
+	function outboundRelayFields(): Omit<UpdateOutboundInput, 'mode'> {
+		const fields: Omit<UpdateOutboundInput, 'mode'> = {
+			relay_host: outboundHost.trim(),
+			relay_port: Number.parseInt(outboundPort, 10),
+			relay_tls: outboundTls,
+			relay_username: outboundUsername.trim()
+		};
+		if (outboundPassword) fields.relay_password = outboundPassword;
+		return fields;
+	}
+
+	async function handleSaveOutbound(event: SubmitEvent) {
+		event.preventDefault();
+		outboundFormError = '';
+		outboundFormSuccess = '';
+		outboundTestResult = null;
+		let payload: UpdateOutboundInput;
+		if (outboundMode === 'relay') {
+			const validation = outboundRelayError();
+			if (validation) {
+				outboundFormError = validation;
+				return;
+			}
+			payload = { mode: 'relay', ...outboundRelayFields() };
+		} else {
+			payload = { mode: 'direct' };
+		}
+		outboundSaving = true;
+		try {
+			const saved = await updateOutbound(payload);
+			applyOutbound(saved);
+			outboundFormSuccess =
+				saved.mode === 'relay'
+					? `Outbound mail will be delivered through ${saved.relay_host}:${saved.relay_port}.`
+					: 'Outbound mail will be delivered directly to recipient MX servers.';
+			await refreshDashboard();
+		} catch (error) {
+			outboundFormError = messageFor(error);
+		} finally {
+			outboundSaving = false;
+		}
+	}
+
+	async function handleTestOutbound() {
+		outboundFormError = '';
+		outboundFormSuccess = '';
+		outboundTestResult = null;
+		const validation = outboundRelayError();
+		if (validation) {
+			outboundFormError = validation;
+			return;
+		}
+		outboundTesting = true;
+		try {
+			outboundTestResult = await testOutbound(outboundRelayFields());
+		} catch (error) {
+			outboundFormError = messageFor(error);
+		} finally {
+			outboundTesting = false;
+		}
+	}
+
+	async function handleRetryQueueMessage(message: QueuedMessage) {
+		queueActionError = '';
+		queueActionSuccess = '';
+		queueBusyId = message.id;
+		try {
+			await retryQueuedMessage(message.id);
+			queueConfirmDeleteId = null;
+			queueActionSuccess = `Queued message from ${message.return_path || 'unknown sender'} was rescheduled for immediate delivery.`;
+			await refreshDashboard();
+		} catch (error) {
+			queueActionError = messageFor(error);
+		} finally {
+			queueBusyId = null;
+		}
+	}
+
+	async function handleDeleteQueueMessage(message: QueuedMessage) {
+		if (queueConfirmDeleteId !== message.id) {
+			queueConfirmDeleteId = message.id;
+			return;
+		}
+		queueActionError = '';
+		queueActionSuccess = '';
+		queueBusyId = message.id;
+		try {
+			await deleteQueuedMessage(message.id);
+			queueConfirmDeleteId = null;
+			queueActionSuccess = 'Queued message deleted and delivery cancelled.';
+			await refreshDashboard();
+		} catch (error) {
+			queueActionError = messageFor(error);
+		} finally {
+			queueBusyId = null;
+		}
+	}
+
+	function queueStatusLabel(status: string): string {
+		switch (status) {
+			case 'scheduled':
+				return 'Scheduled';
+			case 'temporary_failure':
+				return 'Retrying';
+			case 'permanent_failure':
+				return 'Failed';
+			case 'completed':
+				return 'Delivered';
+			default:
+				return status;
+		}
+	}
+
+	function queueStatusClass(status: string): string {
+		switch (status) {
+			case 'scheduled':
+				return 'rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300';
+			case 'temporary_failure':
+				return 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300';
+			case 'permanent_failure':
+				return 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300';
+			case 'completed':
+				return 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300';
+			default:
+				return 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300';
+		}
+	}
+
 	function doctorStatusClass(status: DoctorCheck['status']): string {
 		switch (status) {
 			case 'ok':
@@ -699,7 +988,10 @@
 		'mailbox.alias_deleted': 'Mailbox alias removed',
 		'mailing_list.created': 'Mailing list created',
 		'mailing_list.updated': 'Mailing list updated',
-		'mailing_list.deleted': 'Mailing list deleted'
+		'mailing_list.deleted': 'Mailing list deleted',
+		'outbound.updated': 'Outbound delivery updated',
+		'queue.message_retried': 'Queued message retried',
+		'queue.message_deleted': 'Queued message deleted'
 	};
 
 	function actionLabel(action: string): string {
@@ -1780,6 +2072,436 @@
 				</section>
 			{/if}
 
+			{#if overview?.stalwart_configured && isSuperadmin}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Outbound mail</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Deliver directly to recipient MX servers or send all remote mail through an
+							authenticated SMTP relay. Relay passwords are encrypted at rest, passed to
+							Stalwart, and never shown again. Only superadmins can change this setting.
+						</p>
+					</div>
+					{#if outboundError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{outboundError}
+						</div>
+					{:else if outbound}
+						{#if outboundFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{outboundFormError}
+							</div>
+						{/if}
+						{#if outboundFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{outboundFormSuccess}
+							</div>
+						{/if}
+						<form class="mt-4" onsubmit={handleSaveOutbound} novalidate>
+							<fieldset class="rounded-2xl border border-slate-200 bg-slate-50 p-5 dark:border-slate-700 dark:bg-slate-950/40">
+								<legend class="text-sm font-semibold text-slate-900 dark:text-slate-100">Delivery mode</legend>
+								<div class="mt-3 grid gap-3 sm:grid-cols-2">
+									<label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900/60">
+										<input
+											type="radio"
+											name="outbound-mode"
+											value="direct"
+											bind:group={outboundMode}
+											class="mt-1"
+											disabled={outboundSaving || outboundTesting}
+										/>
+										<span>
+											<span class="block font-semibold text-slate-900 dark:text-slate-100">Direct delivery</span>
+											<span class="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">
+												Stalwart looks up each recipient domain's MX records and connects directly on port 25.
+											</span>
+										</span>
+									</label>
+									<label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900/60">
+										<input
+											type="radio"
+											name="outbound-mode"
+											value="relay"
+											bind:group={outboundMode}
+											class="mt-1"
+											disabled={outboundSaving || outboundTesting}
+										/>
+										<span>
+											<span class="block font-semibold text-slate-900 dark:text-slate-100">SMTP relay</span>
+											<span class="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">
+												Send remote mail through a smart host using TLS. Local domain delivery stays local.
+											</span>
+										</span>
+									</label>
+								</div>
+							</fieldset>
+
+							{#if outboundMode === 'relay'}
+								<div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+									<div class="sm:col-span-2 lg:col-span-1">
+										<label for="outbound-host" class={labelClass}>Relay host</label>
+										<input
+											id="outbound-host"
+											type="text"
+											autocomplete="off"
+											autocapitalize="none"
+											spellcheck="false"
+											placeholder="smtp.provider.example"
+											bind:value={outboundHost}
+											class={inputClass}
+											disabled={outboundSaving || outboundTesting}
+										/>
+									</div>
+									<div>
+										<label for="outbound-port" class={labelClass}>Relay port</label>
+										<input
+											id="outbound-port"
+											type="number"
+											min="1"
+											max="65535"
+											step="1"
+											bind:value={outboundPort}
+											class={inputClass}
+											disabled={outboundSaving || outboundTesting}
+										/>
+									</div>
+									<div>
+										<label for="outbound-tls" class={labelClass}>TLS mode</label>
+										<select
+											id="outbound-tls"
+											bind:value={outboundTls}
+											class={inputClass}
+											disabled={outboundSaving || outboundTesting}
+										>
+											<option value="starttls">STARTTLS (usually port 587)</option>
+											<option value="implicit">Implicit TLS (usually port 465)</option>
+										</select>
+									</div>
+									<div>
+										<label for="outbound-username" class={labelClass}>Relay username (optional)</label>
+										<input
+											id="outbound-username"
+											type="text"
+											autocomplete="off"
+											autocapitalize="none"
+											spellcheck="false"
+											placeholder="relay-user"
+											bind:value={outboundUsername}
+											class={inputClass}
+											disabled={outboundSaving || outboundTesting}
+										/>
+									</div>
+									<div class="sm:col-span-2 lg:col-span-2">
+										<label for="outbound-password" class={labelClass}>Relay password</label>
+										<input
+											id="outbound-password"
+											type="password"
+											autocomplete="new-password"
+											placeholder={outboundPasswordSet
+												? 'Leave blank to keep the stored password'
+												: 'Required when a relay username is set'}
+											bind:value={outboundPassword}
+											class={inputClass}
+											disabled={outboundSaving || outboundTesting}
+										/>
+										{#if outboundPasswordSet}
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+												A relay password is stored encrypted. Leaving this blank keeps it when the
+												relay host, port, TLS mode, and username stay the same.
+											</p>
+										{/if}
+									</div>
+								</div>
+							{/if}
+
+							{#if outboundTestResult}
+								<div
+									role={outboundTestResult.ok ? 'status' : 'alert'}
+									class={outboundTestResult.ok
+										? 'mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200'
+										: 'mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'}
+								>
+									{outboundTestResult.message}
+								</div>
+							{/if}
+
+							<div class="mt-4 flex flex-wrap items-center gap-3">
+								<button type="submit" class={primaryButtonClass} disabled={outboundSaving || outboundTesting}>
+									{outboundSaving ? 'Saving…' : 'Save outbound settings'}
+								</button>
+								{#if outboundMode === 'relay'}
+									<button
+										type="button"
+										class={secondaryButtonClass}
+										disabled={outboundSaving || outboundTesting}
+										onclick={() => void handleTestOutbound()}
+									>
+										{outboundTesting ? 'Testing relay…' : 'Test relay connection'}
+									</button>
+								{/if}
+								{#if outbound.updated_at}
+									<span class="text-xs text-slate-500 dark:text-slate-400">
+										Updated {formatDate(outbound.updated_at)}
+									</span>
+								{/if}
+							</div>
+						</form>
+					{/if}
+				</section>
+			{/if}
+
+			{#if overview?.stalwart_configured}
+				<section class="{cardClass} mt-5">
+					<div class="flex flex-wrap items-start justify-between gap-3">
+						<div class="max-w-3xl">
+							<h2 class="text-base font-semibold text-slate-950 dark:text-white">Mail queue</h2>
+							<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+								Outbound messages waiting for delivery. Inspect recipient errors, retry a message
+								after fixing a relay or DNS problem, or cancel delivery. Envelope addresses and
+								remote error replies are shown only to signed-in administrators.
+							</p>
+						</div>
+						<button
+							type="button"
+							class="{secondaryButtonClass} px-3 py-2 text-xs"
+							disabled={queueBusyId !== null}
+							onclick={() => void loadQueue()}
+						>
+							Refresh queue
+						</button>
+					</div>
+
+					<form class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end" onsubmit={handleSearchQueue} novalidate>
+						<div class="flex-1">
+							<label for="queue-search" class={labelClass}>Search queue</label>
+							<input
+								id="queue-search"
+								type="search"
+								autocomplete="off"
+								placeholder="Sender or recipient, for example alice@example.com"
+								bind:value={queueSearch}
+								class={inputClass}
+							/>
+						</div>
+						<button type="submit" class="{secondaryButtonClass} shrink-0" disabled={queueBusyId !== null}>
+							Search queue
+						</button>
+					</form>
+
+					{#if queueError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{queueError}
+						</div>
+					{:else}
+						{#if queueActionError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{queueActionError}
+							</div>
+						{/if}
+						{#if queueActionSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{queueActionSuccess}
+							</div>
+						{/if}
+						{#if queueItems.length === 0}
+							<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
+								{queueSearch.trim() ? 'No queued messages match this search.' : 'The outbound queue is empty.'}
+							</p>
+						{:else}
+							<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
+								Showing {queueItems.length} of {queueTotal} queued message{queueTotal === 1 ? '' : 's'}.
+							</p>
+							<ul class="mt-3 space-y-4">
+								{#each queueItems as message (message.id)}
+									<li class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+										<div class="flex flex-wrap items-start justify-between gap-3">
+											<div class="min-w-0">
+												<p class="break-all font-medium text-slate-900 dark:text-slate-100">
+													From {message.return_path || 'unknown sender'}
+												</p>
+												<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+													Queued {formatDate(message.created_at)} · {formatBytes(message.size)}
+													{#if message.priority !== 0}
+														· priority {message.priority}
+													{/if}
+													{#if message.next_retry}
+														· next attempt {formatDate(message.next_retry)}
+													{/if}
+												</p>
+											</div>
+											<div class="flex flex-wrap gap-2">
+												<button
+													type="button"
+													class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+													disabled={queueBusyId !== null}
+													onclick={() => void handleRetryQueueMessage(message)}
+												>
+													{queueBusyId === message.id ? 'Working…' : 'Retry delivery'}
+												</button>
+												{#if queueConfirmDeleteId === message.id}
+													<button
+														type="button"
+														class="inline-flex items-center justify-center rounded-xl border border-red-600 bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60"
+														disabled={queueBusyId !== null}
+														onclick={() => void handleDeleteQueueMessage(message)}
+													>
+														{queueBusyId === message.id ? 'Deleting…' : 'Confirm delete'}
+													</button>
+													<button
+														type="button"
+														class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+														disabled={queueBusyId !== null}
+														onclick={() => (queueConfirmDeleteId = null)}
+													>
+														Cancel
+													</button>
+												{:else}
+													<button
+														type="button"
+														class="inline-flex items-center justify-center rounded-xl border border-red-300 px-3 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+														disabled={queueBusyId !== null}
+														onclick={() => void handleDeleteQueueMessage(message)}
+													>
+														Delete message
+													</button>
+												{/if}
+											</div>
+										</div>
+										{#if queueConfirmDeleteId === message.id}
+											<p class="mt-2 text-xs text-red-700 dark:text-red-300">
+												Deleting cancels delivery for every recipient of this message. This cannot be
+												undone from Dmail.
+											</p>
+										{/if}
+										<ul class="mt-3 space-y-2">
+											{#each message.recipients as recipient (recipient.address)}
+												<li class="rounded-xl bg-slate-50 px-3 py-2 text-sm dark:bg-slate-950/40">
+													<div class="flex flex-wrap items-center justify-between gap-2">
+														<span class="break-all font-medium text-slate-800 dark:text-slate-200">
+															{recipient.address}
+														</span>
+														<span class={queueStatusClass(recipient.status)}>
+															{queueStatusLabel(recipient.status)}
+														</span>
+													</div>
+													<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+														Attempts: {recipient.retry_count}
+														{#if recipient.queue_name}
+															· queue {recipient.queue_name}
+														{/if}
+														{#if recipient.retry_due}
+															· next attempt {formatDate(recipient.retry_due)}
+														{/if}
+													</p>
+													{#if recipient.last_error}
+														<p class="mt-1 break-words text-xs text-red-700 dark:text-red-300">
+															{recipient.last_error}
+														</p>
+													{/if}
+												</li>
+											{/each}
+										</ul>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					{/if}
+				</section>
+			{/if}
+
+			{#if overview?.stalwart_configured}
+				<section class="{cardClass} mt-5">
+					<div class="max-w-3xl">
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Server and delivery logs</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Search recent Stalwart server and delivery events. Logs may contain envelope addresses
+							and delivery errors, but not message bodies. Treat them as administrator-sensitive.
+						</p>
+					</div>
+
+					<form class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end" onsubmit={handleSearchLogs} novalidate>
+						<div class="flex-1">
+							<label for="log-search" class={labelClass}>Search logs</label>
+							<input
+								id="log-search"
+								type="search"
+								autocomplete="off"
+								maxlength="100"
+								placeholder="queueId, delivery, relay, error…"
+								bind:value={logsSearch}
+								class={inputClass}
+								disabled={logsLoading}
+							/>
+						</div>
+						<div class="sm:w-52">
+							<label for="log-level" class={labelClass}>Log level</label>
+							<select id="log-level" bind:value={logsLevel} class={inputClass} disabled={logsLoading}>
+								<option value="">All levels</option>
+								<option value="error">Error</option>
+								<option value="warn">Warning</option>
+								<option value="info">Info</option>
+								<option value="debug">Debug</option>
+								<option value="trace">Trace</option>
+							</select>
+						</div>
+						<button type="submit" class="{secondaryButtonClass} shrink-0" disabled={logsLoading}>
+							{logsLoading ? 'Searching…' : 'Search logs'}
+						</button>
+					</form>
+
+					{#if logsError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{logsError}
+						</div>
+					{:else if logEntries.length === 0}
+						<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
+							{logsLoading ? 'Loading logs…' : 'No log entries match.'}
+						</p>
+					{:else}
+						<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+							{#each logEntries as entry (entry.id)}
+								<li class="py-3">
+									<div class="flex flex-wrap items-center gap-2">
+										<span class={logLevelClass(entry.level)}>{entry.level}</span>
+										<span class="font-mono text-xs text-slate-700 dark:text-slate-300">{entry.event}</span>
+										<span class="text-xs text-slate-500 dark:text-slate-400">
+											{formatDate(entry.timestamp)}
+										</span>
+									</div>
+									<p class="mt-1.5 break-words whitespace-pre-wrap font-mono text-xs leading-5 text-slate-600 dark:text-slate-300">
+										{entry.details}
+									</p>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+					<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
+						Stalwart rotates log files daily. Dmail returns only the newest 50 matching entries.
+					</p>
+				</section>
+			{/if}
+
 			<section class="{cardClass} mt-5">
 				<div class="flex flex-wrap items-start justify-between gap-3">
 					<div class="max-w-3xl">
@@ -1908,7 +2630,7 @@
 					<ul class="mt-4 space-y-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
 						<li class="flex gap-3">
 							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Outbound relay settings, queue and delivery log views
+							Antispam controls and DNS record verification helpers
 						</li>
 						<li class="flex gap-3">
 							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
