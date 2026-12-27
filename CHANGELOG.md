@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.5] - 2026-12-28
+
+### Added
+
+- Add rich-text and plain-text compose modes in `/mail`: a contenteditable editor with a formatting toolbar (bold, italic, underline, bulleted/numbered lists, links, clear formatting), mode switching that carries the message text between rich and plain views, and plain-text fallback generation on the server.
+- Add automatic draft saving backed by Stalwart's Drafts mailbox: `POST /api/v1/mail/drafts` creates or replaces a draft as a raw MIME message imported into Drafts with `$draft`/`$seen`, and `DELETE /api/v1/mail/drafts/{id}` removes a draft; the compose form debounces saves, shows saving/saved/error status, flushes pending changes on close, and supports discard with two-step confirmation.
+- Add draft reopening from the Drafts folder: message summaries expose `is_draft`, the list shows a **Draft** badge, and selecting a draft loads its recipients (including Bcc), subject, text/HTML body, and attachments back into the composer.
+- Add attachment reuse for drafts and sends through `blob_id` references in addition to inline base64 uploads, so saved draft attachments survive reloads and later autosaves without re-uploading file bytes from the browser.
+- Add `html_body` and `draft_id` support to `POST /api/v1/mail/messages`: rich messages are uploaded as `multipart/alternative` (with `multipart/mixed` when attachments are present), HTML is sanitized with `ammonia` before storage/sending, Bcc recipients stay in the submission envelope instead of message headers, and a successfully sent draft is destroyed.
+- Add **Reply all** and **Forward** compose prefills with recipient deduplication and self-exclusion for Reply all, forwarded-message headers, and quoted text.
+- Add unit tests for HTML sanitization, plain-text fallback extraction, alternative MIME generation, Bcc draft headers, and draft flags; integration tests for rich draft create/update/delete, attachment blob reuse, draft validation, CSRF, send cleanup, envelope recipients, and HTML sanitization.
+- Validate the rich compose and draft workflow end-to-end in headless Chrome against live Stalwart v1.3.2: formatted draft autosave, reload/reopen with attachment, draft send and removal from Drafts, Sent copy, discard flow, Reply all/Forward prefills, and plain/rich mode switching; verify the recipient receives both text and HTML alternatives plus the attachment.
+
+### Changed
+
+- Update webmail compose to save drafts automatically to Stalwart instead of keeping compose state only in the browser, and render HTML alternatives in the recipient mailbox for rich messages.
+- Sanitize draft HTML bodies returned for composing before inserting them into the editor.
+- Add the `ammonia` crate for HTML sanitization.
+
 ## [0.3.0-alpha.4] - 2026-12-27
 
 ### Added
@@ -143,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.4...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.5...HEAD
+[0.3.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.5
 [0.3.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.4
 [0.3.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.3
 [0.3.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.2

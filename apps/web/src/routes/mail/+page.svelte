@@ -1,10 +1,11 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../lib/api';
 	import {
 		applyTheme,
+		deleteMailDraft,
 		deleteMailMessage,
 		fetchMailFolders,
 		fetchMailMessage,
@@ -13,18 +14,33 @@
 		fetchMailSession,
 		mailAttachmentUrl,
 		logoutMailbox,
+		saveMailDraft,
 		sendMailMessage,
 		updateMailMessage,
+		type MailAddress,
 		type MailFolder,
 		type MailMessageDetail,
 		type MailMessageSummary,
-		type MailPreferences
+		type MailPreferences,
+		type SaveMailDraftInput
 	} from '../../lib/mail';
 
 	const PAGE_SIZE = 25;
 	const MAX_ATTACHMENTS = 10;
 	const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 	const MAX_ATTACHMENTS_TOTAL_BYTES = 10 * 1024 * 1024;
+	const DRAFT_AUTOSAVE_DELAY_MS = 1200;
+
+	type ComposeAttachment = {
+		name: string;
+		content_type: string;
+		size: number;
+		data_base64?: string;
+		blob_id?: string;
+	};
+
+	type ComposeFormat = 'rich' | 'plain';
+	type DraftStatus = 'idle' | 'unsaved' | 'saving' | 'saved' | 'error';
 
 	let loading = $state(true);
 	let loadError = $state('');
@@ -58,15 +74,27 @@
 	let composeCc = $state('');
 	let composeBcc = $state('');
 	let composeSubject = $state('');
-	let composeBody = $state('');
+	let composeText = $state('');
+	let composeHtml = $state('');
+	let composeFormat = $state<ComposeFormat>('rich');
 	let sending = $state(false);
 	let composeError = $state('');
-	let attachments = $state<
-		{ name: string; content_type: string; size: number; data_base64: string }[]
-	>([]);
+	let attachments = $state<ComposeAttachment[]>([]);
 	let attachmentError = $state('');
 	let fileInput = $state<HTMLInputElement | null>(null);
+	let richEditor = $state<HTMLDivElement | null>(null);
+	let draftId = $state<string | null>(null);
+	let draftStatus = $state<DraftStatus>('idle');
+	let draftError = $state('');
+	let draftSavedAt = $state('');
+	let confirmDiscardDraft = $state(false);
 	let preferences = $state<MailPreferences | null>(null);
+
+	let draftRevision = 0;
+	let draftSavedRevision = 0;
+	let draftTimer: ReturnType<typeof setTimeout> | undefined;
+	let draftSavePromise: Promise<boolean> | null = null;
+	let composeSession = 0;
 
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
 	const selectedFolderRole = $derived(selectedFolder?.role ?? null);
@@ -221,6 +249,10 @@
 	}
 
 	async function openMessage(message: MailMessageSummary) {
+		if (message.is_draft) {
+			await openDraft(message.id);
+			return;
+		}
 		selectedMessageId = message.id;
 		detailLoading = true;
 		detailError = '';
@@ -355,27 +387,396 @@
 		return trimmed ? `${trimmed}\n\n-- \n${signature}` : `\n\n-- \n${signature}`;
 	}
 
-	function openCompose(prefill?: { to?: string; subject?: string; body?: string }) {
+	function escapeHtml(value: string): string {
+		return value
+			.replace(/&/g, '&amp;')
+			.replace(/</g, '&lt;')
+			.replace(/>/g, '&gt;')
+			.replace(/"/g, '&quot;')
+			.replace(/'/g, '&#39;');
+	}
+
+	function plainTextToHtml(text: string): string {
+		if (!text.trim()) return '';
+		return text
+			.split(/\n{2,}/)
+			.map((block) => block.trim())
+			.filter((block) => block.length > 0)
+			.map((block) => `<p>${escapeHtml(block).replace(/\n/g, '<br>')}</p>`)
+			.join('');
+	}
+
+	function addressInput(address: MailAddress): string {
+		return address.name ? `${address.name} <${address.email}>` : address.email;
+	}
+
+	function addressListInput(addresses: MailAddress[]): string {
+		return addresses.map(addressInput).join(', ');
+	}
+
+	function clearDraftTimer() {
+		if (draftTimer !== undefined) {
+			clearTimeout(draftTimer);
+			draftTimer = undefined;
+		}
+	}
+
+	function scheduleDraftTimer() {
+		clearDraftTimer();
+		if (!composeOpen || !hasDraftContent()) return;
+		draftTimer = setTimeout(() => {
+			draftTimer = undefined;
+			void saveDraftNow();
+		}, DRAFT_AUTOSAVE_DELAY_MS);
+	}
+
+	function hasDraftContent(): boolean {
+		return (
+			composeTo.trim().length > 0 ||
+			composeCc.trim().length > 0 ||
+			composeBcc.trim().length > 0 ||
+			composeSubject.trim().length > 0 ||
+			composeText.trim().length > 0 ||
+			composeHtml.trim().length > 0 ||
+			attachments.length > 0
+		);
+	}
+
+	function markDraftChanged() {
+		if (!composeOpen) return;
+		draftRevision += 1;
+		draftStatus = 'unsaved';
+		draftError = '';
+		confirmDiscardDraft = false;
+		scheduleDraftTimer();
+	}
+
+	function draftStatusLabel(): string {
+		if (draftStatus === 'saving') return 'Saving draft…';
+		if (draftStatus === 'saved') {
+			return draftSavedAt ? `Draft saved ${formatDate(draftSavedAt)}` : 'Draft saved';
+		}
+		if (draftStatus === 'unsaved') return 'Unsaved changes';
+		if (draftStatus === 'error') return 'Draft not saved';
+		return 'Drafts are saved automatically';
+	}
+
+	function attachmentPayload() {
+		return attachments.map((item) => ({
+			name: item.name,
+			content_type: item.content_type,
+			...(item.data_base64
+				? { data_base64: item.data_base64 }
+				: { blob_id: item.blob_id ?? '' })
+		}));
+	}
+
+	async function syncRichEditor() {
+		await tick();
+		if (richEditor) {
+			richEditor.innerHTML = composeHtml;
+		}
+	}
+
+	function focusRichEditorEnd() {
+		if (!richEditor) return;
+		richEditor.focus();
+		const selection = window.getSelection();
+		if (!selection) return;
+		const range = document.createRange();
+		range.selectNodeContents(richEditor);
+		range.collapse(false);
+		selection.removeAllRanges();
+		selection.addRange(range);
+	}
+
+	function handleRichInput() {
+		if (!richEditor) return;
+		composeHtml = richEditor.innerHTML;
+		composeText = richEditor.innerText.replace(/\r\n/g, '\n').replace(/\n$/, '');
+		markDraftChanged();
+	}
+
+	async function switchComposeFormat(format: ComposeFormat) {
+		if (format === composeFormat) return;
+		composeError = '';
+		if (format === 'plain') {
+			if (richEditor) {
+				composeText = richEditor.innerText.replace(/\r\n/g, '\n').replace(/\n$/, '');
+			}
+			composeFormat = 'plain';
+		} else {
+			composeHtml = plainTextToHtml(composeText);
+			composeFormat = 'rich';
+			await syncRichEditor();
+			focusRichEditorEnd();
+		}
+		markDraftChanged();
+	}
+
+	function applyRichFormat(command: string, value?: string) {
+		if (!richEditor) return;
+		richEditor.focus();
+		document.execCommand(command, false, value);
+		handleRichInput();
+	}
+
+	function insertRichLink() {
+		const raw = window.prompt('Link URL (https://, http://, or mailto:)');
+		if (raw === null) return;
+		const url = raw.trim();
+		if (!/^(https?:\/\/|mailto:)/i.test(url)) {
+			composeError = 'Links must start with http://, https://, or mailto:.';
+			return;
+		}
+		composeError = '';
+		applyRichFormat('createLink', url);
+	}
+
+	function resetComposeState() {
+		clearDraftTimer();
+		composeSession += 1;
+		draftSavePromise = null;
+		draftRevision = 0;
+		draftSavedRevision = 0;
+		composeOpen = false;
+		composeTo = '';
+		composeCc = '';
+		composeBcc = '';
+		composeSubject = '';
+		composeText = '';
+		composeHtml = '';
+		composeFormat = 'rich';
+		attachments = [];
+		attachmentError = '';
+		composeError = '';
+		draftId = null;
+		draftStatus = 'idle';
+		draftError = '';
+		draftSavedAt = '';
+		confirmDiscardDraft = false;
+		if (fileInput) fileInput.value = '';
+	}
+
+	async function openDraft(draftMessageId: string) {
+		actionError = '';
+		actionSuccess = '';
+		try {
+			const loaded = await fetchMailMessage(draftMessageId);
+			await openComposeFromDraft(loaded);
+		} catch (error) {
+			if (await handleAuthError(error)) return;
+			actionError = messageFor(error);
+		}
+	}
+
+	async function openComposeFromDraft(draft: MailMessageDetail) {
+		clearDraftTimer();
+		composeSession += 1;
+		draftSavePromise = null;
+		composeOpen = true;
+		composeError = '';
+		attachmentError = '';
+		actionError = '';
+		actionSuccess = '';
+		composeFormat = draft.html_body ? 'rich' : 'plain';
+		composeTo = addressListInput(draft.to);
+		composeCc = addressListInput(draft.cc);
+		composeBcc = addressListInput(draft.bcc);
+		composeSubject = draft.subject === '(no subject)' ? '' : draft.subject;
+		composeText = draft.text_body ?? draft.preview ?? '';
+		composeHtml = draft.html_body ?? '';
+		if (composeFormat === 'rich' && !composeHtml) composeHtml = plainTextToHtml(composeText);
+		attachments = draft.attachments.map((attachment) => ({
+			name: attachment.name,
+			content_type: attachment.content_type,
+			size: attachment.size,
+			blob_id: attachment.blob_id
+		}));
+		draftId = draft.id;
+		draftStatus = 'saved';
+		draftError = '';
+		draftSavedAt = draft.received_at ?? draft.sent_at ?? new Date().toISOString();
+		draftRevision = 0;
+		draftSavedRevision = 0;
+		confirmDiscardDraft = false;
+		selectedMessageId = null;
+		detail = null;
+		detailError = '';
+		confirmDelete = false;
+		if (fileInput) fileInput.value = '';
+		await syncRichEditor();
+	}
+
+	async function openCompose(prefill?: {
+		to?: string;
+		cc?: string;
+		bcc?: string;
+		subject?: string;
+		body?: string;
+	}) {
+		clearDraftTimer();
+		composeSession += 1;
+		draftSavePromise = null;
 		composeOpen = true;
 		composeError = '';
 		attachmentError = '';
 		actionError = '';
 		actionSuccess = '';
 		composeTo = prefill?.to ?? '';
+		composeCc = prefill?.cc ?? '';
+		composeBcc = prefill?.bcc ?? '';
 		composeSubject = prefill?.subject ?? '';
-		composeBody = withSignature(prefill?.body ?? '');
-		if (!prefill) {
-			composeCc = '';
-			composeBcc = '';
-			attachments = [];
-			if (fileInput) fileInput.value = '';
+		composeText = withSignature(prefill?.body ?? '');
+		composeHtml = plainTextToHtml(composeText);
+		composeFormat = 'rich';
+		attachments = [];
+		draftId = null;
+		draftStatus = 'idle';
+		draftError = '';
+		draftSavedAt = '';
+		draftRevision = 0;
+		draftSavedRevision = 0;
+		confirmDiscardDraft = false;
+		if (fileInput) fileInput.value = '';
+		await syncRichEditor();
+	}
+
+	async function performDraftSave(
+		snapshot: SaveMailDraftInput,
+		revision: number,
+		session: number
+	): Promise<boolean> {
+		try {
+			const saved = await saveMailDraft(snapshot);
+			if (session !== composeSession || !composeOpen) return true;
+			draftId = saved.id;
+			if (revision === draftRevision) {
+				attachments = saved.attachments.map((attachment) => ({
+					name: attachment.name,
+					content_type: attachment.content_type,
+					size: attachment.size,
+					blob_id: attachment.blob_id
+				}));
+			}
+			draftSavedRevision = Math.max(draftSavedRevision, revision);
+			draftSavedAt = saved.saved_at;
+			draftStatus = 'saved';
+			draftError = '';
+			if (draftRevision > draftSavedRevision) scheduleDraftTimer();
+			return true;
+		} catch (error) {
+			if (session !== composeSession || !composeOpen) return true;
+			if (error instanceof ApiError && error.status === 401) {
+				await handleAuthError(error);
+				return false;
+			}
+			draftStatus = 'error';
+			draftError = messageFor(error);
+			return false;
 		}
 	}
 
-	function closeCompose() {
-		composeOpen = false;
-		composeError = '';
-		attachmentError = '';
+	async function saveDraftNow(): Promise<boolean> {
+		if (!composeOpen) return true;
+		if (draftSavePromise) {
+			const pending = draftSavePromise;
+			const result = await pending;
+			if (draftSavePromise === pending) draftSavePromise = null;
+			if (!result) return false;
+			if (composeOpen && hasDraftContent() && draftRevision > draftSavedRevision) {
+				return saveDraftNow();
+			}
+			return true;
+		}
+		if (!hasDraftContent() || draftRevision <= draftSavedRevision) return true;
+		const revision = draftRevision;
+		const session = composeSession;
+		const snapshot: SaveMailDraftInput = {
+			draft_id: draftId ?? undefined,
+			to: composeTo,
+			cc: composeCc,
+			bcc: composeBcc,
+			subject: composeSubject,
+			text_body: composeText,
+			html_body: composeFormat === 'rich' ? composeHtml : undefined,
+			attachments: attachmentPayload()
+		};
+		draftStatus = 'saving';
+		draftError = '';
+		const active = performDraftSave(snapshot, revision, session);
+		draftSavePromise = active;
+		try {
+			return await active;
+		} finally {
+			if (draftSavePromise === active) draftSavePromise = null;
+		}
+	}
+
+	async function flushDraft(): Promise<boolean> {
+		clearDraftTimer();
+		while (composeOpen && hasDraftContent() && draftRevision > draftSavedRevision) {
+			const saved = await saveDraftNow();
+			if (!saved) return false;
+		}
+		return true;
+	}
+
+	async function closeCompose() {
+		if (sending) return;
+		clearDraftTimer();
+		if (composeOpen && hasDraftContent() && draftRevision > draftSavedRevision) {
+			const saved = await flushDraft();
+			if (!saved) return;
+		}
+		if (composeOpen && draftSavePromise) {
+			await draftSavePromise;
+		}
+		if (composeOpen && !hasDraftContent() && draftId) {
+			const staleDraftId = draftId;
+			try {
+				await deleteMailDraft(staleDraftId);
+			} catch (error) {
+				if (!(error instanceof ApiError && error.status === 404)) {
+					if (await handleAuthError(error)) return;
+					draftStatus = 'error';
+					draftError = messageFor(error);
+					return;
+				}
+			}
+		}
+		const hadDraft = draftId !== null;
+		resetComposeState();
+		if (hadDraft) await loadFolders(false);
+	}
+
+	async function handleDiscardDraft() {
+		if (!confirmDiscardDraft) {
+			confirmDiscardDraft = true;
+			return;
+		}
+		clearDraftTimer();
+		composeSession += 1;
+		draftSavePromise = null;
+		const id = draftId;
+		draftId = null;
+		if (id) {
+			try {
+				await deleteMailDraft(id);
+			} catch (error) {
+				if (!(error instanceof ApiError && error.status === 404)) {
+					if (await handleAuthError(error)) return;
+					draftId = id;
+					draftStatus = 'error';
+					draftError = messageFor(error);
+					confirmDiscardDraft = false;
+					return;
+				}
+			}
+		}
+		resetComposeState();
+		actionSuccess = id ? 'Draft discarded.' : 'Compose cleared.';
+		await loadFolders(false);
 	}
 
 	function arrayBufferToBase64(buffer: ArrayBuffer): string {
@@ -399,7 +800,7 @@
 			return;
 		}
 		let total = attachments.reduce((sum, item) => sum + item.size, 0);
-		const next: typeof attachments = [];
+		const next: ComposeAttachment[] = [];
 		for (const file of files) {
 			if (file.size > MAX_ATTACHMENT_BYTES) {
 				attachmentError = `Attachment ${file.name} is larger than 10 MB.`;
@@ -428,17 +829,19 @@
 		}
 		attachments = [...attachments, ...next];
 		input.value = '';
+		markDraftChanged();
 	}
 
 	function removeAttachment(index: number) {
 		attachments = attachments.filter((_, itemIndex) => itemIndex !== index);
 		attachmentError = '';
+		markDraftChanged();
 	}
 
 	function replyToMessage() {
 		if (!detail) return;
 		const from = detail.from[0];
-		const to = from ? (from.name ? `${from.name} <${from.email}>` : from.email) : '';
+		const to = from ? addressInput(from) : '';
 		const subject = detail.subject.toLowerCase().startsWith('re:')
 			? detail.subject
 			: `Re: ${detail.subject}`;
@@ -446,10 +849,70 @@
 			.split('\n')
 			.map((line) => `> ${line}`)
 			.join('\n');
-		openCompose({
+		void openCompose({
 			to,
 			subject,
 			body: `\n\nOn ${formatDate(detail.received_at ?? detail.sent_at)}\n${quoted}`
+		});
+	}
+
+	function replyAllToMessage() {
+		if (!detail) return;
+		const own = userEmail.trim().toLowerCase();
+		const from = detail.from[0];
+		const toRecipients: string[] = [];
+		const ccRecipients: string[] = [];
+		const seen = new Set<string>();
+		const add = (target: string[], address: MailAddress, skipOwn: boolean) => {
+			const key = address.email.trim().toLowerCase();
+			if (!key || seen.has(key) || (skipOwn && key === own)) return;
+			seen.add(key);
+			target.push(addressInput(address));
+		};
+		if (from && from.email.toLowerCase() !== own) {
+			add(toRecipients, from, false);
+		} else {
+			for (const address of detail.to) add(toRecipients, address, true);
+		}
+		for (const address of detail.to) add(ccRecipients, address, true);
+		for (const address of detail.cc) add(ccRecipients, address, true);
+		if (toRecipients.length === 0 && ccRecipients.length > 0) {
+			toRecipients.push(ccRecipients.shift() ?? '');
+		}
+		const subject = detail.subject.toLowerCase().startsWith('re:')
+			? detail.subject
+			: `Re: ${detail.subject}`;
+		const quoted = (detail.text_body ?? detail.preview)
+			.split('\n')
+			.map((line) => `> ${line}`)
+			.join('\n');
+		void openCompose({
+			to: toRecipients.join(', '),
+			cc: ccRecipients.join(', '),
+			subject,
+			body: `\n\nOn ${formatDate(detail.received_at ?? detail.sent_at)}\n${quoted}`
+		});
+	}
+
+	function forwardMessage() {
+		if (!detail) return;
+		const subject = detail.subject.toLowerCase().startsWith('fwd:')
+			? detail.subject
+			: `Fwd: ${detail.subject}`;
+		const headerLines = [
+			'---------- Forwarded message ----------',
+			`From: ${detail.from.map(addressLabel).join(', ') || 'Unknown sender'}`,
+			`Date: ${formatDate(detail.received_at ?? detail.sent_at)}`,
+			`Subject: ${detail.subject || '(no subject)'}`,
+			`To: ${detail.to.map(addressLabel).join(', ') || '—'}`
+		];
+		if (detail.cc.length > 0) {
+			headerLines.push(`Cc: ${detail.cc.map(addressLabel).join(', ')}`);
+		}
+		const original = detail.text_body ?? detail.preview;
+		void openCompose({
+			subject,
+			body: `${headerLines.join('\n')}\n\n${original}`
 		});
 	}
 
@@ -460,38 +923,32 @@
 			composeError = 'Add at least one recipient.';
 			return;
 		}
-		if (!composeBody.trim()) {
+		if (!composeText.trim()) {
 			composeError = 'Write a message body.';
 			return;
 		}
 		sending = true;
+		clearDraftTimer();
 		try {
+			if (draftSavePromise) await draftSavePromise;
+			const draftToClean = draftId;
 			const result = await sendMailMessage({
 				to: composeTo,
 				cc: composeCc,
 				bcc: composeBcc,
 				subject: composeSubject,
-				text_body: composeBody,
-				attachments: attachments.map(({ name, content_type, data_base64 }) => ({
-					name,
-					content_type,
-					data_base64
-				}))
+				text_body: composeText,
+				html_body: composeFormat === 'rich' && composeHtml.trim() ? composeHtml : undefined,
+				draft_id: draftToClean ?? undefined,
+				attachments: attachmentPayload()
 			});
-			composeOpen = false;
-			composeTo = '';
-			composeCc = '';
-			composeBcc = '';
-			composeSubject = '';
-			composeBody = '';
-			attachments = [];
-			attachmentError = '';
-			if (fileInput) fileInput.value = '';
+			resetComposeState();
 			actionSuccess = result.message;
 			await loadFolders();
 		} catch (error) {
 			if (await handleAuthError(error)) return;
 			composeError = messageFor(error);
+			if (composeOpen && draftRevision > draftSavedRevision) scheduleDraftTimer();
 		} finally {
 			sending = false;
 		}
@@ -573,6 +1030,8 @@
 		'inline-flex items-center justify-center rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800';
 	const smallButtonClass =
 		'inline-flex items-center justify-center rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800';
+	const toolbarButtonClass =
+		'rounded-md px-2 py-1 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:text-slate-200 dark:hover:bg-slate-700';
 	const cardClass =
 		'rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/60';
 	const alertErrorClass =
@@ -628,7 +1087,7 @@
 						{selectedFolder?.name ?? 'Mailbox'} · {total} message{total === 1 ? '' : 's'}
 					</p>
 				</div>
-				<button type="button" class={primaryButtonClass} onclick={() => openCompose()}>
+				<button type="button" class={primaryButtonClass} onclick={() => void openCompose()}>
 					Compose
 				</button>
 			</div>
@@ -642,15 +1101,34 @@
 
 			{#if composeOpen}
 				<section class="{cardClass} mt-4" aria-label="Compose message">
-					<div class="flex items-center justify-between gap-3">
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">New message</h2>
-						<button type="button" class="{smallButtonClass}" disabled={sending} onclick={closeCompose}>
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h2 class="text-base font-semibold text-slate-950 dark:text-white">
+								{draftId ? 'Edit draft' : 'New message'}
+							</h2>
+							<p
+								class="mt-0.5 text-xs text-slate-500 dark:text-slate-400"
+								role="status"
+								aria-live="polite"
+							>
+								{draftStatusLabel()}
+							</p>
+						</div>
+						<button
+							type="button"
+							class="{smallButtonClass}"
+							disabled={sending}
+							onclick={() => void closeCompose()}
+						>
 							Close
 						</button>
 					</div>
 					<form class="mt-4 grid gap-3 md:grid-cols-2" onsubmit={handleSend} novalidate>
 						{#if composeError}
 							<div role="alert" class="{alertErrorClass} md:col-span-2">{composeError}</div>
+						{/if}
+						{#if draftError}
+							<div role="alert" class="{alertErrorClass} md:col-span-2">{draftError}</div>
 						{/if}
 						<div>
 							<label for="compose-to" class={labelClass}>To</label>
@@ -660,6 +1138,7 @@
 								autocomplete="off"
 								placeholder="alice@example.com, Bob <bob@example.net>"
 								bind:value={composeTo}
+								oninput={() => markDraftChanged()}
 								class={inputClass}
 								disabled={sending}
 							/>
@@ -672,6 +1151,7 @@
 								autocomplete="off"
 								maxlength="500"
 								bind:value={composeSubject}
+								oninput={() => markDraftChanged()}
 								class={inputClass}
 								disabled={sending}
 							/>
@@ -683,6 +1163,7 @@
 								type="text"
 								autocomplete="off"
 								bind:value={composeCc}
+								oninput={() => markDraftChanged()}
 								class={inputClass}
 								disabled={sending}
 							/>
@@ -694,19 +1175,153 @@
 								type="text"
 								autocomplete="off"
 								bind:value={composeBcc}
+								oninput={() => markDraftChanged()}
 								class={inputClass}
 								disabled={sending}
 							/>
 						</div>
 						<div class="md:col-span-2">
-							<label for="compose-body" class={labelClass}>Message</label>
-							<textarea
-								id="compose-body"
-								rows="8"
-								bind:value={composeBody}
-								class={inputClass}
-								disabled={sending}
-							></textarea>
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								{#if composeFormat === 'plain'}
+									<label for="compose-body" class={labelClass}>Message</label>
+								{:else}
+									<span id="compose-body-label" class={labelClass}>Message</span>
+								{/if}
+								<div
+									class="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900"
+									role="group"
+									aria-label="Message format"
+								>
+									<button
+										type="button"
+										class={composeFormat === 'rich'
+											? 'rounded-md bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white'
+											: 'rounded-md px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-white dark:text-slate-300 dark:hover:bg-slate-800'}
+										aria-pressed={composeFormat === 'rich'}
+										disabled={sending}
+										onclick={() => void switchComposeFormat('rich')}
+									>
+										Rich text
+									</button>
+									<button
+										type="button"
+										class={composeFormat === 'plain'
+											? 'rounded-md bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white'
+											: 'rounded-md px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-white dark:text-slate-300 dark:hover:bg-slate-800'}
+										aria-pressed={composeFormat === 'plain'}
+										disabled={sending}
+										onclick={() => void switchComposeFormat('plain')}
+									>
+										Plain text
+									</button>
+								</div>
+							</div>
+							{#if composeFormat === 'rich'}
+								<div class="mt-1.5 overflow-hidden rounded-xl border border-slate-300 bg-white shadow-sm focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950/60">
+									<div
+										class="flex flex-wrap gap-1 border-b border-slate-200 bg-slate-50 p-1.5 dark:border-slate-800 dark:bg-slate-900/70"
+										role="toolbar"
+										aria-label="Formatting toolbar"
+									>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Bold"
+											title="Bold"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => applyRichFormat('bold')}
+										>
+											Bold
+										</button>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Italic"
+											title="Italic"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => applyRichFormat('italic')}
+										>
+											Italic
+										</button>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Underline"
+											title="Underline"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => applyRichFormat('underline')}
+										>
+											Underline
+										</button>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Bulleted list"
+											title="Bulleted list"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => applyRichFormat('insertUnorderedList')}
+										>
+											• List
+										</button>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Numbered list"
+											title="Numbered list"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => applyRichFormat('insertOrderedList')}
+										>
+											1. List
+										</button>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Insert link"
+											title="Insert link"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={insertRichLink}
+										>
+											Link
+										</button>
+										<button
+											type="button"
+											class={toolbarButtonClass}
+											aria-label="Clear formatting"
+											title="Clear formatting"
+											disabled={sending}
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => applyRichFormat('removeFormat')}
+										>
+											Clear formatting
+										</button>
+									</div>
+									<div
+										bind:this={richEditor}
+										contenteditable="true"
+										role="textbox"
+										aria-multiline="true"
+										aria-labelledby="compose-body-label"
+										spellcheck="true"
+										oninput={handleRichInput}
+										class="min-h-[180px] w-full px-3.5 py-2.5 text-sm leading-6 text-slate-900 outline-none dark:text-slate-100"
+									></div>
+								</div>
+							{:else}
+								<textarea
+									id="compose-body"
+									rows="8"
+									bind:value={composeText}
+									oninput={() => markDraftChanged()}
+									class={inputClass}
+									disabled={sending}
+								></textarea>
+							{/if}
 						</div>
 						<div class="md:col-span-2">
 							{#if attachmentError}
@@ -747,15 +1362,38 @@
 								Attachments are not scanned for malware.
 							</p>
 						</div>
-						<div class="flex flex-wrap gap-2 md:col-span-2">
+						<div class="flex flex-wrap items-center gap-2 md:col-span-2">
 							<button type="submit" class={primaryButtonClass} disabled={sending}>
 								{sending ? 'Sending…' : 'Send message'}
 							</button>
-							<button type="button" class={secondaryButtonClass} disabled={sending} onclick={closeCompose}>
-								Cancel
+							<button
+								type="button"
+								class={secondaryButtonClass}
+								disabled={sending}
+								onclick={() => void closeCompose()}
+							>
+								Close
 							</button>
+							<button
+								type="button"
+								class="inline-flex items-center justify-center rounded-xl border border-red-300 px-3 py-2 text-sm font-semibold text-red-700 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+								disabled={sending || !hasDraftContent()}
+								onclick={() => void handleDiscardDraft()}
+							>
+								{confirmDiscardDraft ? 'Confirm discard' : 'Discard draft'}
+							</button>
+							{#if confirmDiscardDraft}
+								<button
+									type="button"
+									class={secondaryButtonClass}
+									disabled={sending}
+									onclick={() => (confirmDiscardDraft = false)}
+								>
+									Cancel discard
+								</button>
+							{/if}
 							<span class="self-center text-xs text-slate-500 dark:text-slate-400">
-								Plain-text message with optional file attachments.
+								Rich or plain text; drafts save automatically to Drafts.
 							</span>
 						</div>
 					</form>
@@ -855,7 +1493,7 @@
 												? 'mt-0.5 truncate text-sm font-semibold text-slate-900 dark:text-white'
 												: 'mt-0.5 truncate text-sm text-slate-700 dark:text-slate-200'}
 										>
-											{#if message.flagged}<span aria-label="Starred" title="Starred">★ </span>{/if}{#if message.has_attachment}<span aria-label="Has attachment" title="Has attachment">📎 </span>{/if}{message.subject || '(no subject)'}
+											{#if message.flagged}<span aria-label="Starred" title="Starred">★ </span>{/if}{#if message.is_draft}<span class="mr-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">Draft</span>{/if}{#if message.has_attachment}<span aria-label="Has attachment" title="Has attachment">📎 </span>{/if}{message.subject || '(no subject)'}
 										</p>
 										<p class="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
 											{message.preview}
@@ -927,6 +1565,12 @@
 						<div class="mt-4 flex flex-wrap items-center gap-2">
 							<button type="button" class={smallButtonClass} disabled={actionBusy} onclick={replyToMessage}>
 								Reply
+							</button>
+							<button type="button" class={smallButtonClass} disabled={actionBusy} onclick={replyAllToMessage}>
+								Reply all
+							</button>
+							<button type="button" class={smallButtonClass} disabled={actionBusy} onclick={forwardMessage}>
+								Forward
 							</button>
 							<button type="button" class={smallButtonClass} disabled={actionBusy} onclick={() => void toggleRead()}>
 								{detail.unread ? 'Mark read' : 'Mark unread'}

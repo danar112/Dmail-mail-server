@@ -855,6 +855,7 @@ struct FakeStalwart {
     app_passwords: Arc<Mutex<Vec<Value>>>,
     mail_folders: Arc<Mutex<Vec<Value>>>,
     mail_emails: Arc<Mutex<Vec<Value>>>,
+    mail_submissions: Arc<Mutex<Vec<Value>>>,
     identities: Arc<Mutex<Vec<Value>>>,
     blobs: Arc<Mutex<Vec<(String, String)>>>,
     sieve_scripts: Arc<Mutex<Vec<Value>>>,
@@ -908,6 +909,78 @@ fn default_outbound_strategy() -> Value {
             "else": "'mx'"
         }
     })
+}
+
+fn fake_mime_header(headers: &str, name: &str) -> Option<String> {
+    let prefix = format!("{}:", name.to_ascii_lowercase());
+    headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim().to_ascii_lowercase() == prefix.trim_end_matches(':'))
+            .then(|| value.trim().trim_matches('"').to_owned())
+    })
+}
+
+fn fake_mime_addresses(raw: Option<&str>) -> Vec<Value> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return None;
+            }
+            let (name, email) = if let Some((name, rest)) = entry.split_once('<') {
+                let email = rest.strip_suffix('>')?.trim();
+                let name = name.trim().trim_matches('"').trim();
+                (
+                    (!name.is_empty()).then(|| name.to_owned()),
+                    email.to_owned(),
+                )
+            } else {
+                (None, entry.to_owned())
+            };
+            Some(if let Some(name) = name {
+                json!({ "name": name, "email": email })
+            } else {
+                json!({ "email": email })
+            })
+        })
+        .collect()
+}
+
+fn fake_mime_attachments(raw: &str) -> Vec<Value> {
+    let mut attachments = Vec::new();
+    let mut content_type = "application/octet-stream".to_owned();
+    for line in raw.lines() {
+        if let Some(value) = line.strip_prefix("Content-Type: ") {
+            content_type = value
+                .split(';')
+                .next()
+                .unwrap_or("application/octet-stream")
+                .trim()
+                .to_owned();
+        }
+        if let Some(rest) = line.strip_prefix("Content-Disposition: attachment;") {
+            let name = rest
+                .split(';')
+                .find_map(|part| {
+                    part.trim()
+                        .strip_prefix("filename=\"")
+                        .and_then(|value| value.strip_suffix('"'))
+                })
+                .unwrap_or("attachment")
+                .to_owned();
+            let index = attachments.len() + 1;
+            attachments.push(json!({
+                "blobId": format!("draft_attachment_{index}"),
+                "name": name,
+                "type": content_type,
+                "size": 15
+            }));
+        }
+    }
+    attachments
 }
 
 async fn fake_jmap(
@@ -1124,6 +1197,60 @@ async fn fake_jmap(
                 .collect();
             json!({ "accountId": arguments["accountId"], "state": "s1", "list": list, "notFound": [] })
         }
+        "Email/import" => {
+            let blobs = state.blobs.lock().expect("fake blobs lock").clone();
+            let mut emails = state.mail_emails.lock().expect("fake emails lock");
+            let mut created = serde_json::Map::new();
+            let mut not_created = serde_json::Map::new();
+            if let Some(imports) = arguments.get("emails").and_then(Value::as_object) {
+                for (key, spec) in imports {
+                    let Some(blob_id) = spec.get("blobId").and_then(Value::as_str) else {
+                        not_created.insert(key.clone(), json!({ "type": "invalidProperties" }));
+                        continue;
+                    };
+                    let Some((_, raw)) = blobs.iter().find(|(id, _)| id == blob_id) else {
+                        not_created.insert(key.clone(), json!({ "type": "blobNotFound" }));
+                        continue;
+                    };
+                    let next = emails.len() + 1;
+                    let id = format!("em{next}");
+                    let (headers, _) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+                    let subject = fake_mime_header(headers, "Subject").unwrap_or_default();
+                    let attachments = fake_mime_attachments(raw);
+                    let email = json!({
+                        "id": id,
+                        "threadId": format!("t{next}"),
+                        "blobId": blob_id,
+                        "subject": subject,
+                        "from": fake_mime_addresses(fake_mime_header(headers, "From").as_deref()),
+                        "to": fake_mime_addresses(fake_mime_header(headers, "To").as_deref()),
+                        "cc": fake_mime_addresses(fake_mime_header(headers, "Cc").as_deref()),
+                        "bcc": fake_mime_addresses(fake_mime_header(headers, "Bcc").as_deref()),
+                        "preview": subject,
+                        "receivedAt": "2026-12-27T00:00:00Z",
+                        "sentAt": "2026-12-27T00:00:00Z",
+                        "size": raw.len(),
+                        "keywords": spec.get("keywords").cloned().unwrap_or_else(|| json!({})),
+                        "mailboxIds": spec.get("mailboxIds").cloned().unwrap_or_else(|| json!({})),
+                        "hasAttachment": !attachments.is_empty(),
+                        "attachments": attachments,
+                        "textBody": [],
+                        "htmlBody": [],
+                        "bodyValues": {}
+                    });
+                    emails.push(email);
+                    created.insert(
+                        key.clone(),
+                        json!({ "id": id, "blobId": blob_id, "size": raw.len() }),
+                    );
+                }
+            }
+            json!({
+                "accountId": arguments["accountId"],
+                "created": created,
+                "notCreated": not_created
+            })
+        }
         "Email/set" => {
             let mut emails = state.mail_emails.lock().expect("fake emails lock");
             if let Some(create) = arguments.get("create").and_then(Value::as_object) {
@@ -1206,6 +1333,12 @@ async fn fake_jmap(
                 .as_str()
                 .unwrap_or_default();
             if emails.iter().any(|email| email["id"] == email_id) {
+                drop(emails);
+                state
+                    .mail_submissions
+                    .lock()
+                    .expect("fake submissions lock")
+                    .push(arguments["create"]["s1"].clone());
                 json!({ "accountId": arguments["accountId"], "created": { "s1": { "id": "sub1" } } })
             } else {
                 json!({ "accountId": arguments["accountId"], "notCreated": { "s1": { "type": "notFound" } } })
@@ -1914,19 +2047,23 @@ async fn fake_jmap_download(
     if !fake_basic_matches(&headers, &state) {
         return (StatusCode::UNAUTHORIZED, HeaderMap::new(), Vec::new());
     }
-    if blob != "attachment_blob_1" {
-        return (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new());
-    }
+    let (content_type, bytes) =
+        if blob == "attachment_blob_1" || blob.starts_with("draft_attachment_") {
+            ("text/plain", b"attachment body".to_vec())
+        } else {
+            let blobs = state.blobs.lock().expect("fake blobs lock");
+            let Some((_, raw)) = blobs.iter().find(|(id, _)| id == &blob) else {
+                return (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new());
+            };
+            ("message/rfc822", raw.as_bytes().to_vec())
+        };
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("text/plain"),
+        axum::http::HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream")),
     );
-    (
-        StatusCode::OK,
-        response_headers,
-        b"attachment body".to_vec(),
-    )
+    (StatusCode::OK, response_headers, bytes)
 }
 
 async fn fake_jmap_upload(
@@ -4373,12 +4510,12 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
             })),
         )
         .await;
-    assert_ne!(
+    assert_eq!(
         big_attachment_send.status,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "mail send route must allow attachment-sized JSON bodies"
+        StatusCode::OK,
+        "mail send route must allow attachment-sized JSON bodies: {:?}",
+        big_attachment_send.json
     );
-    assert_eq!(big_attachment_send.status, StatusCode::BAD_GATEWAY);
 
     let sent = app
         .send_mail_csrf(
@@ -4414,11 +4551,14 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
             &[],
         )
         .await;
-    let outgoing_id = sent_list.json["items"][0]["id"]
-        .as_str()
+    let outgoing = sent_list.json["items"]
+        .as_array()
         .unwrap()
-        .to_owned();
-    assert_eq!(sent_list.json["items"][0]["subject"], "Test send");
+        .iter()
+        .find(|item| item["subject"] == "Test send")
+        .unwrap();
+    let outgoing_id = outgoing["id"].as_str().unwrap().to_owned();
+    assert_eq!(outgoing["subject"], "Test send");
     let outgoing_detail = app
         .send(
             Method::GET,
@@ -4468,6 +4608,382 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unauthorized.json["code"], "not_authenticated");
+}
+
+#[tokio::test]
+async fn webmail_rich_drafts_autosave_with_attachments_and_send_cleans_up() {
+    use base64::Engine as _;
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "description": "Alice",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    {
+        *fake.identities.lock().expect("fake identities lock") = vec![json!({
+            "id": "id1",
+            "name": "Alice",
+            "email": "alice@example.com"
+        })];
+        *fake.mail_folders.lock().expect("fake folders lock") = vec![
+            json!({ "id": "f-inbox", "name": "Inbox", "role": "inbox" }),
+            json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
+            json!({ "id": "f-junk", "name": "Junk Mail", "role": "junk" }),
+            json!({ "id": "f-drafts", "name": "Drafts", "role": "drafts" }),
+            json!({ "id": "f-sent", "name": "Sent Items", "role": "sent" }),
+        ];
+        fake.mail_emails.lock().expect("fake emails lock").clear();
+        fake.mail_submissions
+            .lock()
+            .expect("fake submissions lock")
+            .clear();
+    }
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+
+    let draft_without_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({ "subject": "No csrf", "text_body": "Body" })),
+            &[],
+        )
+        .await;
+    assert_eq!(draft_without_csrf.status, StatusCode::FORBIDDEN);
+    let empty_draft = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/drafts", Some(json!({})))
+        .await;
+    assert_eq!(empty_draft.status, StatusCode::BAD_REQUEST);
+    let both_attachment_sources = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({
+                "subject": "Bad attachment",
+                "attachments": [{
+                    "name": "note.txt",
+                    "content_type": "text/plain",
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode("inline"),
+                    "blob_id": "draft_attachment_1"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(both_attachment_sources.status, StatusCode::BAD_REQUEST);
+    let html_too_long = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({ "subject": "Long HTML", "html_body": "x".repeat(500_001) })),
+        )
+        .await;
+    assert_eq!(html_too_long.status, StatusCode::BAD_REQUEST);
+
+    let attachment_data = base64::engine::general_purpose::STANDARD.encode("draft attachment body");
+    let created = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({
+                "to": "Bob <bob@example.net>",
+                "cc": "Carol <carol@example.net>",
+                "bcc": "secret@example.net",
+                "subject": " Rich draft ",
+                "text_body": "Hello draft",
+                "html_body": "<p>Hello <strong>draft</strong><script>alert(1)</script></p>",
+                "attachments": [{
+                    "name": "note.txt",
+                    "content_type": "text/plain",
+                    "data_base64": attachment_data
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json);
+    let first_id = created.json["id"].as_str().unwrap().to_owned();
+    assert!(created.json["saved_at"].as_str().is_some());
+    assert_eq!(created.json["attachments"][0]["name"], "note.txt");
+    assert_eq!(
+        created.json["attachments"][0]["blob_id"],
+        "draft_attachment_1"
+    );
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        let draft = emails
+            .iter()
+            .find(|email| email["id"] == first_id.as_str())
+            .unwrap();
+        assert_eq!(draft["mailboxIds"].get("f-drafts"), Some(&json!(true)));
+        assert_eq!(draft["keywords"]["$draft"], true);
+        assert_eq!(draft["keywords"]["$seen"], true);
+        assert_eq!(draft["subject"], "Rich draft");
+        assert_eq!(draft["bcc"][0]["email"], "secret@example.net");
+        let blob_id = draft["blobId"].as_str().unwrap();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let raw = blobs
+            .iter()
+            .find(|(id, _)| id == blob_id)
+            .unwrap()
+            .1
+            .clone();
+        assert!(raw.contains("Bcc: <secret@example.net>\r\n"));
+        assert!(raw.contains("Content-Type: multipart/mixed; boundary=\"dmail-"));
+        assert!(raw.contains("Content-Type: multipart/alternative; boundary=\"dmail-alt-"));
+        assert!(raw.contains("Content-Disposition: attachment; filename=\"note.txt\""));
+        assert!(!raw.contains("<script>"));
+        assert!(!raw.contains("alert(1)"));
+        assert!(raw.contains(&base64::engine::general_purpose::STANDARD.encode("Hello draft")));
+    }
+
+    let detail = app
+        .send(
+            Method::GET,
+            &format!("/api/v1/mail/messages/{first_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(detail.status, StatusCode::OK, "{:?}", detail.json);
+    assert_eq!(detail.json["is_draft"], true);
+    assert_eq!(detail.json["bcc"][0]["email"], "secret@example.net");
+    assert_eq!(
+        detail.json["attachments"][0]["blob_id"],
+        "draft_attachment_1"
+    );
+
+    let missing_update = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({
+                "draft_id": "missing",
+                "subject": "Stale draft",
+                "text_body": "Body"
+            })),
+        )
+        .await;
+    assert_eq!(missing_update.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_update.json["code"], "draft_not_found");
+
+    let updated = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({
+                "draft_id": first_id,
+                "to": "Bob <bob@example.net>",
+                "subject": "Updated draft",
+                "text_body": "Updated body",
+                "html_body": "<p>Updated <em>HTML</em></p>",
+                "attachments": [{
+                    "name": "note.txt",
+                    "content_type": "text/plain",
+                    "blob_id": "draft_attachment_1"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::CREATED, "{:?}", updated.json);
+    let updated_id = updated.json["id"].as_str().unwrap().to_owned();
+    assert_ne!(updated_id, first_id);
+    assert_eq!(updated.json["attachments"][0]["name"], "note.txt");
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        assert!(!emails.iter().any(|email| email["id"] == first_id.as_str()));
+        let draft = emails
+            .iter()
+            .find(|email| email["id"] == updated_id.as_str())
+            .unwrap();
+        let blob_id = draft["blobId"].as_str().unwrap();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let raw = blobs
+            .iter()
+            .find(|(id, _)| id == blob_id)
+            .unwrap()
+            .1
+            .clone();
+        assert!(raw.contains("Subject: Updated draft\r\n"));
+        assert!(raw.contains(&base64::engine::general_purpose::STANDARD.encode("Updated body")));
+        assert!(raw.contains(
+            &base64::engine::general_purpose::STANDARD.encode("<p>Updated <em>HTML</em></p>")
+        ));
+        assert!(raw.contains("Content-Disposition: attachment; filename=\"note.txt\""));
+    }
+
+    let delete_without_csrf = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/mail/drafts/{updated_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(delete_without_csrf.status, StatusCode::FORBIDDEN);
+    let deleted = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/drafts/{updated_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let deleted_again = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/drafts/{updated_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted_again.status, StatusCode::NOT_FOUND);
+    assert_eq!(deleted_again.json["code"], "draft_not_found");
+
+    let final_draft = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({
+                "to": "Bob <bob@example.net>",
+                "bcc": "secret@example.net",
+                "subject": "Rich sent",
+                "text_body": "Plain part",
+                "html_body": "<p>Hello <strong>rich</strong></p>",
+                "attachments": [{
+                    "name": "note.txt",
+                    "content_type": "text/plain",
+                    "blob_id": "draft_attachment_1"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        final_draft.status,
+        StatusCode::CREATED,
+        "{:?}",
+        final_draft.json
+    );
+    let final_draft_id = final_draft.json["id"].as_str().unwrap().to_owned();
+
+    let sent = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "draft_id": final_draft_id,
+                "to": "Bob <bob@example.net>",
+                "cc": "carol@example.net",
+                "bcc": "secret@example.net",
+                "subject": "Rich sent",
+                "text_body": "Plain part",
+                "html_body": "<p>Hello <strong>rich</strong><script>alert(1)</script></p>",
+                "attachments": [{
+                    "name": "note.txt",
+                    "content_type": "text/plain",
+                    "blob_id": "draft_attachment_1"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{:?}", sent.json);
+    assert_eq!(sent.json["message"], "Message sent.");
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        assert!(
+            !emails
+                .iter()
+                .any(|email| email["id"] == final_draft_id.as_str())
+        );
+        let outgoing = emails
+            .iter()
+            .find(|email| email["subject"] == "Rich sent")
+            .unwrap();
+        assert_eq!(outgoing["mailboxIds"].get("f-sent"), Some(&json!(true)));
+        assert!(outgoing["keywords"].get("$draft").is_none());
+        let blob_id = outgoing["blobId"].as_str().unwrap();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let raw = blobs
+            .iter()
+            .find(|(id, _)| id == blob_id)
+            .unwrap()
+            .1
+            .clone();
+        assert!(!raw.contains("Bcc:"));
+        assert!(raw.contains("Content-Type: multipart/mixed; boundary=\"dmail-"));
+        assert!(raw.contains("Content-Type: multipart/alternative; boundary=\"dmail-alt-"));
+        assert!(raw.contains(&base64::engine::general_purpose::STANDARD.encode("Plain part")));
+        assert!(raw.contains(
+            &base64::engine::general_purpose::STANDARD.encode("<p>Hello <strong>rich</strong></p>")
+        ));
+        assert!(raw.contains("Content-Disposition: attachment; filename=\"note.txt\""));
+    }
+    {
+        let submissions = fake.mail_submissions.lock().expect("fake submissions lock");
+        let submission = submissions.last().unwrap();
+        let rcpt_to = submission["envelope"]["rcptTo"].as_array().unwrap();
+        let emails: Vec<&str> = rcpt_to
+            .iter()
+            .filter_map(|item| item["email"].as_str())
+            .collect();
+        assert!(emails.contains(&"bob@example.net"));
+        assert!(emails.contains(&"carol@example.net"));
+        assert!(emails.contains(&"secret@example.net"));
+    }
+
+    let draft_list = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-drafts",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(draft_list.status, StatusCode::OK);
+    assert_eq!(draft_list.json["total"], 0);
+
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let unauthorized = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({ "subject": "No session", "text_body": "Body" })),
+            &[],
+        )
+        .await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

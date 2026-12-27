@@ -34,6 +34,7 @@ const MAX_PAGE_SIZE: usize = 100;
 const MAX_SEARCH_LENGTH: usize = 200;
 const MAX_SUBJECT_LENGTH: usize = 500;
 const MAX_BODY_LENGTH: usize = 250_000;
+const MAX_HTML_BODY_LENGTH: usize = 500_000;
 const MAX_RECIPIENTS: usize = 50;
 const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
 const MAX_ATTACHMENTS: usize = 10;
@@ -44,13 +45,25 @@ const MAX_ATTACHMENTS_TOTAL_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) struct AttachmentUpload {
     name: String,
     content_type: Option<String>,
-    data_base64: String,
+    #[serde(default)]
+    data_base64: Option<String>,
+    blob_id: Option<String>,
 }
 
 struct PreparedAttachment {
     name: String,
     content_type: String,
     bytes: Vec<u8>,
+}
+
+struct PreparedMessage {
+    subject: String,
+    to: Vec<Value>,
+    cc: Vec<Value>,
+    bcc: Vec<Value>,
+    text_body: String,
+    html_body: Option<String>,
+    attachments: Vec<PreparedAttachment>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,9 +91,40 @@ pub(crate) struct SendMessageRequest {
     bcc: String,
     #[serde(default)]
     subject: String,
+    #[serde(default)]
     text_body: String,
     #[serde(default)]
+    html_body: Option<String>,
+    #[serde(default)]
+    draft_id: Option<String>,
+    #[serde(default)]
     attachments: Vec<AttachmentUpload>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SaveDraftRequest {
+    draft_id: Option<String>,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    cc: String,
+    #[serde(default)]
+    bcc: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    text_body: String,
+    #[serde(default)]
+    html_body: Option<String>,
+    #[serde(default)]
+    attachments: Vec<AttachmentUpload>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SaveDraftResponse {
+    id: String,
+    saved_at: String,
+    attachments: Vec<AttachmentItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +180,7 @@ pub(crate) struct MessageSummary {
     size: u64,
     unread: bool,
     flagged: bool,
+    is_draft: bool,
     has_attachment: bool,
     mailbox_ids: Vec<String>,
 }
@@ -311,34 +356,14 @@ pub(crate) async fn get_message(
     let body_values = value.get("bodyValues").and_then(Value::as_object);
     let text_body = body_part_value(&value, "textBody", "text/plain", body_values);
     let html_body = body_part_value(&value, "htmlBody", "text/html", body_values);
-    let attachments = value
-        .get("attachments")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let blob_id = item.get("blobId")?.as_str()?.to_owned();
-                    Some(AttachmentItem {
-                        blob_id,
-                        name: item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or("attachment")
-                            .to_owned(),
-                        content_type: item
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .filter(|value| !value.is_empty())
-                            .unwrap_or("application/octet-stream")
-                            .to_owned(),
-                        size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let html_body = if summary.is_draft {
+        html_body
+            .map(|html| ammonia::clean(&html))
+            .filter(|html| !html.trim().is_empty())
+    } else {
+        html_body
+    };
+    let attachments = parse_attachment_items(&value);
     Ok(Json(MessageDetail {
         summary,
         cc: parse_addresses(value.get("cc")),
@@ -359,55 +384,38 @@ pub(crate) async fn send_message(
     verify_csrf(&headers)?;
     let Json(payload) =
         payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
-    let subject: String = payload
-        .subject
-        .chars()
-        .filter(|character| !character.is_control())
-        .take(MAX_SUBJECT_LENGTH)
-        .collect();
-    let subject = subject.trim().to_owned();
-    if payload
-        .subject
-        .chars()
-        .filter(|character| !character.is_control())
-        .count()
-        > MAX_SUBJECT_LENGTH
-    {
-        return Err(ApiError::bad_request(format!(
-            "Subject must be at most {MAX_SUBJECT_LENGTH} characters."
-        )));
-    }
-    if payload.text_body.trim().is_empty() {
-        return Err(ApiError::bad_request("Write a message body."));
-    }
-    if payload.text_body.chars().count() > MAX_BODY_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "Message body must be at most {MAX_BODY_LENGTH} characters."
-        )));
-    }
-    let to = parse_recipient_field("To", &payload.to)?;
-    let cc = parse_recipient_field("Cc", &payload.cc)?;
-    let bcc = parse_recipient_field("Bcc", &payload.bcc)?;
-    let total = to.len() + cc.len() + bcc.len();
-    if total == 0 {
-        return Err(ApiError::bad_request("Add at least one recipient."));
-    }
-    if total > MAX_RECIPIENTS {
-        return Err(ApiError::bad_request(format!(
-            "A message can have at most {MAX_RECIPIENTS} recipients."
-        )));
-    }
-
-    let attachments = prepare_attachments(&payload.attachments)?;
-
+    let draft_id = optional_draft_id(payload.draft_id.as_deref())?;
+    let mut prepared = prepare_message(
+        &payload.subject,
+        &payload.to,
+        &payload.cc,
+        &payload.bcc,
+        &payload.text_body,
+        payload.html_body.as_deref(),
+        Vec::new(),
+        true,
+        true,
+    )?;
     let jmap = user_jmap(&state, &mailbox)?;
+    prepared.attachments =
+        prepare_attachments(&payload.attachments, &jmap, &mailbox.account_id).await?;
+    let PreparedMessage {
+        subject,
+        to,
+        cc,
+        bcc,
+        text_body,
+        html_body,
+        attachments,
+    } = prepared;
+
     let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
     let drafts =
         folder_by_role(&folders, "drafts").ok_or_else(|| mail_configuration_error("Drafts"))?;
     let sent = folder_by_role(&folders, "sent").ok_or_else(|| mail_configuration_error("Sent"))?;
     let identity = fetch_identity(&jmap, &mailbox.account_id, &mailbox.email).await?;
 
-    let (email_id, envelope) = if attachments.is_empty() {
+    let (email_id, envelope) = if attachments.is_empty() && html_body.is_none() {
         let mut email = Map::new();
         email.insert("mailboxIds".to_owned(), json!({ drafts.id.clone(): true }));
         email.insert(
@@ -436,7 +444,7 @@ pub(crate) async fn send_message(
         );
         email.insert(
             "bodyValues".to_owned(),
-            json!({ "1": { "value": payload.text_body } }),
+            json!({ "1": { "value": text_body } }),
         );
 
         let created = jmap
@@ -467,14 +475,17 @@ pub(crate) async fn send_message(
             })?;
         (email_id, None)
     } else {
-        let raw = build_mime_message(
-            &identity,
-            &to,
-            &cc,
-            &subject,
-            &payload.text_body,
-            &attachments,
-        )?;
+        let raw = build_mime_message(&MimeMessage {
+            identity: &identity,
+            to: &to,
+            cc: &cc,
+            bcc: &bcc,
+            subject: &subject,
+            text_body: &text_body,
+            html_body: html_body.as_deref(),
+            attachments: &attachments,
+            include_bcc: false,
+        })?;
         let blob_id = jmap
             .upload_blob(&mailbox.account_id, raw.into_bytes(), "message/rfc822")
             .await
@@ -576,13 +587,154 @@ pub(crate) async fn send_message(
     if let Err(error) = moved {
         tracing::warn!(%error, "message sent but could not move it to Sent");
     }
+    if let Some(draft_id) = draft_id
+        && let Err(error) = destroy_draft(&jmap, &mailbox.account_id, &draft_id).await
+    {
+        tracing::warn!(error = ?error, "message sent but the previous draft could not be removed");
+    }
 
     Ok(Json(SendMessageResponse {
         message: "Message sent.".to_owned(),
     }))
 }
 
-fn prepare_attachments(uploads: &[AttachmentUpload]) -> Result<Vec<PreparedAttachment>, ApiError> {
+pub(crate) async fn save_draft(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    headers: HeaderMap,
+    payload: Result<Json<SaveDraftRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SaveDraftResponse>), ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let draft_id = optional_draft_id(payload.draft_id.as_deref())?;
+    let mut prepared = prepare_message(
+        &payload.subject,
+        &payload.to,
+        &payload.cc,
+        &payload.bcc,
+        &payload.text_body,
+        payload.html_body.as_deref(),
+        Vec::new(),
+        false,
+        false,
+    )?;
+    let has_content = !prepared.to.is_empty()
+        || !prepared.cc.is_empty()
+        || !prepared.bcc.is_empty()
+        || !prepared.subject.is_empty()
+        || !prepared.text_body.trim().is_empty()
+        || prepared.html_body.is_some();
+    let jmap = user_jmap(&state, &mailbox)?;
+    prepared.attachments =
+        prepare_attachments(&payload.attachments, &jmap, &mailbox.account_id).await?;
+    if !has_content && prepared.attachments.is_empty() {
+        return Err(ApiError::bad_request(
+            "Add a recipient, subject, message, or attachment before saving a draft.",
+        ));
+    }
+    let PreparedMessage {
+        subject,
+        to,
+        cc,
+        bcc,
+        text_body,
+        html_body,
+        attachments,
+    } = prepared;
+
+    let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
+    let drafts =
+        folder_by_role(&folders, "drafts").ok_or_else(|| mail_configuration_error("Drafts"))?;
+    let identity = fetch_identity(&jmap, &mailbox.account_id, &mailbox.email).await?;
+    if let Some(existing_id) = &draft_id {
+        ensure_draft_in_folder(&jmap, &mailbox.account_id, &drafts.id, existing_id).await?;
+    }
+
+    let raw = build_mime_message(&MimeMessage {
+        identity: &identity,
+        to: &to,
+        cc: &cc,
+        bcc: &bcc,
+        subject: &subject,
+        text_body: &text_body,
+        html_body: html_body.as_deref(),
+        attachments: &attachments,
+        include_bcc: true,
+    })?;
+    let blob_id = jmap
+        .upload_blob(&mailbox.account_id, raw.into_bytes(), "message/rfc822")
+        .await
+        .map_err(map_user_jmap_error)?;
+    let imported = jmap
+        .call(
+            "Email/import",
+            json!({
+                "accountId": mailbox.account_id,
+                "emails": {
+                    "d1": {
+                        "blobId": blob_id,
+                        "mailboxIds": { drafts.id.clone(): true },
+                        "keywords": { "$draft": true, "$seen": true }
+                    }
+                }
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = imported.get("notCreated").and_then(|value| value.get("d1")) {
+        return Err(jmap_rejected_error(error));
+    }
+    let new_id = imported
+        .get("created")
+        .and_then(|value| value.get("d1"))
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "draft_save_failed",
+                "Stalwart did not save the draft.",
+            )
+        })?;
+    if let Some(old_id) = draft_id
+        && let Err(error) = destroy_draft(&jmap, &mailbox.account_id, &old_id).await
+    {
+        tracing::warn!(error = ?error, "new draft saved but the previous revision could not be removed");
+    }
+    let saved_attachments = fetch_draft_attachments(&jmap, &mailbox.account_id, &new_id).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(SaveDraftResponse {
+            id: new_id,
+            saved_at: crate::doctor::format_rfc3339(SystemTime::now()),
+            attachments: saved_attachments,
+        }),
+    ))
+}
+
+pub(crate) async fn delete_draft(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(draft_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    verify_csrf(&headers)?;
+    if draft_id.trim().is_empty() || draft_id.len() > 255 || draft_id.chars().any(char::is_control)
+    {
+        return Err(draft_not_found());
+    }
+    let jmap = user_jmap(&state, &mailbox)?;
+    destroy_draft(&jmap, &mailbox.account_id, draft_id.trim()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn prepare_attachments(
+    uploads: &[AttachmentUpload],
+    jmap: &UserJmap,
+    account_id: &str,
+) -> Result<Vec<PreparedAttachment>, ApiError> {
     if uploads.len() > MAX_ATTACHMENTS {
         return Err(ApiError::bad_request(format!(
             "A message can have at most {MAX_ATTACHMENTS} attachments."
@@ -593,11 +745,50 @@ fn prepare_attachments(uploads: &[AttachmentUpload]) -> Result<Vec<PreparedAttac
     for upload in uploads {
         let name = sanitize_attachment_name(&upload.name);
         let content_type = sanitize_content_type(upload.content_type.as_deref());
-        let bytes = STANDARD
-            .decode(upload.data_base64.trim().as_bytes())
-            .map_err(|_| {
+        let inline_data = upload
+            .data_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let blob_id = upload
+            .blob_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let bytes = match (inline_data, blob_id) {
+            (Some(_), Some(_)) => {
+                return Err(ApiError::bad_request(format!(
+                    "Attachment `{name}` must provide either inline data or a blob reference, not both."
+                )));
+            }
+            (None, None) => {
+                return Err(ApiError::bad_request(format!(
+                    "Attachment `{name}` has no data."
+                )));
+            }
+            (Some(data), None) => STANDARD.decode(data.as_bytes()).map_err(|_| {
                 ApiError::bad_request(format!("Attachment `{name}` is not valid base64 data."))
-            })?;
+            })?,
+            (None, Some(blob_id)) => {
+                if blob_id.len() > 255 || blob_id.chars().any(char::is_control) {
+                    return Err(ApiError::bad_request(format!(
+                        "Attachment `{name}` has an invalid blob reference."
+                    )));
+                }
+                match jmap
+                    .download_blob(account_id, blob_id, &name, &content_type)
+                    .await
+                {
+                    Ok((_returned_type, bytes)) => bytes,
+                    Err(StalwartError::Http(404)) => {
+                        return Err(ApiError::bad_request(format!(
+                            "Attachment `{name}` is no longer available. Attach it again."
+                        )));
+                    }
+                    Err(error) => return Err(map_user_jmap_error(error)),
+                }
+            }
+        };
         if bytes.len() > MAX_ATTACHMENT_BYTES {
             return Err(ApiError::bad_request(format!(
                 "Attachment `{name}` is larger than 10 MB."
@@ -614,6 +805,301 @@ fn prepare_attachments(uploads: &[AttachmentUpload]) -> Result<Vec<PreparedAttac
         });
     }
     Ok(attachments)
+}
+
+fn optional_draft_id(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 255 || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("Invalid draft reference."));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_message(
+    subject_raw: &str,
+    to_raw: &str,
+    cc_raw: &str,
+    bcc_raw: &str,
+    text_body_raw: &str,
+    html_body_raw: Option<&str>,
+    attachments: Vec<PreparedAttachment>,
+    require_recipients: bool,
+    require_body: bool,
+) -> Result<PreparedMessage, ApiError> {
+    let subject: String = subject_raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_SUBJECT_LENGTH)
+        .collect();
+    let subject = subject.trim().to_owned();
+    if subject_raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .count()
+        > MAX_SUBJECT_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Subject must be at most {MAX_SUBJECT_LENGTH} characters."
+        )));
+    }
+    if text_body_raw.chars().count() > MAX_BODY_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "Message body must be at most {MAX_BODY_LENGTH} characters."
+        )));
+    }
+    let html_body = sanitize_html_body(html_body_raw)?;
+    let text_body = if text_body_raw.trim().is_empty() {
+        html_body.as_deref().map(html_to_text).unwrap_or_default()
+    } else {
+        text_body_raw.to_owned()
+    };
+    if text_body.chars().count() > MAX_BODY_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "Message body must be at most {MAX_BODY_LENGTH} characters."
+        )));
+    }
+    if require_body && text_body.trim().is_empty() && html_body.is_none() {
+        return Err(ApiError::bad_request("Write a message body."));
+    }
+    let to = parse_recipient_field("To", to_raw)?;
+    let cc = parse_recipient_field("Cc", cc_raw)?;
+    let bcc = parse_recipient_field("Bcc", bcc_raw)?;
+    let total = to.len() + cc.len() + bcc.len();
+    if require_recipients && total == 0 {
+        return Err(ApiError::bad_request("Add at least one recipient."));
+    }
+    if total > MAX_RECIPIENTS {
+        return Err(ApiError::bad_request(format!(
+            "A message can have at most {MAX_RECIPIENTS} recipients."
+        )));
+    }
+    Ok(PreparedMessage {
+        subject,
+        to,
+        cc,
+        bcc,
+        text_body,
+        html_body,
+        attachments,
+    })
+}
+
+fn sanitize_html_body(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_HTML_BODY_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "HTML message body must be at most {MAX_HTML_BODY_LENGTH} characters."
+        )));
+    }
+    let cleaned = ammonia::clean(trimmed);
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(cleaned.to_owned()))
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut output = String::new();
+    let mut tag = String::new();
+    let mut in_tag = false;
+    let mut chars = html.chars().peekable();
+    while let Some(character) = chars.next() {
+        if in_tag {
+            if character == '>' {
+                in_tag = false;
+                let lower = tag.to_ascii_lowercase();
+                if lower.starts_with("br")
+                    || lower.starts_with("/p")
+                    || lower.starts_with("/div")
+                    || lower.starts_with("/li")
+                    || lower.starts_with("/tr")
+                {
+                    output.push('\n');
+                }
+                tag.clear();
+            } else {
+                tag.push(character);
+            }
+        } else if character == '<' {
+            in_tag = true;
+        } else if character == '&' {
+            let mut entity = String::from("&");
+            while let Some(&next) = chars.peek() {
+                if next == ';' {
+                    chars.next();
+                    entity.push(';');
+                    break;
+                }
+                if entity.len() >= 10 {
+                    break;
+                }
+                entity.push(next);
+                chars.next();
+            }
+            match entity.as_str() {
+                "&nbsp;" => output.push(' '),
+                "&amp;" => output.push('&'),
+                "&lt;" => output.push('<'),
+                "&gt;" => output.push('>'),
+                "&quot;" => output.push('"'),
+                "&#39;" | "&apos;" => output.push('\''),
+                _ => output.push_str(&entity),
+            }
+        } else {
+            output.push(character);
+        }
+    }
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+async fn ensure_draft_in_folder(
+    jmap: &UserJmap,
+    account_id: &str,
+    drafts_mailbox_id: &str,
+    draft_id: &str,
+) -> Result<(), ApiError> {
+    let current = jmap
+        .call(
+            "Email/get",
+            json!({
+                "accountId": account_id,
+                "ids": [draft_id],
+                "properties": ["id", "mailboxIds"]
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    let message = current
+        .get("list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .ok_or_else(draft_not_found)?;
+    let in_drafts = message
+        .get("mailboxIds")
+        .and_then(Value::as_object)
+        .is_some_and(|mailboxes| {
+            mailboxes
+                .get(drafts_mailbox_id)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+    if !in_drafts {
+        return Err(draft_not_found());
+    }
+    Ok(())
+}
+
+async fn destroy_draft(jmap: &UserJmap, account_id: &str, draft_id: &str) -> Result<(), ApiError> {
+    let folders = fetch_folders(jmap, account_id).await?;
+    let drafts =
+        folder_by_role(&folders, "drafts").ok_or_else(|| mail_configuration_error("Drafts"))?;
+    ensure_draft_in_folder(jmap, account_id, &drafts.id, draft_id).await?;
+    let destroyed = jmap
+        .call(
+            "Email/set",
+            json!({ "accountId": account_id, "destroy": [draft_id] }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = destroyed
+        .get("notDestroyed")
+        .and_then(|value| value.get(draft_id))
+    {
+        return Err(jmap_rejected_error(error));
+    }
+    let confirmed = destroyed
+        .get("destroyed")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(draft_id)));
+    if !confirmed {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "draft_delete_failed",
+            "Stalwart did not confirm the draft deletion.",
+        ));
+    }
+    Ok(())
+}
+
+async fn fetch_draft_attachments(
+    jmap: &UserJmap,
+    account_id: &str,
+    draft_id: &str,
+) -> Vec<AttachmentItem> {
+    match jmap
+        .call(
+            "Email/get",
+            json!({
+                "accountId": account_id,
+                "ids": [draft_id],
+                "properties": ["attachments"]
+            }),
+        )
+        .await
+    {
+        Ok(value) => value
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .map(parse_attachment_items)
+            .unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(%error, "could not read attachments for the saved draft");
+            Vec::new()
+        }
+    }
+}
+
+fn parse_attachment_items(value: &Value) -> Vec<AttachmentItem> {
+    value
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let blob_id = item.get("blobId")?.as_str()?.to_owned();
+                    Some(AttachmentItem {
+                        blob_id,
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("attachment")
+                            .to_owned(),
+                        content_type: item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or("application/octet-stream")
+                            .to_owned(),
+                        size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn sanitize_content_type(raw: Option<&str>) -> String {
@@ -643,30 +1129,44 @@ fn sanitize_content_type(raw: Option<&str>) -> String {
     }
 }
 
-fn build_mime_message(
-    identity: &Identity,
-    to: &[Value],
-    cc: &[Value],
-    subject: &str,
-    text_body: &str,
-    attachments: &[PreparedAttachment],
-) -> Result<String, ApiError> {
+struct MimeMessage<'a> {
+    identity: &'a Identity,
+    to: &'a [Value],
+    cc: &'a [Value],
+    bcc: &'a [Value],
+    subject: &'a str,
+    text_body: &'a str,
+    html_body: Option<&'a str>,
+    attachments: &'a [PreparedAttachment],
+    include_bcc: bool,
+}
+
+fn build_mime_message(message: &MimeMessage<'_>) -> Result<String, ApiError> {
     let boundary_bytes = random_bytes::<12>().map_err(|_| ApiError::internal())?;
     let boundary = format!("dmail-{}", URL_SAFE_NO_PAD.encode(boundary_bytes));
+    let alternative_bytes = random_bytes::<12>().map_err(|_| ApiError::internal())?;
+    let alternative_boundary = format!("dmail-alt-{}", URL_SAFE_NO_PAD.encode(alternative_bytes));
     let mut raw = String::new();
     raw.push_str(&format!(
         "From: {}\r\n",
-        format_mime_address(identity.name.as_deref(), &identity.email)
+        format_mime_address(message.identity.name.as_deref(), &message.identity.email)
     ));
-    if !to.is_empty() {
-        raw.push_str(&format!("To: {}\r\n", format_mime_addresses(to)?));
+    if !message.to.is_empty() {
+        raw.push_str(&format!("To: {}\r\n", format_mime_addresses(message.to)?));
     }
-    if !cc.is_empty() {
-        raw.push_str(&format!("Cc: {}\r\n", format_mime_addresses(cc)?));
+    if !message.cc.is_empty() {
+        raw.push_str(&format!("Cc: {}\r\n", format_mime_addresses(message.cc)?));
     }
-    raw.push_str(&format!("Subject: {}\r\n", encode_mime_header(subject)));
+    if message.include_bcc && !message.bcc.is_empty() {
+        raw.push_str(&format!("Bcc: {}\r\n", format_mime_addresses(message.bcc)?));
+    }
+    raw.push_str(&format!(
+        "Subject: {}\r\n",
+        encode_mime_header(message.subject)
+    ));
     raw.push_str(&format!("Date: {}\r\n", format_rfc2822_now()));
-    let domain = identity
+    let domain = message
+        .identity
         .email
         .rsplit_once('@')
         .map(|(_, domain)| domain)
@@ -677,34 +1177,78 @@ fn build_mime_message(
         domain
     ));
     raw.push_str("MIME-Version: 1.0\r\n");
-    raw.push_str(&format!(
-        "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
-    ));
+
+    let has_attachments = !message.attachments.is_empty();
+    if has_attachments {
+        raw.push_str(&format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+        ));
+        if let Some(html_body) = message.html_body {
+            raw.push_str(&format!(
+                "--{boundary}\r\nContent-Type: multipart/alternative; boundary=\"{alternative_boundary}\"\r\n\r\n"
+            ));
+            append_alternative_parts(
+                &mut raw,
+                &alternative_boundary,
+                message.text_body,
+                html_body,
+            );
+        } else {
+            raw.push_str(&format!(
+                "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                wrap_base64(message.text_body.as_bytes())
+            ));
+        }
+        for attachment in message.attachments {
+            let ascii_name: String = attachment
+                .name
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_graphic() && character != '"' && character != '\\' {
+                        character
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            raw.push_str(&format!(
+                "--{boundary}\r\nContent-Type: {}; name=\"{ascii_name}\"\r\nContent-Disposition: attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                attachment.content_type,
+                urlencoding::encode(&attachment.name),
+                wrap_base64(&attachment.bytes)
+            ));
+        }
+        raw.push_str(&format!("--{boundary}--\r\n"));
+    } else if let Some(html_body) = message.html_body {
+        raw.push_str(&format!(
+            "Content-Type: multipart/alternative; boundary=\"{alternative_boundary}\"\r\n\r\n"
+        ));
+        append_alternative_parts(
+            &mut raw,
+            &alternative_boundary,
+            message.text_body,
+            html_body,
+        );
+    } else {
+        raw.push_str(
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+        );
+        raw.push_str(&wrap_base64(message.text_body.as_bytes()));
+        raw.push_str("\r\n");
+    }
+    Ok(raw)
+}
+
+fn append_alternative_parts(raw: &mut String, boundary: &str, text_body: &str, html_body: &str) {
     raw.push_str(&format!(
         "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
         wrap_base64(text_body.as_bytes())
     ));
-    for attachment in attachments {
-        let ascii_name: String = attachment
-            .name
-            .chars()
-            .map(|character| {
-                if character.is_ascii_graphic() && character != '"' && character != '\\' {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        raw.push_str(&format!(
-            "--{boundary}\r\nContent-Type: {}; name=\"{ascii_name}\"\r\nContent-Disposition: attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-            attachment.content_type,
-            urlencoding::encode(&attachment.name),
-            wrap_base64(&attachment.bytes)
-        ));
-    }
+    raw.push_str(&format!(
+        "--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        wrap_base64(html_body.as_bytes())
+    ));
     raw.push_str(&format!("--{boundary}--\r\n"));
-    Ok(raw)
 }
 
 fn format_mime_addresses(addresses: &[Value]) -> Result<String, ApiError> {
@@ -1095,6 +1639,10 @@ fn parse_summary(value: &Value) -> MessageSummary {
         .and_then(|keywords| keywords.get("$flagged"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_draft = keywords
+        .and_then(|keywords| keywords.get("$draft"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut mailbox_ids: Vec<String> = value
         .get("mailboxIds")
         .and_then(Value::as_object)
@@ -1142,6 +1690,7 @@ fn parse_summary(value: &Value) -> MessageSummary {
         size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
         unread,
         flagged,
+        is_draft,
         has_attachment: value
             .get("hasAttachment")
             .and_then(Value::as_bool)
@@ -1301,6 +1850,10 @@ fn message_not_found() -> ApiError {
     )
 }
 
+fn draft_not_found() -> ApiError {
+    ApiError::new(StatusCode::NOT_FOUND, "draft_not_found", "Draft not found.")
+}
+
 fn mail_configuration_error(role: &str) -> ApiError {
     ApiError::conflict(
         "mailbox_folder_missing",
@@ -1435,28 +1988,104 @@ mod tests {
             email: "alice@example.com".to_owned(),
             name: Some("Alice".to_owned()),
         };
-        let mime = build_mime_message(
-            &identity,
-            &[json!({ "name": "Bob", "email": "bob@example.net" })],
-            &[],
-            "Héllo",
-            "Body text",
-            &[PreparedAttachment {
+        let mime = build_mime_message(&MimeMessage {
+            identity: &identity,
+            to: &[json!({ "name": "Bob", "email": "bob@example.net" })],
+            cc: &[],
+            bcc: &[json!({ "email": "secret@example.net" })],
+            subject: "Héllo",
+            text_body: "Body text",
+            html_body: Some("<p>Body <strong>HTML</strong></p>"),
+            attachments: &[PreparedAttachment {
                 name: "hello world.txt".to_owned(),
                 content_type: "text/plain".to_owned(),
                 bytes: b"attachment body".to_vec(),
             }],
-        )
+            include_bcc: false,
+        })
         .unwrap();
         assert!(mime.contains("From: \"Alice\" <alice@example.com>\r\n"));
         assert!(mime.contains("To: \"Bob\" <bob@example.net>\r\n"));
         assert!(mime.contains("Subject: =?UTF-8?B?"));
         assert!(mime.contains("Content-Type: multipart/mixed; boundary=\"dmail-"));
+        assert!(mime.contains("Content-Type: multipart/alternative; boundary=\"dmail-alt-"));
+        assert!(mime.contains(&STANDARD.encode("Body text")));
+        assert!(mime.contains(&STANDARD.encode("<p>Body <strong>HTML</strong></p>")));
         assert!(mime.contains("Content-Disposition: attachment; filename=\"hello_world.txt\""));
         assert!(mime.contains("filename*=UTF-8''hello%20world.txt"));
         assert!(mime.contains(&STANDARD.encode(b"attachment body")));
         assert!(!mime.contains("Bcc:"));
         assert!(!mime.contains("Héllo"));
+
+        let draft = build_mime_message(&MimeMessage {
+            identity: &identity,
+            to: &[json!({ "email": "bob@example.net" })],
+            cc: &[],
+            bcc: &[json!({ "email": "secret@example.net" })],
+            subject: "Draft",
+            text_body: "Draft body",
+            html_body: None,
+            attachments: &[],
+            include_bcc: true,
+        })
+        .unwrap();
+        assert!(draft.contains("Bcc: <secret@example.net>\r\n"));
+        assert!(draft.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+    }
+
+    #[test]
+    fn sanitizes_html_bodies_and_extracts_plain_text() {
+        let cleaned = sanitize_html_body(Some(
+            r#"<p onclick="evil()">Hello <strong>bold</strong><script>alert(1)</script> <a href="javascript:alert(1)">bad</a> <a href="https://example.com">ok</a></p>"#,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(!cleaned.contains("script"));
+        assert!(!cleaned.contains("onclick"));
+        assert!(!cleaned.contains("javascript:"));
+        assert!(cleaned.contains("<strong>bold</strong>"));
+        assert!(cleaned.contains("rel=\"noopener noreferrer\""));
+        assert_eq!(sanitize_html_body(Some("   ")).unwrap(), None);
+        assert_eq!(
+            html_to_text("<p>Hello &amp; welcome</p><p>Second<br>line</p>"),
+            "Hello & welcome\nSecond\nline"
+        );
+
+        let message = prepare_message(
+            " Subject ",
+            "Alice <ALICE@Example.com>",
+            "",
+            "",
+            "",
+            Some("<p>Only <b>HTML</b></p>"),
+            Vec::new(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(message.subject, "Subject");
+        assert_eq!(message.text_body, "Only HTML");
+        assert_eq!(
+            message.html_body.as_deref(),
+            Some("<p>Only <b>HTML</b></p>")
+        );
+
+        assert!(
+            prepare_message(
+                "",
+                "alice@example.com",
+                "",
+                "",
+                " ",
+                Some("<script>alert(1)</script>"),
+                Vec::new(),
+                true,
+                true,
+            )
+            .is_err()
+        );
+        assert!(prepare_message("", "", "", "", "Body", None, Vec::new(), false, false,).is_ok());
+        assert!(prepare_message("", "", "", "", "Body", None, Vec::new(), true, true,).is_err());
     }
 
     #[test]
@@ -1470,7 +2099,7 @@ mod tests {
             "preview": "Preview text",
             "receivedAt": "2026-12-27T00:00:00Z",
             "size": 100,
-            "keywords": { "$flagged": true },
+            "keywords": { "$flagged": true, "$draft": true },
             "mailboxIds": { "b": true, "a": true },
             "hasAttachment": true,
             "htmlBody": [{ "partId": "1", "type": "text/html" }],
@@ -1484,6 +2113,7 @@ mod tests {
         assert_eq!(summary.subject, "Hello");
         assert!(summary.unread);
         assert!(summary.flagged);
+        assert!(summary.is_draft);
         assert_eq!(summary.mailbox_ids, vec!["a", "b"]);
         assert_eq!(summary.from[0].email, "alice@example.com");
         let values = value.get("bodyValues").and_then(Value::as_object);

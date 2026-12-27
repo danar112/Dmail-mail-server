@@ -194,6 +194,7 @@ export type MailMessageSummary = {
 	size: number;
 	unread: boolean;
 	flagged: boolean;
+	is_draft: boolean;
 	has_attachment: boolean;
 	mailbox_ids: string[];
 };
@@ -216,8 +217,9 @@ export type MailMessageListResponse = {
 
 export type MailAttachmentUpload = {
 	name: string;
-	content_type: string;
-	data_base64: string;
+	content_type?: string;
+	data_base64?: string;
+	blob_id?: string;
 };
 
 export type SendMailMessageInput = {
@@ -226,7 +228,26 @@ export type SendMailMessageInput = {
 	bcc?: string;
 	subject?: string;
 	text_body: string;
+	html_body?: string;
+	draft_id?: string;
 	attachments?: MailAttachmentUpload[];
+};
+
+export type SaveMailDraftInput = {
+	draft_id?: string;
+	to: string;
+	cc?: string;
+	bcc?: string;
+	subject?: string;
+	text_body: string;
+	html_body?: string;
+	attachments?: MailAttachmentUpload[];
+};
+
+export type SaveMailDraftResponse = {
+	id: string;
+	saved_at: string;
+	attachments: MailAttachment[];
 };
 
 export type UpdateMailMessageInput = {
@@ -412,6 +433,21 @@ export function sendMailMessage(input: SendMailMessageInput): Promise<MessageRes
 	return apiRequest<MessageResponse>('/api/v1/mail/messages', {
 		method: 'POST',
 		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function saveMailDraft(input: SaveMailDraftInput): Promise<SaveMailDraftResponse> {
+	return apiRequest<SaveMailDraftResponse>('/api/v1/mail/drafts', {
+		method: 'POST',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function deleteMailDraft(id: string): Promise<void> {
+	return apiRequest<void>(`/api/v1/mail/drafts/${encodeURIComponent(id)}`, {
+		method: 'DELETE',
 		...MAIL_CSRF
 	});
 }

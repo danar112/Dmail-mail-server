@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.3.0-alpha.4`. The generic Docker setup script, Compose stack, admin panel, mail management features, outbound relay settings, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and backup/automatic-update/antispam configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.3.0-alpha.5`. The generic Docker setup script, Compose stack, admin panel, mail management features, outbound relay settings, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and backup/automatic-update/antispam configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -160,7 +160,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.3.0-alpha.4` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.3.0-alpha.5` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -184,7 +184,7 @@ Automatic update installation requires systemd on the host and is planned. Until
 4. Create a test mailbox. You can add single-destination aliases, set one catch-all address per domain, and create mailing lists/distribution groups for multiple recipients.
 5. In **Outbound mail** (superadmin only), choose direct MX delivery or an authenticated SMTP relay. Relay passwords are encrypted at rest and never displayed again; use **Test relay connection** to verify DNS, TLS, and AUTH before saving. Changes apply through Stalwart's `ReloadSettings` action.
 6. Use **Mail queue** to inspect blocked messages, see recipient errors, retry delivery, or cancel a message, and **Server and delivery logs** to search recent Stalwart events by text or level.
-7. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients. **Open webmail** takes them to `/mail` to browse folders, read and search mail, compose/send with optional attachments (up to 10 files / 10 MB total), flag, move, delete, and download attachments. HTML is rendered in a sandboxed frame with remote images blocked until explicitly loaded; attachments are not scanned for malware. Theme, timezone, and email signature can be set under **Preferences** on `/account`. Under **Vacation auto-reply** they can enable an auto-reply, and under **Mail filters** they can create simple rules (From/To/Subject/Body contains → move to folder, mark read, star, or delete). Dmail compiles filters and vacation together into one active Sieve script named `dmail-filters` in Stalwart; avoid editing that script outside Dmail.
+7. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients. **Open webmail** takes them to `/mail` to browse folders, read and search mail, compose/send in rich-text or plain-text mode with optional attachments (up to 10 files / 10 MB total), reply, reply all, forward, flag, move, delete, and download attachments. Compose drafts save automatically to Stalwart's Drafts folder, can be reopened with recipients, Bcc, body, and attachments intact, and are removed after sending or when discarded; rich messages include both text and sanitized HTML parts. HTML is rendered in a sandboxed frame with remote images blocked until explicitly loaded; attachments are not scanned for malware. Theme, timezone, and email signature can be set under **Preferences** on `/account`. Under **Vacation auto-reply** they can enable an auto-reply, and under **Mail filters** they can create simple rules (From/To/Subject/Body contains → move to folder, mark read, star, or delete). Dmail compiles filters and vacation together into one active Sieve script named `dmail-filters` in Stalwart; avoid editing that script outside Dmail.
 8. Run **Dmail Doctor** from the admin console, or from the host:
    ```bash
    cd /opt/dmail
@@ -192,7 +192,7 @@ Automatic update installation requires systemd on the host and is planned. Until
    sudo docker compose exec dmail dmail doctor --json
    ```
    Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed.
-9. Backup target configuration, antispam settings, notifications, webmail, and verified automatic updates are planned for later pre-releases; until then backups require manual procedures.
+9. Backup target configuration, antispam settings, notifications, webmail completion (bulk actions, spam reporting, real-time updates), and verified automatic updates are planned for later pre-releases; until then backups require manual procedures.
 
 ## 7. Connect a mail client
 

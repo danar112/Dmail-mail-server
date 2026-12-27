@@ -262,6 +262,14 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
                 .delete(webmail::delete_message),
         )
         .route(
+            "/mail/drafts",
+            post(webmail::save_draft).layer(DefaultBodyLimit::max(MAIL_SEND_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/mail/drafts/{id}",
+            axum::routing::delete(webmail::delete_draft),
+        )
+        .route(
             "/mail/attachments/{blob_id}",
             get(webmail::download_attachment),
         );

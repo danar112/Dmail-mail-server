@@ -311,7 +311,8 @@
 						aliases, outbound relay, queue/logs, and Dmail Doctor; mailbox users can sign in at
 						<code class="font-mono text-xs">/account</code> to manage security, preferences,
 						filters, and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
-						webmail MVP with attachment upload. Backups and richer webmail are next.
+						webmail MVP with rich-text compose, autosaved drafts, and attachment upload. Bulk
+						mail actions, spam reporting, and backups are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">
