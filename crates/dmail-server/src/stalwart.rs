@@ -1458,7 +1458,9 @@ impl UserJmap {
             "using": [
                 JMAP_CORE,
                 "urn:ietf:params:jmap:mail",
-                "urn:ietf:params:jmap:submission"
+                "urn:ietf:params:jmap:submission",
+                "urn:ietf:params:jmap:sieve",
+                "urn:ietf:params:jmap:vacationresponse"
             ],
             "methodCalls": [[method, arguments, "c0"]]
         });

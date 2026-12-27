@@ -8,6 +8,7 @@ pub mod doctor;
 mod error;
 mod logs;
 mod mail;
+mod mail_rules;
 mod outbound;
 mod password;
 mod queue;
@@ -223,6 +224,18 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/mail/preferences",
             get(mail::get_preferences).patch(mail::update_preferences),
+        )
+        .route(
+            "/mail/filters",
+            get(mail_rules::list_filters).post(mail_rules::create_filter),
+        )
+        .route(
+            "/mail/filters/{id}",
+            patch(mail_rules::update_filter).delete(mail_rules::delete_filter),
+        )
+        .route(
+            "/mail/vacation",
+            get(mail_rules::get_vacation).patch(mail_rules::update_vacation),
         )
         .route("/mail/totp/setup", post(mail::totp_setup))
         .route("/mail/totp/enable", post(mail::totp_enable))

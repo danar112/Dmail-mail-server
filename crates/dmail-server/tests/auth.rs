@@ -856,6 +856,9 @@ struct FakeStalwart {
     mail_folders: Arc<Mutex<Vec<Value>>>,
     mail_emails: Arc<Mutex<Vec<Value>>>,
     identities: Arc<Mutex<Vec<Value>>>,
+    blobs: Arc<Mutex<Vec<(String, String)>>>,
+    sieve_scripts: Arc<Mutex<Vec<Value>>>,
+    vacation: Arc<Mutex<Value>>,
     reload_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -935,6 +938,98 @@ async fn fake_jmap(
         .to_owned();
 
     let payload = match method.as_str() {
+        "SieveScript/get" => {
+            let scripts = state.sieve_scripts.lock().expect("fake sieve scripts lock");
+            let ids = arguments["ids"].as_array().cloned();
+            let list: Vec<Value> = scripts
+                .iter()
+                .filter(|script| ids.as_ref().is_none_or(|ids| ids.contains(&script["id"])))
+                .cloned()
+                .collect();
+            json!({ "accountId": arguments["accountId"], "state": "sv1", "list": list, "notFound": [] })
+        }
+        "SieveScript/set" => {
+            let mut scripts = state.sieve_scripts.lock().expect("fake sieve scripts lock");
+            let activate = arguments["onSuccessActivateScript"].as_str();
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                let mut created = serde_json::Map::new();
+                for (key, value) in create {
+                    let id = format!("s{}", scripts.len() + 1);
+                    let active = activate == Some(format!("#{key}").as_str());
+                    if active {
+                        for script in scripts.iter_mut() {
+                            script["isActive"] = json!(false);
+                        }
+                    }
+                    scripts.push(json!({
+                        "id": id,
+                        "name": value["name"],
+                        "blobId": value["blobId"],
+                        "isActive": active
+                    }));
+                    created.insert(key.clone(), json!({ "id": id, "isActive": active }));
+                }
+                json!({ "accountId": arguments["accountId"], "created": created })
+            } else if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(script) = scripts.iter_mut().find(|script| script["id"] == *id) else {
+                        not_updated.insert(id.clone(), json!({ "type": "notFound" }));
+                        continue;
+                    };
+                    if let Some(blob_id) = patch.get("blobId") {
+                        script["blobId"] = blob_id.clone();
+                    }
+                    if activate == Some(id.as_str()) {
+                        for item in scripts.iter_mut() {
+                            item["isActive"] = json!(item["id"] == *id);
+                        }
+                    }
+                    updated.insert(id.clone(), Value::Null);
+                }
+                json!({ "accountId": arguments["accountId"], "updated": updated, "notUpdated": not_updated })
+            } else {
+                json!({ "accountId": arguments["accountId"] })
+            }
+        }
+        "VacationResponse/get" => {
+            let vacation = state.vacation.lock().expect("fake vacation lock");
+            let value = if vacation.is_null() {
+                json!({
+                    "id": "singleton",
+                    "isEnabled": false,
+                    "fromDate": null,
+                    "toDate": null,
+                    "subject": null,
+                    "textBody": null,
+                    "htmlBody": null
+                })
+            } else {
+                vacation.clone()
+            };
+            json!({ "accountId": arguments["accountId"], "state": "v1", "list": [value], "notFound": [] })
+        }
+        "VacationResponse/set" => {
+            let mut vacation = state.vacation.lock().expect("fake vacation lock");
+            if vacation.is_null() {
+                *vacation = json!({
+                    "id": "singleton",
+                    "isEnabled": false,
+                    "fromDate": null,
+                    "toDate": null,
+                    "subject": null,
+                    "textBody": null,
+                    "htmlBody": null
+                });
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object() {
+                for (field, value) in patch {
+                    vacation[field] = value.clone();
+                }
+            }
+            json!({ "accountId": arguments["accountId"], "updated": { "singleton": null } })
+        }
         "Mailbox/get" => {
             let folders = state.mail_folders.lock().expect("fake folders lock");
             let emails = state.mail_emails.lock().expect("fake emails lock");
@@ -1834,6 +1929,32 @@ async fn fake_jmap_download(
     )
 }
 
+async fn fake_jmap_upload(
+    AxumState(state): AxumState<FakeStalwart>,
+    headers: HeaderMap,
+    axum::extract::Path(_account): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> (StatusCode, AxumJson<Value>) {
+    if !fake_basic_matches(&headers, &state) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            AxumJson(json!({ "title": "Unauthorized" })),
+        );
+    }
+    let mut blobs = state.blobs.lock().expect("fake blobs lock");
+    let id = format!("upload_blob_{}", blobs.len() + 1);
+    blobs.push((id.clone(), String::from_utf8_lossy(&body).into_owned()));
+    (
+        StatusCode::OK,
+        AxumJson(json!({
+            "accountId": "u1",
+            "blobId": id,
+            "type": "application/sieve",
+            "size": body.len()
+        })),
+    )
+}
+
 async fn spawn_fake_stalwart_with_state() -> (String, FakeStalwart) {
     let fake = FakeStalwart::default();
     let fake_router = Router::new()
@@ -1842,6 +1963,10 @@ async fn spawn_fake_stalwart_with_state() -> (String, FakeStalwart) {
         .route(
             "/jmap/download/{account}/{blob}/{name}",
             axum::routing::get(fake_jmap_download),
+        )
+        .route(
+            "/jmap/upload/{account}/",
+            axum::routing::post(fake_jmap_upload),
         )
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4343,4 +4468,327 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unauthorized.json["code"], "not_authenticated");
+}
+
+#[tokio::test]
+async fn mailbox_filters_and_vacation_manage_sieve_script_and_vacation_response() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED);
+    {
+        *fake.mail_folders.lock().expect("fake folders lock") = vec![
+            json!({ "id": "f-inbox", "name": "Inbox", "role": "inbox" }),
+            json!({ "id": "f-junk", "name": "Junk Mail", "role": "junk" }),
+            json!({ "id": "f-archive", "name": "Archive", "role": null }),
+            json!({ "id": "f-drafts", "name": "Drafts", "role": "drafts" }),
+            json!({ "id": "f-sent", "name": "Sent Items", "role": "sent" }),
+            json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
+        ];
+    }
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+
+    let vacation = app
+        .send(Method::GET, "/api/v1/mail/vacation", None, &[])
+        .await;
+    assert_eq!(vacation.status, StatusCode::OK, "{:?}", vacation.json);
+    assert_eq!(vacation.json["enabled"], false);
+    let vacation_without_csrf = app
+        .send(
+            Method::PATCH,
+            "/api/v1/mail/vacation",
+            Some(json!({ "enabled": true, "text_body": "Away" })),
+            &[],
+        )
+        .await;
+    assert_eq!(vacation_without_csrf.status, StatusCode::FORBIDDEN);
+    let vacation_empty = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/vacation",
+            Some(json!({ "enabled": true, "subject": "Away", "text_body": "  " })),
+        )
+        .await;
+    assert_eq!(vacation_empty.status, StatusCode::BAD_REQUEST);
+    let vacation_long_subject = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/vacation",
+            Some(json!({
+                "enabled": true,
+                "subject": "x".repeat(201),
+                "text_body": "Away"
+            })),
+        )
+        .await;
+    assert_eq!(vacation_long_subject.status, StatusCode::BAD_REQUEST);
+    let vacation_saved = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/vacation",
+            Some(json!({
+                "enabled": true,
+                "subject": " Out of office ",
+                "text_body": "I am away and will reply soon."
+            })),
+        )
+        .await;
+    assert_eq!(
+        vacation_saved.status,
+        StatusCode::OK,
+        "{:?}",
+        vacation_saved.json
+    );
+    assert_eq!(vacation_saved.json["enabled"], true);
+    assert_eq!(vacation_saved.json["subject"], "Out of office");
+    let vacation = app
+        .send(Method::GET, "/api/v1/mail/vacation", None, &[])
+        .await;
+    assert_eq!(vacation.json["enabled"], true);
+    assert_eq!(vacation.json["text_body"], "I am away and will reply soon.");
+
+    let filters = app
+        .send(Method::GET, "/api/v1/mail/filters", None, &[])
+        .await;
+    assert_eq!(filters.status, StatusCode::OK);
+    assert_eq!(filters.json["items"].as_array().map(Vec::len), Some(0));
+    assert_eq!(filters.json["script_name"], "dmail-filters");
+
+    let filter_without_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({
+                "from_contains": "boss@example.com",
+                "action": "move",
+                "target_mailbox": "Archive"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(filter_without_csrf.status, StatusCode::FORBIDDEN);
+    let no_conditions = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({ "action": "mark_read" })),
+        )
+        .await;
+    assert_eq!(no_conditions.status, StatusCode::BAD_REQUEST);
+    let bad_action = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({ "from_contains": "x", "action": "forward" })),
+        )
+        .await;
+    assert_eq!(bad_action.status, StatusCode::BAD_REQUEST);
+    let missing_target = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({ "from_contains": "x", "action": "move" })),
+        )
+        .await;
+    assert_eq!(missing_target.status, StatusCode::BAD_REQUEST);
+    let unknown_target = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({
+                "from_contains": "x",
+                "action": "move",
+                "target_mailbox": "Missing"
+            })),
+        )
+        .await;
+    assert_eq!(unknown_target.status, StatusCode::BAD_REQUEST);
+
+    let boss = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({
+                "name": " Boss ",
+                "from_contains": " boss@example.com ",
+                "subject_contains": "Urgent",
+                "action": "move",
+                "target_mailbox": "Archive"
+            })),
+        )
+        .await;
+    assert_eq!(boss.status, StatusCode::CREATED, "{:?}", boss.json);
+    assert_eq!(boss.json["name"], "Boss");
+    assert_eq!(boss.json["enabled"], true);
+    assert_eq!(boss.json["action"], "move");
+    assert_eq!(boss.json["target_mailbox"], "Archive");
+    {
+        let scripts = fake.sieve_scripts.lock().expect("fake sieve scripts lock");
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0]["name"], "dmail-filters");
+        assert_eq!(scripts[0]["isActive"], true);
+        let blob_id = scripts[0]["blobId"].as_str().unwrap().to_owned();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let content = blobs
+            .iter()
+            .find(|(id, _)| id == &blob_id)
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(content.contains("header :contains \"From\" \"boss@example.com\""));
+        assert!(content.contains("header :contains \"Subject\" \"Urgent\""));
+        assert!(content.contains("fileinto \"Archive\";"));
+        assert!(content.contains("stop;"));
+    }
+
+    let invoice = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({
+                "name": "Invoices",
+                "body_contains": "invoice",
+                "action": "mark_read"
+            })),
+        )
+        .await;
+    assert_eq!(invoice.status, StatusCode::CREATED, "{:?}", invoice.json);
+    let invoice_id = invoice.json["id"].as_i64().unwrap();
+    let boss_id = boss.json["id"].as_i64().unwrap();
+    {
+        let scripts = fake.sieve_scripts.lock().expect("fake sieve scripts lock");
+        assert_eq!(scripts.len(), 1);
+        let blob_id = scripts[0]["blobId"].as_str().unwrap().to_owned();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let content = blobs
+            .iter()
+            .find(|(id, _)| id == &blob_id)
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(content.contains("body :contains \"invoice\""));
+        assert!(content.contains("addflag \"\\\\Seen\";"));
+        assert!(content.contains("fileinto \"Archive\";"));
+    }
+
+    let disabled = app
+        .send_mail_csrf(
+            Method::PATCH,
+            &format!("/api/v1/mail/filters/{boss_id}"),
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(disabled.status, StatusCode::OK, "{:?}", disabled.json);
+    assert_eq!(disabled.json["enabled"], false);
+    {
+        let scripts = fake.sieve_scripts.lock().expect("fake sieve scripts lock");
+        let blob_id = scripts[0]["blobId"].as_str().unwrap().to_owned();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let content = blobs
+            .iter()
+            .find(|(id, _)| id == &blob_id)
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(!content.contains("fileinto \"Archive\";"));
+        assert!(content.contains("body :contains \"invoice\""));
+    }
+
+    let invalid_update = app
+        .send_mail_csrf(
+            Method::PATCH,
+            &format!("/api/v1/mail/filters/{invoice_id}"),
+            Some(json!({ "action": "forward" })),
+        )
+        .await;
+    assert_eq!(invalid_update.status, StatusCode::BAD_REQUEST);
+    let cleared_conditions = app
+        .send_mail_csrf(
+            Method::PATCH,
+            &format!("/api/v1/mail/filters/{invoice_id}"),
+            Some(json!({ "body_contains": "" })),
+        )
+        .await;
+    assert_eq!(cleared_conditions.status, StatusCode::BAD_REQUEST);
+    let missing_update = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/filters/999",
+            Some(json!({ "enabled": false })),
+        )
+        .await;
+    assert_eq!(missing_update.status, StatusCode::NOT_FOUND);
+
+    let deleted = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/filters/{boss_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let deleted_missing = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/filters/{boss_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted_missing.status, StatusCode::NOT_FOUND);
+    let filters = app
+        .send(Method::GET, "/api/v1/mail/filters", None, &[])
+        .await;
+    assert_eq!(filters.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filters.json["items"][0]["name"], "Invoices");
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for expected in [
+        "mail.vacation_updated",
+        "mail.filter_created",
+        "mail.filter_updated",
+        "mail.filter_deleted",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}"
+        );
+    }
 }

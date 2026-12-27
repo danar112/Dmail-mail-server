@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.4] - 2026-12-27
+
+### Added
+
+- Add per-mailbox simple Sieve filters (`mailbox_filters` table and `GET`/`POST /api/v1/mail/filters`, `PATCH`/`DELETE /api/v1/mail/filters/{id}`): optional name, enabled toggle, From/To/Subject/Body `contains` conditions, actions `move` (validated destination folder), `mark_read`, `star`, and `delete`; up to 20 filters per mailbox with input validation and audit entries (`mail.filter_created/updated/deleted`).
+- Add backend Sieve compiler that escapes strings, generates valid `require` declarations, combines conditions with `allof`, applies actions and `stop`, and syncs the result to Stalwart by uploading an `application/sieve` blob and creating/updating and activating the `dmail-filters` script via `SieveScript/set`.
+- Add per-mailbox vacation auto-reply settings (`mailbox_vacation` table and `GET`/`PATCH /api/v1/mail/vacation`) stored in Dmail and compiled into the same active `dmail-filters` script using the Sieve `vacation` action with `Precedence` and `Auto-Submitted` guards. This keeps filters and vacation working together without competing active scripts or Stalwart's managed vacation script.
+- Add account UI cards for **Vacation auto-reply** (enable toggle, subject, message, save) and **Mail filters** (name, field, contains value, action, destination folder, filter list with enable/disable and two-step delete, and a note that Dmail manages and activates the `dmail-filters` Sieve script).
+- Add unit tests for Sieve generation/escaping/action mapping/validation and integration tests for filter CRUD, target folder validation, script activation/content updates, vacation persistence/validation, transaction rollback behavior, audit logging, and CSRF enforcement.
+- Validate filters and vacation end-to-end against live Stalwart v1.3.2: save vacation + filter in the browser, confirm `dmail-filters` is active and compiles, send mail from a second mailbox and verify it is moved to Junk Mail by the filter while the sender receives the vacation auto-reply.
+
+### Changed
+
+- Mailbox vacation settings are compiled by Dmail into the active Sieve script instead of using Stalwart's `VacationResponse` managed script, which otherwise deactivates custom filters when enabled.
+
 ## [0.3.0-alpha.3] - 2026-12-27
 
 ### Added
@@ -128,7 +143,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.3...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.4...HEAD
+[0.3.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.4
 [0.3.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.3
 [0.3.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.2
 [0.3.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.1

@@ -8,21 +8,31 @@
 		applyTheme,
 		changeMailPassword,
 		createMailAppPassword,
+		createMailFilter,
 		deleteMailAppPassword,
+		deleteMailFilter,
 		disableMailTotp,
 		enableMailTotp,
 		fetchMailAccount,
 		fetchMailAppPasswords,
+		fetchMailFilters,
+		fetchMailFolders,
 		fetchMailPreferences,
 		fetchMailSession,
+		fetchMailVacation,
 		logoutMailbox,
 		setupMailTotp,
 		TIMEZONE_OPTIONS,
 		updateMailAccount,
+		updateMailFilter,
 		updateMailPreferences,
+		updateMailVacation,
 		type CreatedMailAppPassword,
 		type MailAccount,
 		type MailAppPassword,
+		type MailFilter,
+		type MailFilterAction,
+		type MailFolder,
 		type MailTheme,
 		type MailTotpSetupResponse
 	} from '../../lib/mail';
@@ -73,6 +83,28 @@
 	let prefError = $state('');
 	let prefSuccess = $state('');
 
+	let folders = $state<MailFolder[]>([]);
+	let filters = $state<MailFilter[]>([]);
+	let filtersError = $state('');
+	let filterFormError = $state('');
+	let filterActionError = $state('');
+	let filterActionSuccess = $state('');
+	let filterName = $state('');
+	let filterField = $state<'from' | 'to' | 'subject' | 'body'>('from');
+	let filterValue = $state('');
+	let filterAction = $state<MailFilterAction>('move');
+	let filterTarget = $state('');
+	let creatingFilter = $state(false);
+	let filterBusyId = $state<number | null>(null);
+	let pendingDeleteFilterId = $state<number | null>(null);
+
+	let vacationEnabled = $state(false);
+	let vacationSubject = $state('');
+	let vacationBody = $state('');
+	let vacationSaving = $state(false);
+	let vacationError = $state('');
+	let vacationSuccess = $state('');
+
 	const quotaPercent = $derived.by(() => {
 		if (!account || !account.max_disk_quota) return 0;
 		return Math.min(100, (account.used_disk_quota / account.max_disk_quota) * 100);
@@ -113,6 +145,27 @@
 			prefTimezone = nextPreferences.timezone ?? '';
 			prefSignature = nextPreferences.signature ?? '';
 			applyTheme(nextPreferences.theme);
+			try {
+				const [nextFolders, nextFilters, nextVacation] = await Promise.all([
+					fetchMailFolders(),
+					fetchMailFilters(),
+					fetchMailVacation()
+				]);
+				folders = nextFolders.items;
+				filters = nextFilters.items;
+				filtersError = '';
+				if (!filterTarget || !folders.some((folder) => folder.name === filterTarget)) {
+					filterTarget =
+						folders.find((folder) => folder.role !== 'inbox')?.name ??
+						folders[0]?.name ??
+						'';
+				}
+				vacationEnabled = nextVacation.enabled;
+				vacationSubject = nextVacation.subject ?? '';
+				vacationBody = nextVacation.text_body ?? '';
+			} catch (error) {
+				filtersError = messageFor(error);
+			}
 		} catch (error) {
 			loadError = messageFor(error);
 		} finally {
@@ -156,6 +209,125 @@
 		} finally {
 			profileSaving = false;
 		}
+	}
+
+	async function handleCreateFilter(event: SubmitEvent) {
+		event.preventDefault();
+		filterFormError = '';
+		filterActionError = '';
+		filterActionSuccess = '';
+		if (!filterValue.trim()) {
+			filterFormError = 'Enter the text to match.';
+			return;
+		}
+		if (filterAction === 'move' && !filterTarget) {
+			filterFormError = 'Choose a destination folder.';
+			return;
+		}
+		creatingFilter = true;
+		try {
+			const condition = filterValue.trim();
+			const created = await createMailFilter({
+				name: filterName.trim() || undefined,
+				action: filterAction,
+				from_contains: filterField === 'from' ? condition : undefined,
+				to_contains: filterField === 'to' ? condition : undefined,
+				subject_contains: filterField === 'subject' ? condition : undefined,
+				body_contains: filterField === 'body' ? condition : undefined,
+				target_mailbox: filterAction === 'move' ? filterTarget : undefined
+			});
+			filters = [...filters, created];
+			filterName = '';
+			filterValue = '';
+			filterActionSuccess = 'Filter created and activated in Stalwart.';
+		} catch (error) {
+			filterFormError = messageFor(error);
+		} finally {
+			creatingFilter = false;
+		}
+	}
+
+	async function handleToggleFilter(filter: MailFilter) {
+		filterActionError = '';
+		filterActionSuccess = '';
+		filterBusyId = filter.id;
+		try {
+			const updated = await updateMailFilter(filter.id, { enabled: !filter.enabled });
+			filters = filters.map((item) => (item.id === filter.id ? updated : item));
+			filterActionSuccess = updated.enabled
+				? `${updated.name} enabled and activated in Stalwart.`
+				: `${updated.name} disabled; remaining filters are applied.`;
+		} catch (error) {
+			filterActionError = messageFor(error);
+		} finally {
+			filterBusyId = null;
+		}
+	}
+
+	async function handleDeleteFilter(filter: MailFilter) {
+		if (pendingDeleteFilterId !== filter.id) {
+			pendingDeleteFilterId = filter.id;
+			return;
+		}
+		filterActionError = '';
+		filterActionSuccess = '';
+		filterBusyId = filter.id;
+		try {
+			await deleteMailFilter(filter.id);
+			pendingDeleteFilterId = null;
+			filters = filters.filter((item) => item.id !== filter.id);
+			filterActionSuccess = `${filter.name} deleted.`;
+		} catch (error) {
+			filterActionError = messageFor(error);
+		} finally {
+			filterBusyId = null;
+		}
+	}
+
+	async function handleSaveVacation(event: SubmitEvent) {
+		event.preventDefault();
+		vacationError = '';
+		vacationSuccess = '';
+		if (vacationEnabled && !vacationBody.trim()) {
+			vacationError = 'Write an auto-reply message before enabling vacation replies.';
+			return;
+		}
+		vacationSaving = true;
+		try {
+			const saved = await updateMailVacation({
+				enabled: vacationEnabled,
+				subject: vacationSubject,
+				text_body: vacationBody
+			});
+			vacationEnabled = saved.enabled;
+			vacationSubject = saved.subject ?? '';
+			vacationBody = saved.text_body ?? '';
+			vacationSuccess = saved.enabled
+				? 'Vacation auto-reply saved and enabled in Stalwart.'
+				: 'Vacation auto-reply settings saved (disabled).';
+		} catch (error) {
+			vacationError = messageFor(error);
+		} finally {
+			vacationSaving = false;
+		}
+	}
+
+	function filterConditionSummary(filter: MailFilter): string {
+		const conditions: string[] = [];
+		if (filter.from_contains) conditions.push(`From contains “${filter.from_contains}”`);
+		if (filter.to_contains) conditions.push(`To contains “${filter.to_contains}”`);
+		if (filter.subject_contains) conditions.push(`Subject contains “${filter.subject_contains}”`);
+		if (filter.body_contains) conditions.push(`Body contains “${filter.body_contains}”`);
+		const condition = conditions.join(' and ') || 'No condition';
+		const action =
+			filter.action === 'move'
+				? `move to “${filter.target_mailbox ?? 'folder'}”`
+				: filter.action === 'mark_read'
+					? 'mark as read'
+					: filter.action === 'star'
+						? 'star'
+						: 'delete';
+		return `${condition} → ${action}`;
 	}
 
 	async function handleSavePreferences(event: SubmitEvent) {
@@ -511,6 +683,199 @@
 							{prefSaving ? 'Saving…' : 'Save preferences'}
 						</button>
 					</form>
+				</section>
+
+				<section class={cardClass}>
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Vacation auto-reply</h2>
+					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+						When enabled, Stalwart sends an automatic reply to incoming messages. Automated
+						senders and mailing lists are usually skipped by the server.
+					</p>
+					<form class="mt-4" onsubmit={handleSaveVacation} novalidate>
+						{#if vacationError}
+							<div role="alert" class="{alertErrorClass} mb-3">{vacationError}</div>
+						{/if}
+						{#if vacationSuccess}
+							<div role="status" class="{alertSuccessClass} mb-3">{vacationSuccess}</div>
+						{/if}
+						<label class="flex items-start gap-3 text-sm text-slate-700 dark:text-slate-200">
+							<input
+								type="checkbox"
+								bind:checked={vacationEnabled}
+								class="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+								disabled={vacationSaving}
+							/>
+							<span>Enable vacation auto-reply</span>
+						</label>
+						<label for="vacation-subject" class="{labelClass} mt-3">Auto-reply subject</label>
+						<input
+							id="vacation-subject"
+							type="text"
+							autocomplete="off"
+							maxlength="200"
+							placeholder="Out of office"
+							bind:value={vacationSubject}
+							class={inputClass}
+							disabled={vacationSaving}
+						/>
+						<label for="vacation-body" class="{labelClass} mt-3">Auto-reply message</label>
+						<textarea
+							id="vacation-body"
+							rows="5"
+							maxlength="2000"
+							placeholder="I am currently away and will reply as soon as possible."
+							bind:value={vacationBody}
+							class={inputClass}
+							disabled={vacationSaving}
+						></textarea>
+						<button type="submit" class="{primaryButtonClass} mt-3 px-4 py-2 text-xs" disabled={vacationSaving}>
+							{vacationSaving ? 'Saving…' : 'Save vacation settings'}
+						</button>
+					</form>
+				</section>
+
+				<section class={cardClass}>
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Mail filters</h2>
+					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+						Rules run in Stalwart when mail arrives. Dmail generates and activates a Sieve script
+						named <code class="font-mono text-xs">dmail-filters</code> for this mailbox. Do not edit
+						that script elsewhere while using Dmail filters.
+					</p>
+					{#if filterActionError}
+						<div role="alert" class="{alertErrorClass} mt-3">{filterActionError}</div>
+					{/if}
+					{#if filterActionSuccess}
+						<div role="status" class="{alertSuccessClass} mt-3">{filterActionSuccess}</div>
+					{/if}
+					{#if filtersError}
+						<div role="alert" class="{alertErrorClass} mt-3">{filtersError}</div>
+					{:else}
+						{#if filters.length === 0}
+							<p class="mt-3 text-sm text-slate-600 dark:text-slate-300">No filters yet.</p>
+						{:else}
+							<ul class="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+								{#each filters as filter (filter.id)}
+									<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm">
+										<div class="min-w-0">
+											<p class="font-medium text-slate-900 dark:text-slate-100">
+												{filter.name}
+												{#if !filter.enabled}
+													<span class="ml-1 rounded-full bg-slate-500/10 px-2 py-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+														Disabled
+													</span>
+												{/if}
+											</p>
+											<p class="break-words text-xs text-slate-500 dark:text-slate-400">
+												{filterConditionSummary(filter)}
+											</p>
+										</div>
+										<div class="flex flex-wrap gap-2">
+											{#if pendingDeleteFilterId === filter.id}
+												<button
+													type="button"
+													class="inline-flex items-center justify-center rounded-lg border border-red-600 bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-60"
+													disabled={filterBusyId !== null}
+													onclick={() => void handleDeleteFilter(filter)}
+												>
+													{filterBusyId === filter.id ? 'Deleting…' : 'Confirm delete'}
+												</button>
+												<button
+													type="button"
+													class="{secondaryButtonClass} px-2.5 py-1.5 text-xs"
+													disabled={filterBusyId !== null}
+													onclick={() => (pendingDeleteFilterId = null)}
+												>
+													Cancel
+												</button>
+											{:else}
+												<button
+													type="button"
+													class="{secondaryButtonClass} px-2.5 py-1.5 text-xs"
+													disabled={filterBusyId !== null}
+													onclick={() => void handleToggleFilter(filter)}
+												>
+													{filter.enabled ? 'Disable' : 'Enable'}
+												</button>
+												<button
+													type="button"
+													class="inline-flex items-center justify-center rounded-lg border border-red-300 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+													disabled={filterBusyId !== null}
+													onclick={() => void handleDeleteFilter(filter)}
+												>
+													Delete
+												</button>
+											{/if}
+										</div>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+
+						<form class="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950/40" onsubmit={handleCreateFilter} novalidate>
+							{#if filterFormError}
+								<div role="alert" class="{alertErrorClass} mb-3">{filterFormError}</div>
+							{/if}
+							<div class="grid gap-3 sm:grid-cols-2">
+								<div>
+									<label for="filter-name" class={labelClass}>Filter name (optional)</label>
+									<input
+										id="filter-name"
+										type="text"
+										autocomplete="off"
+										maxlength="80"
+										placeholder="Boss mail"
+										bind:value={filterName}
+										class={inputClass}
+										disabled={creatingFilter}
+									/>
+								</div>
+								<div>
+									<label for="filter-field" class={labelClass}>Match field</label>
+									<select id="filter-field" bind:value={filterField} class={inputClass} disabled={creatingFilter}>
+										<option value="from">From</option>
+										<option value="to">To</option>
+										<option value="subject">Subject</option>
+										<option value="body">Body</option>
+									</select>
+								</div>
+								<div>
+									<label for="filter-value" class={labelClass}>Contains</label>
+									<input
+										id="filter-value"
+										type="text"
+										autocomplete="off"
+										maxlength="200"
+										placeholder="boss@example.com"
+										bind:value={filterValue}
+										class={inputClass}
+										disabled={creatingFilter}
+									/>
+								</div>
+								<div>
+									<label for="filter-action" class={labelClass}>Action</label>
+									<select id="filter-action" bind:value={filterAction} class={inputClass} disabled={creatingFilter}>
+										<option value="move">Move to folder</option>
+										<option value="mark_read">Mark as read</option>
+										<option value="star">Star</option>
+										<option value="delete">Delete</option>
+									</select>
+								</div>
+								{#if filterAction === 'move'}
+									<div class="sm:col-span-2">
+										<label for="filter-target" class={labelClass}>Destination folder</label>
+										<select id="filter-target" bind:value={filterTarget} class={inputClass} disabled={creatingFilter || folders.length === 0}>
+											{#each folders as folder (folder.id)}
+												<option value={folder.name}>{folder.name}</option>
+											{/each}
+										</select>
+									</div>
+								{/if}
+							</div>
+							<button type="submit" class="{primaryButtonClass} mt-3 px-4 py-2 text-xs" disabled={creatingFilter || folders.length === 0}>
+								{creatingFilter ? 'Adding…' : 'Add filter'}
+							</button>
+						</form>
+					{/if}
 				</section>
 
 				<section class={cardClass}>

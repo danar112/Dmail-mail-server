@@ -75,6 +75,59 @@ export type UpdateMailPreferencesInput = {
 	signature?: string;
 };
 
+export type MailFilterAction = 'move' | 'mark_read' | 'star' | 'delete';
+
+export type MailFilter = {
+	id: number;
+	name: string;
+	enabled: boolean;
+	from_contains: string | null;
+	to_contains: string | null;
+	subject_contains: string | null;
+	body_contains: string | null;
+	action: MailFilterAction;
+	target_mailbox: string | null;
+};
+
+export type MailFilterListResponse = {
+	items: MailFilter[];
+	script_name: string;
+};
+
+export type CreateMailFilterInput = {
+	name?: string;
+	enabled?: boolean;
+	from_contains?: string;
+	to_contains?: string;
+	subject_contains?: string;
+	body_contains?: string;
+	action: MailFilterAction;
+	target_mailbox?: string;
+};
+
+export type UpdateMailFilterInput = {
+	name?: string;
+	enabled?: boolean;
+	from_contains?: string;
+	to_contains?: string;
+	subject_contains?: string;
+	body_contains?: string;
+	action?: MailFilterAction;
+	target_mailbox?: string;
+};
+
+export type MailVacationSettings = {
+	enabled: boolean;
+	subject: string | null;
+	text_body: string | null;
+};
+
+export type UpdateMailVacationInput = {
+	enabled: boolean;
+	subject?: string;
+	text_body?: string;
+};
+
 export const TIMEZONE_OPTIONS = [
 	'',
 	'UTC',
@@ -295,6 +348,45 @@ export function updateMailPreferences(
 
 export function fetchMailFolders(): Promise<MailFolderListResponse> {
 	return apiRequest<MailFolderListResponse>('/api/v1/mail/folders');
+}
+
+export function fetchMailFilters(): Promise<MailFilterListResponse> {
+	return apiRequest<MailFilterListResponse>('/api/v1/mail/filters');
+}
+
+export function createMailFilter(input: CreateMailFilterInput): Promise<MailFilter> {
+	return apiRequest<MailFilter>('/api/v1/mail/filters', {
+		method: 'POST',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function updateMailFilter(id: number, input: UpdateMailFilterInput): Promise<MailFilter> {
+	return apiRequest<MailFilter>(`/api/v1/mail/filters/${id}`, {
+		method: 'PATCH',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function deleteMailFilter(id: number): Promise<void> {
+	return apiRequest<void>(`/api/v1/mail/filters/${id}`, {
+		method: 'DELETE',
+		...MAIL_CSRF
+	});
+}
+
+export function fetchMailVacation(): Promise<MailVacationSettings> {
+	return apiRequest<MailVacationSettings>('/api/v1/mail/vacation');
+}
+
+export function updateMailVacation(input: UpdateMailVacationInput): Promise<MailVacationSettings> {
+	return apiRequest<MailVacationSettings>('/api/v1/mail/vacation', {
+		method: 'PATCH',
+		body: input,
+		...MAIL_CSRF
+	});
 }
 
 export function fetchMailMessages(options: {
