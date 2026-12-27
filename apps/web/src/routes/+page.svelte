@@ -309,8 +309,9 @@
 					<p class="mt-3 max-w-2xl text-slate-600 dark:text-slate-300">
 						Pre-release builds are available on GitHub. The admin console covers domains, mailboxes,
 						aliases, outbound relay, queue/logs, and Dmail Doctor; mailbox users can sign in at
-						<code class="font-mono text-xs">/account</code> to manage their profile, password,
-						two-factor authentication, and app passwords. Webmail and backups are next.
+						<code class="font-mono text-xs">/account</code> to manage security and open the
+						<code class="font-mono text-xs">/mail</code> webmail MVP. Backups and richer webmail are
+						next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

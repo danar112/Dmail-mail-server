@@ -222,7 +222,37 @@ impl std::fmt::Debug for StalwartClient {
     }
 }
 
+/// Per-user JMAP client authenticated with a mailbox's short-lived app password.
+#[derive(Clone)]
+pub struct UserJmap {
+    base_url: String,
+    email: String,
+    app_password: String,
+    http: Client,
+}
+
+impl std::fmt::Debug for UserJmap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UserJmap")
+            .field("base_url", &self.base_url)
+            .field("email", &self.email)
+            .field("app_password", &"[redacted]")
+            .finish()
+    }
+}
+
 impl StalwartClient {
+    /// Build a per-user JMAP mail client using the mailbox email and its app password.
+    pub fn user_jmap(&self, email: &str, app_password: &str) -> UserJmap {
+        UserJmap {
+            base_url: self.base_url.clone(),
+            email: email.to_owned(),
+            app_password: app_password.to_owned(),
+            http: self.http.clone(),
+        }
+    }
+
     pub fn new(base_url: &str, token: &str) -> Result<Self, StalwartError> {
         let base_url = base_url.trim().trim_end_matches('/').to_owned();
         let parsed = reqwest::Url::parse(&base_url).map_err(|_| {
@@ -1417,6 +1447,110 @@ impl StalwartClient {
         }
 
         Ok(payload)
+    }
+}
+
+impl UserJmap {
+    /// Call one standard JMAP method as the mailbox user.
+    pub async fn call(&self, method: &str, arguments: Value) -> Result<Value, StalwartError> {
+        let url = format!("{}/jmap/", self.base_url);
+        let request_body = json!({
+            "using": [
+                JMAP_CORE,
+                "urn:ietf:params:jmap:mail",
+                "urn:ietf:params:jmap:submission"
+            ],
+            "methodCalls": [[method, arguments, "c0"]]
+        });
+        let response = self
+            .http
+            .post(url)
+            .basic_auth(&self.email, Some(&self.app_password))
+            .json(&request_body)
+            .send()
+            .await
+            .map_err(|error| StalwartError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(StalwartError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(StalwartError::Http(status.as_u16()));
+        }
+        let value: Value = response
+            .json()
+            .await
+            .map_err(|_| StalwartError::InvalidResponse("response body is not JSON".to_owned()))?;
+        let method_response = value
+            .get("methodResponses")
+            .and_then(Value::as_array)
+            .and_then(|responses| responses.first())
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse("missing methodResponses entry".to_owned())
+            })?;
+        let response_method = method_response
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let payload = method_response.get(1).cloned().unwrap_or(Value::Null);
+        if response_method == "error" {
+            return Err(rejected_error(&payload));
+        }
+        if response_method != method {
+            return Err(StalwartError::InvalidResponse(format!(
+                "expected `{method}`, received `{response_method}`"
+            )));
+        }
+        Ok(payload)
+    }
+
+    /// Download an attachment blob for the mailbox user.
+    pub async fn download_blob(
+        &self,
+        account_id: &str,
+        blob_id: &str,
+        name: &str,
+        accept: &str,
+    ) -> Result<(String, Vec<u8>), StalwartError> {
+        let url = format!(
+            "{}/jmap/download/{}/{}/{}?accept={}",
+            self.base_url,
+            urlencoding::encode(account_id),
+            urlencoding::encode(blob_id),
+            urlencoding::encode(name),
+            urlencoding::encode(accept)
+        );
+        let response = self
+            .http
+            .get(url)
+            .basic_auth(&self.email, Some(&self.app_password))
+            .send()
+            .await
+            .map_err(|error| StalwartError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(StalwartError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(StalwartError::Http(status.as_u16()));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| StalwartError::Transport(error.to_string()))?;
+        if bytes.len() > 25 * 1024 * 1024 {
+            return Err(StalwartError::InvalidResponse(
+                "attachment is larger than the 25 MB download limit".to_owned(),
+            ));
+        }
+        Ok((content_type, bytes.to_vec()))
     }
 }
 

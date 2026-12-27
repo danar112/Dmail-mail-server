@@ -15,6 +15,7 @@ mod relay;
 mod setup;
 pub mod stalwart;
 pub mod totp;
+mod webmail;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -228,6 +229,21 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/mail/app-passwords/{id}",
             axum::routing::delete(mail::delete_app_password),
+        )
+        .route("/mail/folders", get(webmail::list_folders))
+        .route(
+            "/mail/messages",
+            get(webmail::list_messages).post(webmail::send_message),
+        )
+        .route(
+            "/mail/messages/{id}",
+            get(webmail::get_message)
+                .patch(webmail::update_message)
+                .delete(webmail::delete_message),
+        )
+        .route(
+            "/mail/attachments/{blob_id}",
+            get(webmail::download_attachment),
         );
 
     let api = Router::new()

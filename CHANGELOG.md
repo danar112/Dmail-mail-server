@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2] - 2026-12-27
+
+### Added
+
+- Add per-user JMAP mail client (`UserJmap`) authenticated with each mailbox session's short-lived Stalwart app password, supporting mailbox folders, email queries, message retrieval, sending, actions, and attachment downloads.
+- Add webmail BFF endpoints under `/api/v1/mail`: `GET /folders`, `GET /messages` (mailbox filter, text search, pagination and total), `POST /messages` (compose/send through JMAP `Email/set` + `EmailSubmission/set` with Drafts-to-Sent handling and cleanup on submission failure), `GET`/`PATCH`/`DELETE /messages/{id}` (detail, read/flag/move, move-to-Trash then permanent delete), and `GET /attachments/{blob_id}` with a 25 MB download limit and sanitized filenames.
+- Add webmail UI at `/mail`: folder navigation with unread counts, message list with sender/subject/preview/date/unread/star/attachment indicators, pagination, search, message reader, Reply prefill, Compose form with To/Cc/Bcc/Subject/body validation, read/unread, star, move across folders, Trash and permanent delete with confirmation, and attachment download links with a no-antivirus warning.
+- Render HTML email in a sandboxed iframe without script or same-origin permissions and with a CSP that blocks remote images by default; add an explicit "Load remote images" control.
+- Add webmail links from the mailbox account portal and update the landing page with mailbox sign-in and webmail status.
+- Add integration tests for webmail folders, message listing/search/pagination validation, message detail (plain text, HTML, attachments), read/flag/move actions, compose/send validation and Drafts-to-Sent handling, Trash/permanent delete, CSRF enforcement, and unauthenticated rejection, plus unit tests for recipient parsing, address parsing, attachment filename sanitization, message summaries, and body part extraction.
+- Validate webmail end-to-end in headless Chrome against live Stalwart v1.3.2: open webmail from the account portal, folder/list display, search, read message, compose and send to self, verify arrival in Inbox and Sent, move to Trash, permanent delete, move across folders, star/unstar, HTML message rendering in a sandboxed iframe, blocked remote tracker image, blocked script, and attachment download.
+
+### Changed
+
+- Extend the mailbox session context with the encrypted app-password credential required by the per-user JMAP client.
+
 ## [0.3.0-alpha.1] - 2026-12-27
 
 ### Added
@@ -95,7 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.1...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.2...HEAD
+[0.3.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.2
 [0.3.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.1
 [0.2.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.2.0-alpha.1
 [0.1.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.1.0-alpha.2

@@ -58,6 +58,76 @@ export type MessageResponse = {
 	message: string;
 };
 
+export type MailFolder = {
+	id: string;
+	name: string;
+	role: string | null;
+	total_emails: number;
+	unread_emails: number;
+};
+
+export type MailFolderListResponse = {
+	items: MailFolder[];
+};
+
+export type MailAddress = {
+	email: string;
+	name?: string;
+};
+
+export type MailAttachment = {
+	blob_id: string;
+	name: string;
+	content_type: string;
+	size: number;
+};
+
+export type MailMessageSummary = {
+	id: string;
+	thread_id: string | null;
+	subject: string;
+	from: MailAddress[];
+	to: MailAddress[];
+	preview: string;
+	received_at: string | null;
+	sent_at: string | null;
+	size: number;
+	unread: boolean;
+	flagged: boolean;
+	has_attachment: boolean;
+	mailbox_ids: string[];
+};
+
+export type MailMessageDetail = MailMessageSummary & {
+	cc: MailAddress[];
+	bcc: MailAddress[];
+	reply_to: MailAddress[];
+	text_body: string | null;
+	html_body: string | null;
+	attachments: MailAttachment[];
+};
+
+export type MailMessageListResponse = {
+	items: MailMessageSummary[];
+	total: number;
+	position: number;
+	limit: number;
+};
+
+export type SendMailMessageInput = {
+	to: string;
+	cc?: string;
+	bcc?: string;
+	subject?: string;
+	text_body: string;
+};
+
+export type UpdateMailMessageInput = {
+	read?: boolean;
+	flagged?: boolean;
+	mailbox_id?: string;
+};
+
 const MAIL_CSRF = { csrfCookie: 'dmail_mail_csrf' };
 
 export function loginMailbox(email: string, password: string): Promise<MailLoginResponse> {
@@ -153,4 +223,60 @@ export function deleteMailAppPassword(id: string): Promise<void> {
 		method: 'DELETE',
 		...MAIL_CSRF
 	});
+}
+
+export function fetchMailFolders(): Promise<MailFolderListResponse> {
+	return apiRequest<MailFolderListResponse>('/api/v1/mail/folders');
+}
+
+export function fetchMailMessages(options: {
+	mailbox_id?: string;
+	search?: string;
+	limit?: number;
+	position?: number;
+}): Promise<MailMessageListResponse> {
+	const params = new URLSearchParams();
+	if (options.mailbox_id) params.set('mailbox_id', options.mailbox_id);
+	if (options.search) params.set('search', options.search);
+	if (options.limit !== undefined) params.set('limit', String(options.limit));
+	if (options.position !== undefined) params.set('position', String(options.position));
+	const query = params.toString();
+	return apiRequest<MailMessageListResponse>(`/api/v1/mail/messages${query ? `?${query}` : ''}`);
+}
+
+export function fetchMailMessage(id: string): Promise<MailMessageDetail> {
+	return apiRequest<MailMessageDetail>(`/api/v1/mail/messages/${encodeURIComponent(id)}`);
+}
+
+export function sendMailMessage(input: SendMailMessageInput): Promise<MessageResponse> {
+	return apiRequest<MessageResponse>('/api/v1/mail/messages', {
+		method: 'POST',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function updateMailMessage(
+	id: string,
+	input: UpdateMailMessageInput
+): Promise<void> {
+	return apiRequest<void>(`/api/v1/mail/messages/${encodeURIComponent(id)}`, {
+		method: 'PATCH',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function deleteMailMessage(id: string): Promise<void> {
+	return apiRequest<void>(`/api/v1/mail/messages/${encodeURIComponent(id)}`, {
+		method: 'DELETE',
+		...MAIL_CSRF
+	});
+}
+
+export function mailAttachmentUrl(attachment: MailAttachment): string {
+	const params = new URLSearchParams();
+	params.set('name', attachment.name);
+	params.set('content_type', attachment.content_type);
+	return `/api/v1/mail/attachments/${encodeURIComponent(attachment.blob_id)}?${params.toString()}`;
 }

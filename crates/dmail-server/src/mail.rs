@@ -140,6 +140,7 @@ struct MailSessionContext {
     email: String,
     verified: bool,
     app_password_id: Option<String>,
+    app_password_encrypted: Option<String>,
     totp_enabled: bool,
 }
 
@@ -149,6 +150,7 @@ pub(crate) struct VerifiedMailbox {
     pub(crate) account_id: String,
     pub(crate) email: String,
     pub(crate) app_password_id: Option<String>,
+    pub(crate) app_password_encrypted: Option<String>,
 }
 
 impl FromRequestParts<AppState> for VerifiedMailbox {
@@ -171,6 +173,7 @@ impl FromRequestParts<AppState> for VerifiedMailbox {
             account_id: session.account_id,
             email: session.email,
             app_password_id: session.app_password_id,
+            app_password_encrypted: session.app_password_encrypted,
         })
     }
 }
@@ -1129,6 +1132,7 @@ async fn load_session(
     }
     let row = sqlx::query(
         "SELECT s.id, s.account_id, s.email, s.verified, s.app_password_id,
+                s.app_password_encrypted,
                 (t.enabled_at IS NOT NULL) AS totp_enabled
          FROM mailbox_sessions s
          LEFT JOIN mailbox_totp t ON t.account_id = s.account_id
@@ -1150,6 +1154,7 @@ async fn load_session(
         email: row.try_get("email")?,
         verified: row.try_get::<i64, _>("verified")? != 0,
         app_password_id: row.try_get("app_password_id")?,
+        app_password_encrypted: row.try_get("app_password_encrypted")?,
         totp_enabled: row.try_get::<i64, _>("totp_enabled")? != 0,
     };
     sqlx::query(

@@ -346,10 +346,11 @@
 					Mailbox
 				</span>
 			</a>
-			<div class="flex items-center gap-3">
+			<div class="flex items-center gap-2 sm:gap-3">
 				{#if account}
 					<span class="hidden text-sm text-slate-600 sm:inline dark:text-slate-300">{account.email}</span>
 				{/if}
+				<a href="/mail" class="{primaryButtonClass} px-3 py-2 text-xs">Open webmail</a>
 				<button
 					type="button"
 					class="{secondaryButtonClass} px-3 py-2 text-xs"
@@ -379,7 +380,7 @@
 				</h1>
 				<p class="mt-3 leading-7 text-slate-600 dark:text-slate-300">
 					Manage your profile, password, two-factor authentication, and app passwords for mail
-					clients. Webmail is coming in a later milestone.
+					clients, or open webmail to read and send messages.
 				</p>
 			</div>
 

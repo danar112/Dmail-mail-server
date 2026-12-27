@@ -1,0 +1,1150 @@
+//! Webmail BFF endpoints backed by Stalwart JMAP using the mailbox's session app password.
+
+use std::collections::HashSet;
+
+use axum::{
+    Json,
+    body::Body,
+    extract::{Path, Query, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
+
+use crate::{
+    AppState,
+    admin::map_stalwart_error,
+    error::ApiError,
+    mail::VerifiedMailbox,
+    stalwart::{StalwartError, UserJmap, normalize_email_address},
+};
+
+const DEFAULT_PAGE_SIZE: usize = 25;
+const MAX_PAGE_SIZE: usize = 100;
+const MAX_SEARCH_LENGTH: usize = 200;
+const MAX_SUBJECT_LENGTH: usize = 500;
+const MAX_BODY_LENGTH: usize = 250_000;
+const MAX_RECIPIENTS: usize = 50;
+const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct MessageQuery {
+    mailbox_id: Option<String>,
+    search: Option<String>,
+    limit: Option<usize>,
+    position: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateMessageRequest {
+    read: Option<bool>,
+    flagged: Option<bool>,
+    mailbox_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SendMessageRequest {
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    cc: String,
+    #[serde(default)]
+    bcc: String,
+    #[serde(default)]
+    subject: String,
+    text_body: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AttachmentQuery {
+    name: Option<String>,
+    content_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SendMessageResponse {
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FolderItem {
+    id: String,
+    name: String,
+    role: Option<String>,
+    total_emails: u64,
+    unread_emails: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct FolderListResponse {
+    items: Vec<FolderItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct EmailAddress {
+    email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AttachmentItem {
+    blob_id: String,
+    name: String,
+    content_type: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MessageSummary {
+    id: String,
+    thread_id: Option<String>,
+    subject: String,
+    from: Vec<EmailAddress>,
+    to: Vec<EmailAddress>,
+    preview: String,
+    received_at: Option<String>,
+    sent_at: Option<String>,
+    size: u64,
+    unread: bool,
+    flagged: bool,
+    has_attachment: bool,
+    mailbox_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MessageListResponse {
+    items: Vec<MessageSummary>,
+    total: u64,
+    position: usize,
+    limit: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MessageDetail {
+    #[serde(flatten)]
+    summary: MessageSummary,
+    cc: Vec<EmailAddress>,
+    bcc: Vec<EmailAddress>,
+    reply_to: Vec<EmailAddress>,
+    text_body: Option<String>,
+    html_body: Option<String>,
+    attachments: Vec<AttachmentItem>,
+}
+
+pub(crate) async fn list_folders(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+) -> Result<Json<FolderListResponse>, ApiError> {
+    let jmap = user_jmap(&state, &mailbox)?;
+    let items = fetch_folders(&jmap, &mailbox.account_id).await?;
+    Ok(Json(FolderListResponse { items }))
+}
+
+pub(crate) async fn list_messages(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    query: Result<Query<MessageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<MessageListResponse>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::bad_request("Query parameters are invalid."))?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE);
+    let position = query.position.unwrap_or(0);
+    let search = query
+        .search
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(search) = &search
+        && search.chars().count() > MAX_SEARCH_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Search must be at most {MAX_SEARCH_LENGTH} characters."
+        )));
+    }
+
+    let jmap = user_jmap(&state, &mailbox)?;
+    let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
+    let mailbox_id = match query
+        .mailbox_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        Some(id) => {
+            if !folders.iter().any(|folder| folder.id == id) {
+                return Err(ApiError::bad_request("Mailbox folder not found."));
+            }
+            Some(id)
+        }
+        None => folders
+            .iter()
+            .find(|folder| folder.role.as_deref() == Some("inbox"))
+            .map(|folder| folder.id.clone()),
+    };
+
+    let mut filter = Map::new();
+    if let Some(mailbox_id) = &mailbox_id {
+        filter.insert("inMailbox".to_owned(), json!(mailbox_id));
+    }
+    if let Some(search) = &search {
+        filter.insert("text".to_owned(), json!(search));
+    }
+    let mut arguments = Map::new();
+    arguments.insert("accountId".to_owned(), json!(mailbox.account_id));
+    arguments.insert(
+        "sort".to_owned(),
+        json!([{ "property": "receivedAt", "isAscending": false }]),
+    );
+    arguments.insert("limit".to_owned(), json!(limit));
+    arguments.insert("position".to_owned(), json!(position));
+    arguments.insert("calculateTotal".to_owned(), json!(true));
+    if !filter.is_empty() {
+        arguments.insert("filter".to_owned(), Value::Object(filter));
+    }
+    let result = jmap
+        .call("Email/query", Value::Object(arguments))
+        .await
+        .map_err(map_user_jmap_error)?;
+    let ids: Vec<String> = result
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = result
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(ids.len() as u64);
+    if ids.is_empty() {
+        return Ok(Json(MessageListResponse {
+            items: Vec::new(),
+            total,
+            position,
+            limit,
+        }));
+    }
+
+    let summaries = fetch_summaries(&jmap, &mailbox.account_id, &ids).await?;
+    let by_id: std::collections::HashMap<String, MessageSummary> = summaries
+        .into_iter()
+        .map(|item| (item.id.clone(), item))
+        .collect();
+    let items = ids
+        .into_iter()
+        .filter_map(|id| by_id.get(&id).cloned())
+        .collect();
+    Ok(Json(MessageListResponse {
+        items,
+        total,
+        position,
+        limit,
+    }))
+}
+
+pub(crate) async fn get_message(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(message_id): Path<String>,
+) -> Result<Json<MessageDetail>, ApiError> {
+    if message_id.trim().is_empty() || message_id.len() > 255 {
+        return Err(message_not_found());
+    }
+    let jmap = user_jmap(&state, &mailbox)?;
+    let result = jmap
+        .call(
+            "Email/get",
+            json!({
+                "accountId": mailbox.account_id,
+                "ids": [message_id],
+                "properties": [
+                    "id", "blobId", "threadId", "mailboxIds", "keywords", "size",
+                    "receivedAt", "sentAt", "from", "to", "cc", "bcc", "replyTo",
+                    "subject", "preview", "hasAttachment", "attachments",
+                    "textBody", "htmlBody", "bodyValues"
+                ],
+                "fetchTextBodyValues": true,
+                "fetchHTMLBodyValues": true,
+                "maxBodyValueBytes": 1_048_576
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    let value = result
+        .get("list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .cloned()
+        .ok_or_else(message_not_found)?;
+    let summary = parse_summary(&value);
+    let body_values = value.get("bodyValues").and_then(Value::as_object);
+    let text_body = body_part_value(&value, "textBody", "text/plain", body_values);
+    let html_body = body_part_value(&value, "htmlBody", "text/html", body_values);
+    let attachments = value
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let blob_id = item.get("blobId")?.as_str()?.to_owned();
+                    Some(AttachmentItem {
+                        blob_id,
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("attachment")
+                            .to_owned(),
+                        content_type: item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or("application/octet-stream")
+                            .to_owned(),
+                        size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Json(MessageDetail {
+        summary,
+        cc: parse_addresses(value.get("cc")),
+        bcc: parse_addresses(value.get("bcc")),
+        reply_to: parse_addresses(value.get("replyTo")),
+        text_body,
+        html_body,
+        attachments,
+    }))
+}
+
+pub(crate) async fn send_message(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    headers: HeaderMap,
+    payload: Result<Json<SendMessageRequest>, JsonRejection>,
+) -> Result<Json<SendMessageResponse>, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let subject: String = payload
+        .subject
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_SUBJECT_LENGTH)
+        .collect();
+    let subject = subject.trim().to_owned();
+    if payload
+        .subject
+        .chars()
+        .filter(|character| !character.is_control())
+        .count()
+        > MAX_SUBJECT_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Subject must be at most {MAX_SUBJECT_LENGTH} characters."
+        )));
+    }
+    if payload.text_body.trim().is_empty() {
+        return Err(ApiError::bad_request("Write a message body."));
+    }
+    if payload.text_body.chars().count() > MAX_BODY_LENGTH {
+        return Err(ApiError::bad_request(format!(
+            "Message body must be at most {MAX_BODY_LENGTH} characters."
+        )));
+    }
+    let to = parse_recipient_field("To", &payload.to)?;
+    let cc = parse_recipient_field("Cc", &payload.cc)?;
+    let bcc = parse_recipient_field("Bcc", &payload.bcc)?;
+    let total = to.len() + cc.len() + bcc.len();
+    if total == 0 {
+        return Err(ApiError::bad_request("Add at least one recipient."));
+    }
+    if total > MAX_RECIPIENTS {
+        return Err(ApiError::bad_request(format!(
+            "A message can have at most {MAX_RECIPIENTS} recipients."
+        )));
+    }
+
+    let jmap = user_jmap(&state, &mailbox)?;
+    let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
+    let drafts =
+        folder_by_role(&folders, "drafts").ok_or_else(|| mail_configuration_error("Drafts"))?;
+    let sent = folder_by_role(&folders, "sent").ok_or_else(|| mail_configuration_error("Sent"))?;
+    let identity = fetch_identity(&jmap, &mailbox.account_id, &mailbox.email).await?;
+
+    let mut email = Map::new();
+    email.insert("mailboxIds".to_owned(), json!({ drafts.id.clone(): true }));
+    email.insert(
+        "keywords".to_owned(),
+        json!({ "$draft": true, "$seen": true }),
+    );
+    let mut from = Map::new();
+    from.insert("email".to_owned(), json!(identity.email));
+    if let Some(name) = identity.name.filter(|name| !name.is_empty()) {
+        from.insert("name".to_owned(), json!(name));
+    }
+    email.insert("from".to_owned(), json!([Value::Object(from)]));
+    if !to.is_empty() {
+        email.insert("to".to_owned(), Value::Array(to));
+    }
+    if !cc.is_empty() {
+        email.insert("cc".to_owned(), Value::Array(cc));
+    }
+    if !bcc.is_empty() {
+        email.insert("bcc".to_owned(), Value::Array(bcc));
+    }
+    email.insert("subject".to_owned(), json!(subject));
+    email.insert(
+        "textBody".to_owned(),
+        json!([{ "partId": "1", "type": "text/plain" }]),
+    );
+    email.insert(
+        "bodyValues".to_owned(),
+        json!({ "1": { "value": payload.text_body } }),
+    );
+
+    let created = jmap
+        .call(
+            "Email/set",
+            json!({
+                "accountId": mailbox.account_id,
+                "create": { "m1": Value::Object(email) }
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = created.get("notCreated").and_then(|value| value.get("m1")) {
+        return Err(jmap_rejected_error(error));
+    }
+    let email_id = created
+        .get("created")
+        .and_then(|value| value.get("m1"))
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "send_failed",
+                "Stalwart did not create the outgoing message.",
+            )
+        })?;
+
+    let submitted = jmap
+        .call(
+            "EmailSubmission/set",
+            json!({
+                "accountId": mailbox.account_id,
+                "create": {
+                    "s1": {
+                        "emailId": email_id,
+                        "identityId": identity.id
+                    }
+                }
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = submitted
+        .get("notCreated")
+        .and_then(|value| value.get("s1"))
+    {
+        let _ = jmap
+            .call(
+                "Email/set",
+                json!({ "accountId": mailbox.account_id, "destroy": [email_id] }),
+            )
+            .await;
+        return Err(jmap_rejected_error(error));
+    }
+
+    let moved = jmap
+        .call(
+            "Email/set",
+            json!({
+                "accountId": mailbox.account_id,
+                "update": {
+                    email_id: {
+                        "mailboxIds": { sent.id.clone(): true },
+                        "keywords/$draft": null
+                    }
+                }
+            }),
+        )
+        .await;
+    if let Err(error) = moved {
+        tracing::warn!(%error, "message sent but could not move it to Sent");
+    }
+
+    Ok(Json(SendMessageResponse {
+        message: "Message sent.".to_owned(),
+    }))
+}
+
+pub(crate) async fn update_message(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(message_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateMessageRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    if payload.read.is_none() && payload.flagged.is_none() && payload.mailbox_id.is_none() {
+        return Err(ApiError::bad_request(
+            "Choose at least one message setting to update.",
+        ));
+    }
+    let jmap = user_jmap(&state, &mailbox)?;
+    let mut patch = Map::new();
+    if let Some(read) = payload.read {
+        patch.insert(
+            "keywords/$seen".to_owned(),
+            if read { json!(true) } else { Value::Null },
+        );
+    }
+    if let Some(flagged) = payload.flagged {
+        patch.insert(
+            "keywords/$flagged".to_owned(),
+            if flagged { json!(true) } else { Value::Null },
+        );
+    }
+    if let Some(mailbox_id) = payload.mailbox_id {
+        let mailbox_id = mailbox_id.trim().to_owned();
+        let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
+        if !folders.iter().any(|folder| folder.id == mailbox_id) {
+            return Err(ApiError::bad_request("Mailbox folder not found."));
+        }
+        patch.insert("mailboxIds".to_owned(), json!({ mailbox_id: true }));
+    }
+    let mut update = Map::new();
+    update.insert(message_id.clone(), Value::Object(patch));
+    let result = jmap
+        .call(
+            "Email/set",
+            json!({ "accountId": mailbox.account_id, "update": Value::Object(update) }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = result
+        .get("notUpdated")
+        .and_then(|value| value.get(&message_id))
+    {
+        return Err(jmap_rejected_error(error));
+    }
+    if result
+        .get("updated")
+        .and_then(|value| value.get(&message_id))
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "update_failed",
+            "Stalwart did not confirm the message update.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn delete_message(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(message_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    verify_csrf(&headers)?;
+    if message_id.trim().is_empty() || message_id.len() > 255 {
+        return Err(message_not_found());
+    }
+    let jmap = user_jmap(&state, &mailbox)?;
+    let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
+    let trash =
+        folder_by_role(&folders, "trash").ok_or_else(|| mail_configuration_error("Trash"))?;
+    let current = jmap
+        .call(
+            "Email/get",
+            json!({
+                "accountId": mailbox.account_id,
+                "ids": [message_id],
+                "properties": ["id", "mailboxIds"]
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    let message = current
+        .get("list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .ok_or_else(message_not_found)?;
+    let in_trash = message
+        .get("mailboxIds")
+        .and_then(Value::as_object)
+        .is_some_and(|mailboxes| {
+            mailboxes
+                .get(&trash.id)
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        });
+
+    let result = if in_trash {
+        jmap.call(
+            "Email/set",
+            json!({ "accountId": mailbox.account_id, "destroy": [message_id] }),
+        )
+    } else {
+        jmap.call(
+            "Email/set",
+            json!({
+                "accountId": mailbox.account_id,
+                "update": { message_id.clone(): { "mailboxIds": { trash.id.clone(): true } } }
+            }),
+        )
+    }
+    .await
+    .map_err(map_user_jmap_error)?;
+    if let Some(error) = result
+        .get("notDestroyed")
+        .and_then(|value| value.get(&message_id))
+        .or_else(|| {
+            result
+                .get("notUpdated")
+                .and_then(|value| value.get(&message_id))
+        })
+    {
+        return Err(jmap_rejected_error(error));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn download_attachment(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(blob_id): Path<String>,
+    query: Result<Query<AttachmentQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::bad_request("Query parameters are invalid."))?;
+    if blob_id.trim().is_empty() || blob_id.len() > 255 {
+        return Err(ApiError::bad_request("Invalid attachment."));
+    }
+    let name = sanitize_attachment_name(query.name.as_deref().unwrap_or("attachment"));
+    let content_type = query
+        .content_type
+        .as_deref()
+        .filter(|value| !value.is_empty() && value.len() <= 120 && !value.contains(['\r', '\n']))
+        .unwrap_or("application/octet-stream");
+    let jmap = user_jmap(&state, &mailbox)?;
+    let (returned_type, bytes) = jmap
+        .download_blob(&mailbox.account_id, &blob_id, &name, content_type)
+        .await
+        .map_err(map_user_jmap_error)?;
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(&returned_type) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        name.replace('"', "")
+    )) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok((headers, Body::from(bytes)).into_response())
+}
+
+async fn fetch_folders(jmap: &UserJmap, account_id: &str) -> Result<Vec<FolderItem>, ApiError> {
+    let result = jmap
+        .call(
+            "Mailbox/get",
+            json!({ "accountId": account_id, "ids": Value::Null }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    let items = result
+        .get("list")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| {
+                    Some(FolderItem {
+                        id: value.get("id")?.as_str()?.to_owned(),
+                        name: value.get("name")?.as_str()?.to_owned(),
+                        role: value.get("role").and_then(Value::as_str).map(str::to_owned),
+                        total_emails: value
+                            .get("totalEmails")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        unread_emails: value
+                            .get("unreadEmails")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(items)
+}
+
+async fn fetch_summaries(
+    jmap: &UserJmap,
+    account_id: &str,
+    ids: &[String],
+) -> Result<Vec<MessageSummary>, ApiError> {
+    let result = jmap
+        .call(
+            "Email/get",
+            json!({
+                "accountId": account_id,
+                "ids": ids,
+                "properties": [
+                    "id", "threadId", "mailboxIds", "keywords", "size",
+                    "receivedAt", "sentAt", "from", "to", "subject",
+                    "preview", "hasAttachment"
+                ]
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    Ok(result
+        .get("list")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().map(parse_summary).collect())
+        .unwrap_or_default())
+}
+
+async fn fetch_identity(
+    jmap: &UserJmap,
+    account_id: &str,
+    fallback_email: &str,
+) -> Result<Identity, ApiError> {
+    let result = jmap
+        .call(
+            "Identity/get",
+            json!({ "accountId": account_id, "ids": Value::Null }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(identity) = result
+        .get("list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+    {
+        let id = identity
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "send_failed",
+                    "Stalwart returned an invalid sending identity.",
+                )
+            })?;
+        let email = identity
+            .get("email")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(fallback_email)
+            .to_owned();
+        let name = identity
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        return Ok(Identity { id, email, name });
+    }
+    let _ = fallback_email;
+    Err(ApiError::conflict(
+        "mailbox_identity_missing",
+        "Stalwart did not return a sending identity for this mailbox.",
+    ))
+}
+
+struct Identity {
+    id: String,
+    email: String,
+    name: Option<String>,
+}
+
+fn folder_by_role<'a>(folders: &'a [FolderItem], role: &str) -> Option<&'a FolderItem> {
+    folders
+        .iter()
+        .find(|folder| folder.role.as_deref() == Some(role))
+}
+
+fn parse_summary(value: &Value) -> MessageSummary {
+    let keywords = value.get("keywords").and_then(Value::as_object);
+    let unread = !keywords
+        .and_then(|keywords| keywords.get("$seen"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let flagged = keywords
+        .and_then(|keywords| keywords.get("$flagged"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut mailbox_ids: Vec<String> = value
+        .get("mailboxIds")
+        .and_then(Value::as_object)
+        .map(|mailboxes| {
+            mailboxes
+                .iter()
+                .filter(|(_, present)| present.as_bool().unwrap_or(false))
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    mailbox_ids.sort();
+    MessageSummary {
+        id: value
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        thread_id: value
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        subject: value
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("(no subject)")
+            .to_owned(),
+        from: parse_addresses(value.get("from")),
+        to: parse_addresses(value.get("to")),
+        preview: value
+            .get("preview")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(300)
+            .collect(),
+        received_at: value
+            .get("receivedAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        sent_at: value
+            .get("sentAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        size: value.get("size").and_then(Value::as_u64).unwrap_or(0),
+        unread,
+        flagged,
+        has_attachment: value
+            .get("hasAttachment")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mailbox_ids,
+    }
+}
+
+fn parse_addresses(value: Option<&Value>) -> Vec<EmailAddress> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let email = item.get("email")?.as_str()?.trim().to_owned();
+                    if email.is_empty() {
+                        return None;
+                    }
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
+                    Some(EmailAddress { email, name })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn body_part_value(
+    value: &Value,
+    body_field: &str,
+    wanted_type: &str,
+    body_values: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    let parts = value.get(body_field)?.as_array()?;
+    let body_values = body_values?;
+    let part = parts.iter().find(|part| {
+        part.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|content_type| content_type.to_ascii_lowercase().starts_with(wanted_type))
+            || (wanted_type == "text/plain" && part.get("type").is_none())
+    })?;
+    let part_id = part.get("partId")?.as_str()?;
+    let body_value = body_values.get(part_id)?;
+    body_value
+        .get("value")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn parse_recipient_field(label: &str, raw: &str) -> Result<Vec<Value>, ApiError> {
+    let mut recipients = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw.split([',', ';', '\n']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (name, address) = if let Some((name, rest)) = entry.split_once('<') {
+            let Some(email) = rest.strip_suffix('>') else {
+                return Err(ApiError::bad_request(format!(
+                    "{label} recipient `{entry}` is missing a closing >."
+                )));
+            };
+            let name = name.trim().trim_matches('"').trim();
+            if name.chars().any(char::is_control) {
+                return Err(ApiError::bad_request(format!(
+                    "{label} recipient display name contains control characters."
+                )));
+            }
+            (
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_owned())
+                },
+                email.trim(),
+            )
+        } else {
+            (None, entry)
+        };
+        if address.len() > MAX_EMAIL_ADDRESS_LENGTH {
+            return Err(ApiError::bad_request(format!(
+                "{label} recipient address is too long."
+            )));
+        }
+        let normalized = normalize_email_address(address).map_err(|message| {
+            ApiError::bad_request(format!("{label} recipient `{entry}` is invalid: {message}"))
+        })?;
+        if !seen.insert(normalized.clone()) {
+            continue;
+        }
+        if recipients.len() >= MAX_RECIPIENTS {
+            return Err(ApiError::bad_request(format!(
+                "A message can have at most {MAX_RECIPIENTS} recipients."
+            )));
+        }
+        let mut address_value = Map::new();
+        address_value.insert("email".to_owned(), json!(normalized));
+        if let Some(name) = name {
+            address_value.insert("name".to_owned(), json!(name));
+        }
+        recipients.push(Value::Object(address_value));
+    }
+    Ok(recipients)
+}
+
+fn user_jmap(state: &AppState, mailbox: &VerifiedMailbox) -> Result<UserJmap, ApiError> {
+    let encrypted = mailbox
+        .app_password_encrypted
+        .as_deref()
+        .ok_or_else(mail_session_invalid)?;
+    let bytes = state
+        .master_key
+        .decrypt_secret(encrypted)
+        .map_err(|error| {
+            tracing::error!(%error, "could not decrypt mailbox session credential");
+            ApiError::internal()
+        })?;
+    let password = String::from_utf8(bytes).map_err(|_| {
+        tracing::error!("mailbox session credential is not valid UTF-8");
+        ApiError::internal()
+    })?;
+    let client = state.stalwart.as_ref().ok_or_else(|| {
+        ApiError::service_unavailable(
+            "stalwart_not_configured",
+            "The Stalwart mail engine is not configured yet.",
+        )
+    })?;
+    Ok(client.user_jmap(&mailbox.email, &password))
+}
+
+fn map_user_jmap_error(error: StalwartError) -> ApiError {
+    match error {
+        StalwartError::Unauthorized => mail_session_invalid(),
+        other => map_stalwart_error(other),
+    }
+}
+
+fn mail_session_invalid() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "mail_session_invalid",
+        "Your mail session is no longer valid. Sign in again.",
+    )
+}
+
+fn message_not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "message_not_found",
+        "Message not found.",
+    )
+}
+
+fn mail_configuration_error(role: &str) -> ApiError {
+    ApiError::conflict(
+        "mailbox_folder_missing",
+        format!("This mailbox has no {role} folder configured in Stalwart."),
+    )
+}
+
+fn jmap_rejected_error(error: &Value) -> ApiError {
+    let kind = error
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("rejected");
+    let description = error
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|value| value.chars().take(300).collect::<String>());
+    if kind == "notFound" {
+        return message_not_found();
+    }
+    let message = match description {
+        Some(description) if !description.is_empty() => {
+            format!("Stalwart rejected the message request: {description}")
+        }
+        _ => "Stalwart rejected the message request.".to_owned(),
+    };
+    ApiError::conflict("mail_request_rejected", message)
+}
+
+fn verify_csrf(headers: &HeaderMap) -> Result<(), ApiError> {
+    let cookie = cookie_value(headers, "dmail_mail_csrf").unwrap_or_default();
+    let header_value = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if cookie.is_empty()
+        || header_value.is_empty()
+        || !bool::from(cookie.as_bytes().ct_eq(header_value.as_bytes()))
+    {
+        return Err(ApiError::forbidden(
+            "invalid_csrf_token",
+            "The CSRF token is missing or invalid.",
+        ));
+    }
+    Ok(())
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((cookie_name, cookie_value)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if cookie_name == name {
+                return Some(cookie_value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_attachment_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| !character.is_control() && !matches!(character, '/' | '\\' | '"'))
+        .take(180)
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "attachment".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_recipient_fields_with_names_and_deduplication() {
+        let recipients = parse_recipient_field(
+            "To",
+            " Alice <Alice@Example.COM>, bob@example.net; alice@example.com\n",
+        )
+        .unwrap();
+        assert_eq!(recipients.len(), 2);
+        assert_eq!(recipients[0]["email"], "alice@example.com");
+        assert_eq!(recipients[0]["name"], "Alice");
+        assert_eq!(recipients[1]["email"], "bob@example.net");
+        assert!(parse_recipient_field("To", "not-an-email").is_err());
+        assert!(parse_recipient_field("To", "Alice <alice@example.com").is_err());
+        assert!(parse_recipient_field("Cc", "bad\nname <a@b.com>").is_err());
+        assert!(parse_recipient_field("Bcc", "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_addresses_and_sanitizes_attachment_names() {
+        let addresses = parse_addresses(Some(&json!([
+            { "name": " Alice ", "email": "alice@example.com" },
+            { "name": "", "email": "bob@example.net" },
+            { "email": "" }
+        ])));
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(addresses[0].name.as_deref(), Some("Alice"));
+        assert_eq!(addresses[1].name, None);
+        assert_eq!(
+            sanitize_attachment_name("../evil\\name\r\n.pdf"),
+            "evilname.pdf"
+        );
+        assert_eq!(sanitize_attachment_name(".."), "attachment");
+    }
+
+    #[test]
+    fn parses_message_summary_flags_and_body_parts() {
+        let value = json!({
+            "id": "m1",
+            "threadId": "t1",
+            "subject": "Hello",
+            "from": [{ "email": "alice@example.com" }],
+            "to": [{ "name": "Bob", "email": "bob@example.net" }],
+            "preview": "Preview text",
+            "receivedAt": "2026-12-27T00:00:00Z",
+            "size": 100,
+            "keywords": { "$flagged": true },
+            "mailboxIds": { "b": true, "a": true },
+            "hasAttachment": true,
+            "htmlBody": [{ "partId": "1", "type": "text/html" }],
+            "textBody": [{ "partId": "2", "type": "text/plain" }],
+            "bodyValues": {
+                "1": { "value": "<p>Hi</p>" },
+                "2": { "value": "Hi" }
+            }
+        });
+        let summary = parse_summary(&value);
+        assert_eq!(summary.subject, "Hello");
+        assert!(summary.unread);
+        assert!(summary.flagged);
+        assert_eq!(summary.mailbox_ids, vec!["a", "b"]);
+        assert_eq!(summary.from[0].email, "alice@example.com");
+        let values = value.get("bodyValues").and_then(Value::as_object);
+        assert_eq!(
+            body_part_value(&value, "textBody", "text/plain", values).as_deref(),
+            Some("Hi")
+        );
+        assert_eq!(
+            body_part_value(&value, "htmlBody", "text/html", values).as_deref(),
+            Some("<p>Hi</p>")
+        );
+    }
+}
