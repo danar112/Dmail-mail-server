@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.2.0-alpha.1`. The generic Docker setup script, Compose stack, admin panel, mail management features, outbound relay settings, mail queue and log viewer, and Dmail Doctor are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and backup/automatic-update/antispam configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.3.0-alpha.1`. The generic Docker setup script, Compose stack, admin panel, mail management features, outbound relay settings, mail queue and log viewer, Dmail Doctor, and mailbox self-service account portal are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and webmail/backup/automatic-update/antispam configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -160,7 +160,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.2.0-alpha.1` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.3.0-alpha.1` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -184,14 +184,15 @@ Automatic update installation requires systemd on the host and is planned. Until
 4. Create a test mailbox. You can add single-destination aliases, set one catch-all address per domain, and create mailing lists/distribution groups for multiple recipients.
 5. In **Outbound mail** (superadmin only), choose direct MX delivery or an authenticated SMTP relay. Relay passwords are encrypted at rest and never displayed again; use **Test relay connection** to verify DNS, TLS, and AUTH before saving. Changes apply through Stalwart's `ReloadSettings` action.
 6. Use **Mail queue** to inspect blocked messages, see recipient errors, retry delivery, or cancel a message, and **Server and delivery logs** to search recent Stalwart events by text or level.
-7. Run **Dmail Doctor** from the admin console, or from the host:
+7. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients.
+8. Run **Dmail Doctor** from the admin console, or from the host:
    ```bash
    cd /opt/dmail
    sudo docker compose exec dmail dmail doctor
    sudo docker compose exec dmail dmail doctor --json
    ```
    Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed.
-8. Backup target configuration, antispam settings, notifications, and verified automatic updates are planned for later pre-releases; until then backups require manual procedures.
+9. Backup target configuration, antispam settings, notifications, webmail, and verified automatic updates are planned for later pre-releases; until then backups require manual procedures.
 
 ## 7. Connect a mail client
 
@@ -205,7 +206,7 @@ Use these settings for any standard IMAP/SMTP client. Replace `user@example.com`
 | Username | `user@example.com` |
 | Password | Mailbox password, or an app password when TOTP is enabled |
 
-If two-factor authentication is enabled for a mailbox, create an **app password** in the web interface for each mail client. App passwords can be named, revoked individually, and are shown only once.
+Create an **app password** for each mail client at `https://mail.example.com/account` (or `http://127.0.0.1:8080/account` locally). App passwords can be named, given an expiry, revoked individually, and are shown only once. Dmail web TOTP (managed in the account portal) currently protects Dmail web sign-in; IMAP/SMTP clients do not yet use OAuth or Dmail TOTP, so use app passwords for mail clients and keep mailbox passwords strong.
 
 Tested clients and screenshots will be published with the first release. If your client asks whether to trust the certificate, stop and verify that the hostname and certificate match before continuing.
 
@@ -245,17 +246,18 @@ To disable update checks or change the mode, open **Admin → Settings → Updat
 ## 10. Verification
 
 > [!NOTE]
-> `dmail doctor` is available in `0.1.0-alpha.2`; the full end-to-end verification flow will be finalized for Dmail `1.0.0`.
+> `dmail doctor` is available in current pre-releases; the full end-to-end verification flow will be finalized for Dmail `1.0.0`.
 
 Before handing the server to users:
 
 1. Visit `/healthz` on the server. It should return HTTP 200 with the running Dmail version.
-2. Run Dmail Doctor and resolve every error (and review warnings).
-3. Send a message from a test mailbox to an external provider (for example Gmail or Outlook) and reply.
-4. Check SPF, DKIM, and DMARC results in the message headers.
-5. Verify the PTR record for IPv4 and IPv6.
-6. Confirm that only the intended ports are reachable from the public internet.
-7. Check RAM usage after 24 hours of idle operation and compare it with the published benchmark.
+2. Sign in to `/account/login` with a test mailbox, enable TOTP if desired, create and test an app password, and change the mailbox display name/password once to verify the portal.
+3. Run Dmail Doctor and resolve every error (and review warnings).
+4. Send a message from a test mailbox to an external provider (for example Gmail or Outlook) and reply.
+5. Check SPF, DKIM, and DMARC results in the message headers.
+6. Verify the PTR record for IPv4 and IPv6.
+7. Confirm that only the intended ports are reachable from the public internet.
+8. Check RAM usage after 24 hours of idle operation and compare it with the published benchmark.
 
 ## 11. Troubleshooting
 
@@ -265,7 +267,9 @@ Before handing the server to users:
 | Outgoing mail is rejected | Blocked outbound port 25, missing PTR, bad SPF/DKIM | Provider policy, PTR, DNS records, relay settings |
 | DKIM fails | Wrong selector or missing TXT record | DKIM record in dashboard, DNS propagation |
 | Certificate error in mail client | Hostname/certificate mismatch or expired certificate | CloudPanel certificate, deploy hook, `openssl s_client` |
-| Login fails in mail client | Wrong port/security mode, or TOTP enabled without an app password | Client settings, app password |
+| Login fails in mail client | Wrong port/security mode, or account uses an app password that was revoked/expired | Client settings, `/account` app passwords |
+| Mailbox account portal rejects the password | Mailbox is suspended/deleted in Stalwart, or the password was changed | Check the mailbox in the admin console and reset the password |
+| Mailbox TOTP code is rejected | Clock drift, code reused within its 30-second window, or wrong secret | Sync the device clock, wait for the next code, or use a recovery code |
 | Web interface works locally but not publicly | Reverse proxy, DNS, or Cloudflare proxy setting | CloudPanel site, DNS-only record, proxy logs |
 | Docker ports are reachable despite UFW rules | Docker bypasses UFW | `DOCKER-USER` chain or provider firewall |
 | TOTP codes are rejected | Clock not synchronized | `timedatectl status`, start NTP |

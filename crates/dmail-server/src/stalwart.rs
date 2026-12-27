@@ -92,6 +92,20 @@ pub struct Mailbox {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AppPasswordInfo {
+    pub id: String,
+    pub description: String,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CreatedAppPassword {
+    pub id: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MailingList {
     pub id: String,
     pub name: String,
@@ -690,7 +704,10 @@ impl StalwartClient {
             },
             "roles": { "@type": "User" },
             "permissions": { "@type": "Inherit" },
-            "quotas": { "maxDiskQuota": mailbox.quota_bytes },
+            "quotas": {
+                "maxDiskQuota": mailbox.quota_bytes,
+                "maxAppPasswords": 100
+            },
             "encryptionAtRest": { "@type": "Disabled" }
         });
         if let Some(description) = mailbox.description {
@@ -725,6 +742,223 @@ impl StalwartClient {
         parse_mailbox(user).ok_or_else(|| {
             StalwartError::InvalidResponse("created account is not a user mailbox".to_owned())
         })
+    }
+
+    /// Find a user mailbox by its full email address.
+    pub async fn find_mailbox_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<Mailbox>, StalwartError> {
+        Ok(self
+            .list_mailboxes()
+            .await?
+            .into_iter()
+            .find(|mailbox| mailbox.email.eq_ignore_ascii_case(email)))
+    }
+
+    /// Fetch a user mailbox by its Stalwart account id.
+    pub async fn get_mailbox(&self, id: &str) -> Result<Option<Mailbox>, StalwartError> {
+        let Some(account) = self.get_account(id).await? else {
+            return Ok(None);
+        };
+        Ok(parse_mailbox(&account))
+    }
+
+    /// Check a mailbox's password without exposing it to Stalwart's bearer client.
+    pub async fn verify_mailbox_password(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<bool, StalwartError> {
+        let response = self
+            .http
+            .get(format!("{}/jmap/session", self.base_url))
+            .basic_auth(email, Some(password))
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|error| StalwartError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(true)
+        } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            Ok(false)
+        } else {
+            Err(StalwartError::Http(status.as_u16()))
+        }
+    }
+
+    /// Update a mailbox's display name (Stalwart description field).
+    pub async fn update_mailbox_description(
+        &self,
+        id: &str,
+        description: Option<&str>,
+    ) -> Result<Mailbox, StalwartError> {
+        let current = self.get_account(id).await?.ok_or_else(mailbox_not_found)?;
+        if parse_mailbox(&current).is_none() {
+            return Err(mailbox_not_found());
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("description".to_owned(), json!(description));
+        let mut update = serde_json::Map::new();
+        update.insert(id.to_owned(), Value::Object(patch));
+        self.apply_account_patch(id, update).await?;
+        let updated = self.get_account(id).await?.ok_or_else(mailbox_not_found)?;
+        parse_mailbox(&updated).ok_or_else(|| {
+            StalwartError::InvalidResponse("updated account is not a user mailbox".to_owned())
+        })
+    }
+
+    /// Ensure a mailbox has enough app-password quota for user credentials and web sessions.
+    pub async fn ensure_app_password_quota(
+        &self,
+        id: &str,
+        minimum: u64,
+    ) -> Result<(), StalwartError> {
+        let Some(account) = self.get_account(id).await? else {
+            return Err(mailbox_not_found());
+        };
+        if parse_mailbox(&account).is_none() {
+            return Err(mailbox_not_found());
+        }
+        let current = account
+            .get("quotas")
+            .and_then(|quotas| quotas.get("maxAppPasswords"))
+            .and_then(Value::as_u64);
+        if current.is_some_and(|value| value >= minimum) {
+            return Ok(());
+        }
+        let mut patch = serde_json::Map::new();
+        patch.insert("quotas/maxAppPasswords".to_owned(), json!(minimum));
+        let mut update = serde_json::Map::new();
+        update.insert(id.to_owned(), Value::Object(patch));
+        self.apply_account_patch(id, update).await
+    }
+
+    /// Create an app password for a mailbox and return its one-time secret.
+    pub async fn create_app_password(
+        &self,
+        account_id: &str,
+        description: &str,
+        expires_at: Option<&str>,
+    ) -> Result<CreatedAppPassword, StalwartError> {
+        let mut credential = serde_json::Map::new();
+        credential.insert("description".to_owned(), json!(description));
+        credential.insert("permissions".to_owned(), json!({ "@type": "Inherit" }));
+        credential.insert("allowedIps".to_owned(), json!({}));
+        if let Some(expires_at) = expires_at {
+            credential.insert("expiresAt".to_owned(), json!(expires_at));
+        }
+        let payload = self
+            .call(
+                "x:AppPassword/set",
+                json!({
+                    "accountId": account_id,
+                    "create": { "a1": Value::Object(credential) }
+                }),
+            )
+            .await?;
+        if let Some(error) = set_error(&payload, "a1") {
+            return Err(error);
+        }
+        let created = payload
+            .get("created")
+            .and_then(|value| value.get("a1"))
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse(
+                    "AppPassword/set returned no created entry".to_owned(),
+                )
+            })?;
+        let id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse("created app password has no id".to_owned())
+            })?
+            .to_owned();
+        let secret = created
+            .get("secret")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse("created app password has no secret".to_owned())
+            })?
+            .to_owned();
+        Ok(CreatedAppPassword { id, secret })
+    }
+
+    /// List app passwords for a mailbox (secrets are never returned).
+    pub async fn list_app_passwords(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<AppPasswordInfo>, StalwartError> {
+        let query = self
+            .call("x:AppPassword/query", json!({ "accountId": account_id }))
+            .await?;
+        let ids = extract_ids(&query, "AppPassword/query")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let get = self
+            .call(
+                "x:AppPassword/get",
+                json!({ "accountId": account_id, "ids": ids }),
+            )
+            .await?;
+        let list = get.get("list").and_then(Value::as_array).ok_or_else(|| {
+            StalwartError::InvalidResponse("AppPassword/get has no list".to_owned())
+        })?;
+        let mut passwords = list
+            .iter()
+            .map(|value| AppPasswordInfo {
+                id: value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                description: value
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                created_at: value
+                    .get("createdAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                expires_at: value
+                    .get("expiresAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+            .collect::<Vec<_>>();
+        passwords.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        Ok(passwords)
+    }
+
+    /// Delete an app password from a mailbox.
+    pub async fn delete_app_password(
+        &self,
+        account_id: &str,
+        id: &str,
+    ) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:AppPassword/set",
+                json!({ "accountId": account_id, "destroy": [id] }),
+            )
+            .await?;
+        if let Some(error) = payload.get("notDestroyed").and_then(|value| value.get(id)) {
+            return Err(rejected_error(error));
+        }
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .is_some_and(|destroyed| destroyed.iter().any(|value| value == id));
+        if !destroyed {
+            return Err(StalwartError::InvalidResponse(
+                "AppPassword/set did not confirm deletion".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Update a mailbox's password, quota, or active state.

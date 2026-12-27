@@ -991,7 +991,18 @@
 		'mailing_list.deleted': 'Mailing list deleted',
 		'outbound.updated': 'Outbound delivery updated',
 		'queue.message_retried': 'Queued message retried',
-		'queue.message_deleted': 'Queued message deleted'
+		'queue.message_deleted': 'Queued message deleted',
+		'mail.login_succeeded': 'Mailbox sign-in',
+		'mail.login_failed': 'Mailbox sign-in failed',
+		'mail.logout': 'Mailbox signed out',
+		'mail.account_updated': 'Mailbox profile updated',
+		'mail.password_changed': 'Mailbox password changed',
+		'mail.totp_enabled': 'Mailbox two-factor enabled',
+		'mail.totp_disabled': 'Mailbox two-factor disabled',
+		'mail.totp_failed': 'Mailbox TOTP verification failed',
+		'mail.recovery_code_failed': 'Mailbox recovery code failed',
+		'mail.app_password_created': 'Mailbox app password created',
+		'mail.app_password_revoked': 'Mailbox app password revoked'
 	};
 
 	function actionLabel(action: string): string {
@@ -1005,6 +1016,7 @@
 		}
 		if (entry.actor_type === 'setup') return 'Initial setup';
 		if (entry.actor_type === 'system') return 'Dmail';
+		if (entry.actor_type === 'mailbox') return 'Mailbox user';
 		return 'Unauthenticated';
 	}
 

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1] - 2026-12-27
+
+### Added
+
+- Add mailbox user authentication under `/api/v1/mail/auth`: password verification against Stalwart's authenticated `/jmap/session` endpoint, separate `dmail_mail_session`/`dmail_mail_csrf` cookies, CSRF enforcement, 12-hour sessions with 30-minute idle timeout, and per-email login lockout (5 failures / 15 minutes) with audit logging.
+- Add app-password-backed web sessions: each verified mailbox session receives a short-lived Stalwart `AppPassword` via `x:AppPassword/set` with the request-level `accountId`, stored encrypted in Dmail SQLite using `DMAIL_MASTER_KEY`; raw mailbox passwords are never stored, and app passwords are revoked on logout and password change.
+- Add Dmail web TOTP for mailbox sign-ins: encrypted TOTP secret storage, QR/manual setup, replay-protected verification, ten single-use hashed recovery codes, recovery-code login, disable with current code or recovery code, and separate `/api/v1/mail/auth/totp` verification step.
+- Add mailbox self-service account API: `GET`/`PATCH /api/v1/mail/account` (profile, display name, quota usage, TOTP status), `POST /api/v1/mail/account/password` (current-password verification, new password policy, Stalwart password update, web-session revocation), TOTP setup/enable/disable endpoints, and app-password list/create/revoke endpoints with password labels, optional 1–365 day expiry, one-time secret display, reserved internal labels, and protection against revoking the current web-session credential.
+- Add Stalwart client support for user password verification, mailbox lookup/update by account id, app-password create/list/delete, `get_mailbox`, and mailbox app-password quota maintenance; new mailboxes now receive a high `maxAppPasswords` quota and existing mailboxes are raised on demand.
+- Add self-service UI at `/account/login` and `/account`: mailbox sign-in and TOTP/recovery-code verification, display-name editing, quota usage, password change with re-login, TOTP setup with QR and recovery-code handoff, enable/disable controls, app-password creation with one-time secret and copy, expiry selection, and two-step revocation.
+- Add mailbox sign-in entry point and admin sign-in button on the landing page, plus mailbox audit event labels and actor classification in the admin audit view.
+- Add integration tests for mailbox login, sessions, profile, app passwords (including internal credential filtering and current-session protection), TOTP setup/enable/replay/recovery/disable, password change and session revocation, audit logging without secret leakage, and login rate limiting.
+- Validate the mailbox account portal end-to-end in headless Chrome against live Stalwart v1.3.2: login, quota display, display-name update, app-password creation (verified against Stalwart Basic auth) and revocation, TOTP setup, TOTP login, password change with forced re-login, recovery-code login, TOTP disable, and clean browser console.
+
+### Changed
+
+- Update API helper to support a configurable CSRF cookie name so mailbox and administrator sessions remain isolated in the same browser.
+- Mailbox login/logout endpoints are separate from administrator authentication and use different cookie names.
+
 ## [0.2.0-alpha.1] - 2026-12-26
 
 ### Added
@@ -76,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.2.0-alpha.1...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.1...HEAD
+[0.3.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.1
 [0.2.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.2.0-alpha.1
 [0.1.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.1.0-alpha.2

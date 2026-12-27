@@ -168,6 +168,21 @@ impl TestApp {
             .await
     }
 
+    async fn send_mail_csrf(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> TestResponse {
+        let csrf = self
+            .cookies
+            .get("dmail_mail_csrf")
+            .cloned()
+            .unwrap_or_default();
+        self.send(method, path, body, &[("x-csrf-token", csrf.as_str())])
+            .await
+    }
+
     async fn setup_admin(&mut self) {
         let response = self
             .send(
@@ -837,6 +852,7 @@ struct FakeStalwart {
     outbound_strategy: Arc<Mutex<Value>>,
     queued: Arc<Mutex<Vec<Value>>>,
     logs: Arc<Mutex<Vec<Value>>>,
+    app_passwords: Arc<Mutex<Vec<Value>>>,
     reload_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -876,6 +892,80 @@ async fn fake_jmap(
         .to_owned();
 
     let payload = match method.as_str() {
+        "x:AppPassword/query" => {
+            let passwords = state.app_passwords.lock().expect("fake app passwords lock");
+            let account_id = arguments["accountId"].as_str().unwrap_or_default();
+            let ids: Vec<Value> = passwords
+                .iter()
+                .filter(|item| item["accountId"] == account_id)
+                .map(|item| item["id"].clone())
+                .collect();
+            json!({ "accountId": account_id, "ids": ids })
+        }
+        "x:AppPassword/get" => {
+            let passwords = state.app_passwords.lock().expect("fake app passwords lock");
+            let account_id = arguments["accountId"].as_str().unwrap_or_default();
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let list: Vec<Value> = passwords
+                .iter()
+                .filter(|item| item["accountId"] == account_id && ids.contains(&item["id"]))
+                .map(|item| {
+                    json!({
+                        "id": item["id"],
+                        "description": item["description"],
+                        "createdAt": item["createdAt"],
+                        "expiresAt": item["expiresAt"],
+                        "permissions": { "@type": "Inherit" },
+                        "allowedIps": {},
+                        "secret": "****"
+                    })
+                })
+                .collect();
+            json!({ "accountId": account_id, "list": list, "notFound": [] })
+        }
+        "x:AppPassword/set" => {
+            let mut passwords = state.app_passwords.lock().expect("fake app passwords lock");
+            let account_id = arguments["accountId"].as_str().unwrap_or_default();
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                let mut created = serde_json::Map::new();
+                for (key, value) in create {
+                    let next = passwords.len() + 1;
+                    let id = format!("ap{next}");
+                    let secret = format!("app_test_secret_{next}");
+                    passwords.push(json!({
+                        "accountId": account_id,
+                        "id": id,
+                        "description": value["description"],
+                        "createdAt": "2026-12-27T00:00:00Z",
+                        "expiresAt": value.get("expiresAt").cloned().unwrap_or(Value::Null),
+                        "secret": secret
+                    }));
+                    created.insert(key.clone(), json!({ "id": id, "secret": secret }));
+                }
+                json!({ "accountId": account_id, "created": created })
+            } else if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut destroyed = Vec::new();
+                let mut not_destroyed = serde_json::Map::new();
+                for id in destroy {
+                    let Some(id) = id.as_str() else { continue };
+                    if let Some(position) = passwords
+                        .iter()
+                        .position(|item| item["accountId"] == account_id && item["id"] == id)
+                    {
+                        passwords.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(
+                            id.to_owned(),
+                            json!({ "type": "notFound", "description": "App password not found." }),
+                        );
+                    }
+                }
+                json!({ "accountId": account_id, "destroyed": destroyed, "notDestroyed": not_destroyed })
+            } else {
+                json!({ "accountId": account_id })
+            }
+        }
         "x:Log/query" => {
             let logs = state.logs.lock().expect("fake logs lock");
             let search = arguments["filter"]["text"]
@@ -1341,6 +1431,8 @@ async fn fake_jmap(
                                 mailbox["permissions"] = value.clone();
                             } else if path == "quotas/maxDiskQuota" {
                                 mailbox["quotas"]["maxDiskQuota"] = value.clone();
+                            } else if path == "quotas/maxAppPasswords" {
+                                mailbox["quotas"]["maxAppPasswords"] = value.clone();
                             } else if path == "description" {
                                 mailbox["description"] = value.clone();
                             } else if let Some(key) = path.strip_prefix("aliases/") {
@@ -1449,10 +1541,57 @@ async fn fake_jmap(
     )
 }
 
+async fn fake_jmap_session(
+    AxumState(state): AxumState<FakeStalwart>,
+    headers: HeaderMap,
+) -> (StatusCode, AxumJson<Value>) {
+    use base64::Engine as _;
+
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Basic "))
+        .and_then(|value| base64::engine::general_purpose::STANDARD.decode(value).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|value| {
+            let (user, password) = value.split_once(':')?;
+            let user = user.to_owned();
+            let password = password.to_owned();
+            let mailboxes = state.mailboxes.lock().expect("fake mailboxes lock");
+            mailboxes
+                .iter()
+                .any(|mailbox| {
+                    mailbox["emailAddress"]
+                        .as_str()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(&user))
+                        && mailbox["credentials"]
+                            .as_object()
+                            .is_some_and(|credentials| {
+                                credentials.values().any(|credential| {
+                                    credential["@type"] == "Password"
+                                        && credential["secret"].as_str() == Some(password.as_str())
+                                })
+                            })
+                })
+                .then_some(user)
+        });
+    match authorized {
+        Some(user) => (
+            StatusCode::OK,
+            AxumJson(json!({ "username": user, "accounts": {} })),
+        ),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            AxumJson(json!({ "title": "Unauthorized" })),
+        ),
+    }
+}
+
 async fn spawn_fake_stalwart_with_state() -> (String, FakeStalwart) {
     let fake = FakeStalwart::default();
     let fake_router = Router::new()
         .route("/jmap/", post(fake_jmap))
+        .route("/jmap/session", axum::routing::get(fake_jmap_session))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2939,4 +3078,532 @@ async fn logs_lists_searches_and_validates_queries() {
         .await;
     assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(unavailable.json["code"], "stalwart_not_configured");
+}
+
+fn totp_code_for_secret(secret_base32: &str, offset_seconds: i64) -> String {
+    let secret = totp::decode_base32(secret_base32).expect("TOTP secret should decode");
+    let now = totp::current_unix_time().expect("clock should work") as i64 + offset_seconds;
+    totp::code_at(&secret, u64::try_from(now.max(0)).unwrap()).expect("code should compute")
+}
+
+#[tokio::test]
+async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "description": "Alice Original",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    let mailbox_id = mailbox.json["id"].as_str().unwrap().to_owned();
+
+    let unauthenticated = app
+        .send(Method::GET, "/api/v1/mail/account", None, &[])
+        .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(unauthenticated.json["code"], "not_authenticated");
+
+    let wrong_password = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "wrong password"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(wrong_password.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong_password.json["code"], "invalid_credentials");
+
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": " Alice@Example.COM ",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+    assert_eq!(login.json["next"], Value::Null);
+    assert_eq!(login.json["user"]["email"], "alice@example.com");
+    assert!(app.cookies.contains_key("dmail_mail_session"));
+    assert!(app.cookies.contains_key("dmail_mail_csrf"));
+    assert!(!login.json.to_string().contains("app_test_secret"));
+    {
+        let passwords = fake.app_passwords.lock().expect("fake app passwords lock");
+        assert_eq!(passwords.len(), 1);
+        assert_eq!(passwords[0]["accountId"], mailbox_id);
+        assert_eq!(passwords[0]["description"], "Dmail web session");
+        assert!(passwords[0]["expiresAt"].is_string());
+    }
+
+    let session = app
+        .send(Method::GET, "/api/v1/mail/auth/session", None, &[])
+        .await;
+    assert_eq!(session.status, StatusCode::OK);
+    assert_eq!(session.json["authenticated"], true);
+    assert_eq!(session.json["verified"], true);
+    assert_eq!(session.json["user"]["email"], "alice@example.com");
+
+    let account = app
+        .send(Method::GET, "/api/v1/mail/account", None, &[])
+        .await;
+    assert_eq!(account.status, StatusCode::OK, "{:?}", account.json);
+    assert_eq!(account.json["email"], "alice@example.com");
+    assert_eq!(account.json["display_name"], "Alice Original");
+    assert_eq!(account.json["used_disk_quota"], 0);
+    assert_eq!(account.json["max_disk_quota"], 512_u64 * 1024 * 1024);
+    assert_eq!(account.json["totp_enabled"], false);
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/app-passwords",
+            Some(json!({ "description": "Phone" })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let reserved_label = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/app-passwords",
+            Some(json!({ "description": "Dmail web session" })),
+        )
+        .await;
+    assert_eq!(reserved_label.status, StatusCode::BAD_REQUEST);
+
+    let created_app_password = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/app-passwords",
+            Some(json!({ "description": " Phone ", "expires_in_days": 30 })),
+        )
+        .await;
+    assert_eq!(
+        created_app_password.status,
+        StatusCode::CREATED,
+        "{:?}",
+        created_app_password.json
+    );
+    assert_eq!(created_app_password.json["description"], "Phone");
+    assert!(
+        created_app_password.json["secret"]
+            .as_str()
+            .is_some_and(|secret| secret.starts_with("app_test_secret_"))
+    );
+    assert!(created_app_password.json["expires_at"].is_string());
+    let phone_id = created_app_password.json["id"].as_str().unwrap().to_owned();
+
+    let app_passwords = app
+        .send(Method::GET, "/api/v1/mail/app-passwords", None, &[])
+        .await;
+    assert_eq!(app_passwords.status, StatusCode::OK);
+    let items = app_passwords.json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["description"], "Phone");
+    assert!(!app_passwords.json.to_string().contains("app_test_secret"));
+
+    let delete_internal = app
+        .send_mail_csrf(Method::DELETE, "/api/v1/mail/app-passwords/ap1", None)
+        .await;
+    assert_eq!(delete_internal.status, StatusCode::CONFLICT);
+    assert_eq!(delete_internal.json["code"], "current_session_credential");
+
+    let deleted_app_password = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/app-passwords/{phone_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted_app_password.status, StatusCode::NO_CONTENT);
+    let missing_app_password = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/app-passwords/{phone_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(missing_app_password.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_app_password.json["code"], "app_password_not_found");
+
+    let update_without_csrf = app
+        .send(
+            Method::PATCH,
+            "/api/v1/mail/account",
+            Some(json!({ "display_name": "Alice Smith" })),
+            &[],
+        )
+        .await;
+    assert_eq!(update_without_csrf.status, StatusCode::FORBIDDEN);
+    let updated = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/account",
+            Some(json!({ "display_name": " Alice Smith " })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    assert_eq!(updated.json["display_name"], "Alice Smith");
+    {
+        let mailboxes = fake.mailboxes.lock().expect("fake mailboxes lock");
+        assert_eq!(mailboxes[0]["description"], "Alice Smith");
+    }
+
+    let totp_setup = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/totp/setup", None)
+        .await;
+    assert_eq!(totp_setup.status, StatusCode::OK, "{:?}", totp_setup.json);
+    let totp_secret = totp_setup.json["secret"].as_str().unwrap().to_owned();
+    assert!(
+        totp_setup.json["otpauth_uri"]
+            .as_str()
+            .is_some_and(|uri| uri.contains(&totp_secret))
+    );
+    let enable = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/totp/enable",
+            Some(json!({ "code": totp_code_for_secret(&totp_secret, 0) })),
+        )
+        .await;
+    assert_eq!(enable.status, StatusCode::OK, "{:?}", enable.json);
+    let recovery_codes = enable.json["recovery_codes"]
+        .as_array()
+        .expect("recovery codes")
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(recovery_codes.len(), 10);
+    let account = app
+        .send(Method::GET, "/api/v1/mail/account", None, &[])
+        .await;
+    assert_eq!(account.json["totp_enabled"], true);
+
+    let logout_without_csrf = app
+        .send(Method::POST, "/api/v1/mail/auth/logout", None, &[])
+        .await;
+    assert_eq!(logout_without_csrf.status, StatusCode::FORBIDDEN);
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    assert!(!app.cookies.contains_key("dmail_mail_session"));
+    {
+        let passwords = fake.app_passwords.lock().expect("fake app passwords lock");
+        assert!(passwords.is_empty());
+    }
+    let session = app
+        .send(Method::GET, "/api/v1/mail/auth/session", None, &[])
+        .await;
+    assert_eq!(session.json["authenticated"], false);
+
+    let login_totp = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login_totp.status, StatusCode::OK);
+    assert_eq!(login_totp.json["next"], "totp_verify");
+    {
+        let passwords = fake.app_passwords.lock().expect("fake app passwords lock");
+        assert!(passwords.is_empty());
+    }
+    let partial_account = app
+        .send(Method::GET, "/api/v1/mail/account", None, &[])
+        .await;
+    assert_eq!(partial_account.status, StatusCode::FORBIDDEN);
+    assert_eq!(partial_account.json["code"], "totp_required");
+
+    let bad_totp = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/auth/totp",
+            Some(json!({ "code": "000000" })),
+        )
+        .await;
+    assert_eq!(bad_totp.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_totp.json["code"], "invalid_code");
+
+    let verify_totp = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/auth/totp",
+            Some(json!({ "code": totp_code_for_secret(&totp_secret, 30) })),
+        )
+        .await;
+    assert_eq!(verify_totp.status, StatusCode::OK, "{:?}", verify_totp.json);
+    assert_eq!(verify_totp.json["next"], Value::Null);
+    let account = app
+        .send(Method::GET, "/api/v1/mail/account", None, &[])
+        .await;
+    assert_eq!(account.status, StatusCode::OK);
+    assert_eq!(account.json["totp_enabled"], true);
+
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+
+    let login_recovery = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login_recovery.json["next"], "totp_verify");
+    let verify_recovery = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/auth/totp",
+            Some(json!({ "code": recovery_codes[0] })),
+        )
+        .await;
+    assert_eq!(
+        verify_recovery.status,
+        StatusCode::OK,
+        "{:?}",
+        verify_recovery.json
+    );
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+
+    let login_reuse = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login_reuse.json["next"], "totp_verify");
+    let reused_recovery = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/auth/totp",
+            Some(json!({ "code": recovery_codes[0] })),
+        )
+        .await;
+    assert_eq!(reused_recovery.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(reused_recovery.json["code"], "invalid_code");
+
+    let verify_recovery_two = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/auth/totp",
+            Some(json!({ "code": recovery_codes[1] })),
+        )
+        .await;
+    assert_eq!(
+        verify_recovery_two.status,
+        StatusCode::OK,
+        "{:?}",
+        verify_recovery_two.json
+    );
+
+    let disable_wrong_code = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/totp/disable",
+            Some(json!({ "code": "000000" })),
+        )
+        .await;
+    assert_eq!(disable_wrong_code.status, StatusCode::UNAUTHORIZED);
+    let disable = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/totp/disable",
+            Some(json!({ "code": recovery_codes[2] })),
+        )
+        .await;
+    assert_eq!(disable.status, StatusCode::OK, "{:?}", disable.json);
+    let account = app
+        .send(Method::GET, "/api/v1/mail/account", None, &[])
+        .await;
+    assert_eq!(account.json["totp_enabled"], false);
+
+    let wrong_password_change = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/account/password",
+            Some(json!({
+                "current_password": "wrong password",
+                "new_password": "new mailbox password 456"
+            })),
+        )
+        .await;
+    assert_eq!(wrong_password_change.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        wrong_password_change.json["code"],
+        "invalid_current_password"
+    );
+    let short_password = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/account/password",
+            Some(json!({
+                "current_password": "mailbox password 123",
+                "new_password": "short"
+            })),
+        )
+        .await;
+    assert_eq!(short_password.status, StatusCode::BAD_REQUEST);
+
+    let changed = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/account/password",
+            Some(json!({
+                "current_password": "mailbox password 123",
+                "new_password": "new mailbox password 456"
+            })),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.json);
+    assert_eq!(
+        changed.json["message"],
+        "Password changed. Sign in again with your new password."
+    );
+    assert!(!app.cookies.contains_key("dmail_mail_session"));
+    {
+        let passwords = fake.app_passwords.lock().expect("fake app passwords lock");
+        assert!(passwords.iter().all(|item| item["accountId"] != mailbox_id));
+    }
+    let old_password_login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(old_password_login.status, StatusCode::UNAUTHORIZED);
+    let new_password_login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "new mailbox password 456"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        new_password_login.status,
+        StatusCode::OK,
+        "{:?}",
+        new_password_login.json
+    );
+    assert_eq!(new_password_login.json["next"], Value::Null);
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=100", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    for expected in [
+        "mail.login_succeeded",
+        "mail.account_updated",
+        "mail.app_password_created",
+        "mail.app_password_revoked",
+        "mail.totp_enabled",
+        "mail.totp_disabled",
+        "mail.password_changed",
+        "mail.logout",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}"
+        );
+    }
+    assert!(!audit.json.to_string().contains("mailbox password 123"));
+    assert!(!audit.json.to_string().contains("new mailbox password 456"));
+    assert!(!audit.json.to_string().contains("app_test_secret"));
+}
+
+#[tokio::test]
+async fn mailbox_login_is_rate_limited() {
+    let stalwart_url = spawn_fake_stalwart().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+
+    for _ in 0..5 {
+        let failed = app
+            .send(
+                Method::POST,
+                "/api/v1/mail/auth/login",
+                Some(json!({
+                    "email": "nobody@example.com",
+                    "password": "wrong password"
+                })),
+                &[],
+            )
+            .await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+    }
+    let locked = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "nobody@example.com",
+                "password": "wrong password"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(locked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(locked.json["code"], "too_many_attempts");
 }

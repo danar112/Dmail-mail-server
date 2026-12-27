@@ -7,6 +7,7 @@ mod db;
 pub mod doctor;
 mod error;
 mod logs;
+mod mail;
 mod outbound;
 mod password;
 mod queue;
@@ -207,7 +208,27 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/admin/queue/{id}",
             axum::routing::delete(queue::delete_queued_message),
         )
-        .route("/admin/doctor", get(admin::doctor));
+        .route("/admin/doctor", get(admin::doctor))
+        .route("/mail/auth/login", post(mail::login))
+        .route("/mail/auth/totp", post(mail::verify_totp))
+        .route("/mail/auth/logout", post(mail::logout))
+        .route("/mail/auth/session", get(mail::session_info))
+        .route(
+            "/mail/account",
+            get(mail::get_account).patch(mail::update_account),
+        )
+        .route("/mail/account/password", post(mail::change_password))
+        .route("/mail/totp/setup", post(mail::totp_setup))
+        .route("/mail/totp/enable", post(mail::totp_enable))
+        .route("/mail/totp/disable", post(mail::totp_disable))
+        .route(
+            "/mail/app-passwords",
+            get(mail::list_app_passwords).post(mail::create_app_password),
+        )
+        .route(
+            "/mail/app-passwords/{id}",
+            axum::routing::delete(mail::delete_app_password),
+        );
 
     let api = Router::new()
         .nest("/v1", api_v1)

@@ -133,12 +133,18 @@
 			<span class="text-xl font-bold tracking-tight">Dmail</span>
 		</a>
 
-		<div class="flex items-center gap-3">
+		<div class="flex items-center gap-2 sm:gap-3">
+			<a
+				href="/account/login"
+				class="rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white transition hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+			>
+				Mailbox sign in
+			</a>
 			<a
 				href="/login"
 				class="rounded-xl border border-slate-300 bg-white/70 px-4 py-2 text-sm font-semibold text-slate-800 transition hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-100 dark:hover:bg-slate-900"
 			>
-				Sign in
+				Admin
 			</a>
 			<span
 				class="hidden items-center gap-2 rounded-full border border-amber-300/70 bg-amber-50 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-amber-800 sm:inline-flex dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-200"
@@ -301,9 +307,10 @@
 					<p class="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">Project status</p>
 					<h2 class="mt-3 text-2xl font-bold tracking-tight text-slate-950 dark:text-white">Pre-alpha, built in small steps</h2>
 					<p class="mt-3 max-w-2xl text-slate-600 dark:text-slate-300">
-						The project foundation is in place and the first Rust service is running. Installation
-						instructions, update checks, and the full admin experience will land incrementally, with
-						tests and changelog entries for every change. There is no installable release yet.
+						Pre-release builds are available on GitHub. The admin console covers domains, mailboxes,
+						aliases, outbound relay, queue/logs, and Dmail Doctor; mailbox users can sign in at
+						<code class="font-mono text-xs">/account</code> to manage their profile, password,
+						two-factor authentication, and app passwords. Webmail and backups are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

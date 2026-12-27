@@ -19,6 +19,7 @@ type ApiRequestOptions = {
 	method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 	body?: unknown;
 	csrf?: boolean;
+	csrfCookie?: string;
 	headers?: Record<string, string>;
 };
 
@@ -52,7 +53,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
 
 	const needsCsrf = options.csrf ?? !['GET', 'HEAD'].includes(method);
 	if (needsCsrf) {
-		const token = readCookie('dmail_csrf');
+		const token = readCookie(options.csrfCookie ?? 'dmail_csrf');
 		if (token) headers['X-CSRF-Token'] = token;
 	}
 
