@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.3] - 2026-12-27
+
+### Added
+
+- Add per-mailbox preferences (`mailbox_preferences` table and `GET`/`PATCH /api/v1/mail/preferences`): theme (`system`, `light`, `dark`), language (`en`), optional IANA timezone, and optional email signature, with validation, audit logging (`mail.preferences_updated`), and defaults.
+- Add preferences UI in `/account` with theme, timezone, and signature controls; theme applies across Dmail pages via a class-based dark mode variant and localStorage initialization; webmail dates use the selected timezone, and new messages/replies include the saved signature.
+- Add webmail attachment upload in compose: up to 10 files and 10 MB total, client-side size/type checks, base64 upload in the send request, remove-before-send chips, and a no-antivirus warning.
+- Add backend attachment pipeline: base64 decoding and validation, safe MIME `multipart/mixed` generation with RFC 2047 headers and RFC 2231 filenames, text body and attachments base64-encoded, Bcc recipients carried in the explicit submission envelope without a Bcc header, blob upload via JMAP `/jmap/upload/`, `Email/import` into Drafts, submission, Sent move, and draft cleanup on failure.
+- Add a dedicated 20 MB body limit for `POST /api/v1/mail/messages` while keeping the 16 KB default for other API routes.
+- Add unit tests for MIME generation, RFC 2047 subject encoding, attachment filename/content-type sanitization; integration tests for preferences validation/defaults/persistence/audit, attachment validation, and the larger send-route body limit.
+- Validate preferences and attachments end-to-end in headless Chrome against live Stalwart v1.3.2: saving dark theme/timezone/signature, dark class persistence, signature prefill, file attachment upload, Sent/Inbox delivery, attachment download content, and clean browser console.
+
+### Changed
+
+- Update Tailwind dark-mode handling to a class variant with early theme initialization in `app.html`; existing pages now respect the saved `system`/`light`/`dark` theme preference.
+- Extend webmail compose and API types with attachment upload payloads and add preferences types/helpers to the web client.
+
 ## [0.3.0-alpha.2] - 2026-12-27
 
 ### Added
@@ -111,7 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.2...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.3...HEAD
+[0.3.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.3
 [0.3.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.2
 [0.3.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.1
 [0.2.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.2.0-alpha.1

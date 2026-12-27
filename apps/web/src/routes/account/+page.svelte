@@ -5,6 +5,7 @@
 	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../lib/api';
 	import {
+		applyTheme,
 		changeMailPassword,
 		createMailAppPassword,
 		deleteMailAppPassword,
@@ -12,13 +13,17 @@
 		enableMailTotp,
 		fetchMailAccount,
 		fetchMailAppPasswords,
+		fetchMailPreferences,
 		fetchMailSession,
 		logoutMailbox,
 		setupMailTotp,
+		TIMEZONE_OPTIONS,
 		updateMailAccount,
+		updateMailPreferences,
 		type CreatedMailAppPassword,
 		type MailAccount,
 		type MailAppPassword,
+		type MailTheme,
 		type MailTotpSetupResponse
 	} from '../../lib/mail';
 
@@ -61,6 +66,13 @@
 	let appBusyId = $state<string | null>(null);
 	let pendingRevokeId = $state<string | null>(null);
 
+	let prefTheme = $state<MailTheme>('system');
+	let prefTimezone = $state('');
+	let prefSignature = $state('');
+	let prefSaving = $state(false);
+	let prefError = $state('');
+	let prefSuccess = $state('');
+
 	const quotaPercent = $derived.by(() => {
 		if (!account || !account.max_disk_quota) return 0;
 		return Math.min(100, (account.used_disk_quota / account.max_disk_quota) * 100);
@@ -88,14 +100,19 @@
 				await goto('/account/login', { replaceState: true });
 				return;
 			}
-			const [nextAccount, nextPasswords] = await Promise.all([
+			const [nextAccount, nextPasswords, nextPreferences] = await Promise.all([
 				fetchMailAccount(),
-				fetchMailAppPasswords()
+				fetchMailAppPasswords(),
+				fetchMailPreferences()
 			]);
 			account = nextAccount;
 			displayName = nextAccount.display_name ?? '';
 			appPasswords = nextPasswords.items;
 			appPasswordsError = '';
+			prefTheme = nextPreferences.theme;
+			prefTimezone = nextPreferences.timezone ?? '';
+			prefSignature = nextPreferences.signature ?? '';
+			applyTheme(nextPreferences.theme);
 		} catch (error) {
 			loadError = messageFor(error);
 		} finally {
@@ -138,6 +155,30 @@
 			profileError = messageFor(error);
 		} finally {
 			profileSaving = false;
+		}
+	}
+
+	async function handleSavePreferences(event: SubmitEvent) {
+		event.preventDefault();
+		prefError = '';
+		prefSuccess = '';
+		prefSaving = true;
+		try {
+			const updated = await updateMailPreferences({
+				theme: prefTheme,
+				language: 'en',
+				timezone: prefTimezone,
+				signature: prefSignature
+			});
+			prefTheme = updated.theme;
+			prefTimezone = updated.timezone ?? '';
+			prefSignature = updated.signature ?? '';
+			applyTheme(updated.theme);
+			prefSuccess = 'Preferences saved.';
+		} catch (error) {
+			prefError = messageFor(error);
+		} finally {
+			prefSaving = false;
 		}
 	}
 
@@ -421,6 +462,53 @@
 						/>
 						<button type="submit" class="{primaryButtonClass} mt-3 px-4 py-2 text-xs" disabled={profileSaving}>
 							{profileSaving ? 'Saving…' : 'Save display name'}
+						</button>
+					</form>
+				</section>
+
+				<section class={cardClass}>
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Preferences</h2>
+					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+						Theme applies to Dmail pages in this browser. The timezone is used for message dates
+						in webmail, and the signature is added to new messages and replies.
+					</p>
+					<form class="mt-4" onsubmit={handleSavePreferences} novalidate>
+						{#if prefError}
+							<div role="alert" class="{alertErrorClass} mb-3">{prefError}</div>
+						{/if}
+						{#if prefSuccess}
+							<div role="status" class="{alertSuccessClass} mb-3">{prefSuccess}</div>
+						{/if}
+						<div class="grid gap-3 sm:grid-cols-2">
+							<div>
+								<label for="pref-theme" class={labelClass}>Theme</label>
+								<select id="pref-theme" bind:value={prefTheme} class={inputClass} disabled={prefSaving}>
+									<option value="system">System</option>
+									<option value="light">Light</option>
+									<option value="dark">Dark</option>
+								</select>
+							</div>
+							<div>
+								<label for="pref-timezone" class={labelClass}>Time zone</label>
+								<select id="pref-timezone" bind:value={prefTimezone} class={inputClass} disabled={prefSaving}>
+									{#each TIMEZONE_OPTIONS as zone}
+										<option value={zone}>{zone || 'Browser default'}</option>
+									{/each}
+								</select>
+							</div>
+						</div>
+						<label for="pref-signature" class="{labelClass} mt-3">Email signature</label>
+						<textarea
+							id="pref-signature"
+							rows="4"
+							maxlength="2000"
+							placeholder={'—\nAlice'}
+							bind:value={prefSignature}
+							class={inputClass}
+							disabled={prefSaving}
+						></textarea>
+						<button type="submit" class="{primaryButtonClass} mt-3 px-4 py-2 text-xs" disabled={prefSaving}>
+							{prefSaving ? 'Saving…' : 'Save preferences'}
 						</button>
 					</form>
 				</section>

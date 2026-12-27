@@ -4,10 +4,12 @@
 	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../lib/api';
 	import {
+		applyTheme,
 		deleteMailMessage,
 		fetchMailFolders,
 		fetchMailMessage,
 		fetchMailMessages,
+		fetchMailPreferences,
 		fetchMailSession,
 		mailAttachmentUrl,
 		logoutMailbox,
@@ -15,10 +17,14 @@
 		updateMailMessage,
 		type MailFolder,
 		type MailMessageDetail,
-		type MailMessageSummary
+		type MailMessageSummary,
+		type MailPreferences
 	} from '../../lib/mail';
 
 	const PAGE_SIZE = 25;
+	const MAX_ATTACHMENTS = 10;
+	const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+	const MAX_ATTACHMENTS_TOTAL_BYTES = 10 * 1024 * 1024;
 
 	let loading = $state(true);
 	let loadError = $state('');
@@ -55,6 +61,12 @@
 	let composeBody = $state('');
 	let sending = $state(false);
 	let composeError = $state('');
+	let attachments = $state<
+		{ name: string; content_type: string; size: number; data_base64: string }[]
+	>([]);
+	let attachmentError = $state('');
+	let fileInput = $state<HTMLInputElement | null>(null);
+	let preferences = $state<MailPreferences | null>(null);
 
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
 	const selectedFolderRole = $derived(selectedFolder?.role ?? null);
@@ -93,6 +105,12 @@
 				return;
 			}
 			userEmail = session.user?.email ?? '';
+			try {
+				preferences = await fetchMailPreferences();
+				applyTheme(preferences.theme);
+			} catch {
+				preferences = null;
+			}
 			await loadFolders(true);
 		} catch (error) {
 			if (await handleAuthError(error)) return;
@@ -330,23 +348,91 @@
 		}
 	}
 
+	function withSignature(body: string): string {
+		const signature = preferences?.signature?.trim();
+		if (!signature) return body;
+		const trimmed = body.replace(/\s+$/, '');
+		return trimmed ? `${trimmed}\n\n-- \n${signature}` : `\n\n-- \n${signature}`;
+	}
+
 	function openCompose(prefill?: { to?: string; subject?: string; body?: string }) {
 		composeOpen = true;
 		composeError = '';
+		attachmentError = '';
 		actionError = '';
 		actionSuccess = '';
 		composeTo = prefill?.to ?? '';
 		composeSubject = prefill?.subject ?? '';
-		composeBody = prefill?.body ?? '';
+		composeBody = withSignature(prefill?.body ?? '');
 		if (!prefill) {
 			composeCc = '';
 			composeBcc = '';
+			attachments = [];
+			if (fileInput) fileInput.value = '';
 		}
 	}
 
 	function closeCompose() {
 		composeOpen = false;
 		composeError = '';
+		attachmentError = '';
+	}
+
+	function arrayBufferToBase64(buffer: ArrayBuffer): string {
+		const bytes = new Uint8Array(buffer);
+		let binary = '';
+		const chunk = 0x8000;
+		for (let index = 0; index < bytes.length; index += chunk) {
+			binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
+		}
+		return btoa(binary);
+	}
+
+	async function handleFilesSelected(event: Event) {
+		attachmentError = '';
+		const input = event.currentTarget as HTMLInputElement;
+		const files = Array.from(input.files ?? []);
+		if (files.length === 0) return;
+		if (attachments.length + files.length > MAX_ATTACHMENTS) {
+			attachmentError = `A message can have at most ${MAX_ATTACHMENTS} attachments.`;
+			input.value = '';
+			return;
+		}
+		let total = attachments.reduce((sum, item) => sum + item.size, 0);
+		const next: typeof attachments = [];
+		for (const file of files) {
+			if (file.size > MAX_ATTACHMENT_BYTES) {
+				attachmentError = `Attachment ${file.name} is larger than 10 MB.`;
+				input.value = '';
+				return;
+			}
+			if (total + file.size > MAX_ATTACHMENTS_TOTAL_BYTES) {
+				attachmentError = 'Attachments total more than 10 MB.';
+				input.value = '';
+				return;
+			}
+			total += file.size;
+			try {
+				const data = arrayBufferToBase64(await file.arrayBuffer());
+				next.push({
+					name: file.name,
+					content_type: file.type || 'application/octet-stream',
+					size: file.size,
+					data_base64: data
+				});
+			} catch {
+				attachmentError = `Could not read ${file.name}.`;
+				input.value = '';
+				return;
+			}
+		}
+		attachments = [...attachments, ...next];
+		input.value = '';
+	}
+
+	function removeAttachment(index: number) {
+		attachments = attachments.filter((_, itemIndex) => itemIndex !== index);
+		attachmentError = '';
 	}
 
 	function replyToMessage() {
@@ -385,7 +471,12 @@
 				cc: composeCc,
 				bcc: composeBcc,
 				subject: composeSubject,
-				text_body: composeBody
+				text_body: composeBody,
+				attachments: attachments.map(({ name, content_type, data_base64 }) => ({
+					name,
+					content_type,
+					data_base64
+				}))
 			});
 			composeOpen = false;
 			composeTo = '';
@@ -393,6 +484,9 @@
 			composeBcc = '';
 			composeSubject = '';
 			composeBody = '';
+			attachments = [];
+			attachmentError = '';
+			if (fileInput) fileInput.value = '';
 			actionSuccess = result.message;
 			await loadFolders();
 		} catch (error) {
@@ -426,9 +520,18 @@
 		if (!value) return '';
 		const date = new Date(value);
 		if (Number.isNaN(date.getTime())) return value;
-		return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(
-			date
-		);
+		const options: Intl.DateTimeFormatOptions = {
+			dateStyle: 'medium',
+			timeStyle: 'short'
+		};
+		if (preferences?.timezone) options.timeZone = preferences.timezone;
+		try {
+			return new Intl.DateTimeFormat(undefined, options).format(date);
+		} catch {
+			return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(
+				date
+			);
+		}
 	}
 
 	function formatShortDate(value: string | null): string {
@@ -436,12 +539,23 @@
 		const date = new Date(value);
 		if (Number.isNaN(date.getTime())) return value;
 		const now = new Date();
-		if (date.toDateString() === now.toDateString()) {
-			return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(
-				date
-			);
+		try {
+			const timeZone = preferences?.timezone || undefined;
+			if (date.toDateString() === now.toDateString()) {
+				return new Intl.DateTimeFormat(undefined, {
+					hour: '2-digit',
+					minute: '2-digit',
+					timeZone
+				}).format(date);
+			}
+			return new Intl.DateTimeFormat(undefined, {
+				month: 'short',
+				day: 'numeric',
+				timeZone
+			}).format(date);
+		} catch {
+			return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date);
 		}
-		return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(date);
 	}
 
 	function formatBytes(bytes: number): string {
@@ -594,6 +708,45 @@
 								disabled={sending}
 							></textarea>
 						</div>
+						<div class="md:col-span-2">
+							{#if attachmentError}
+								<div role="alert" class="{alertErrorClass} mb-3">{attachmentError}</div>
+							{/if}
+							<label for="compose-attachments" class={labelClass}>
+								Attachments (optional, up to 10 files / 10 MB total)
+							</label>
+							<input
+								id="compose-attachments"
+								bind:this={fileInput}
+								type="file"
+								multiple
+								onchange={handleFilesSelected}
+								class="mt-1.5 block w-full cursor-pointer rounded-xl border border-slate-300 bg-white text-sm text-slate-700 file:mr-3 file:border-0 file:bg-slate-100 file:px-3 file:py-2.5 file:text-sm file:font-semibold file:text-slate-800 hover:file:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-200 dark:file:bg-slate-800 dark:file:text-slate-100"
+								disabled={sending}
+							/>
+							{#if attachments.length > 0}
+								<ul class="mt-2 flex flex-wrap gap-2">
+									{#each attachments as attachment, index (attachment.name + index)}
+										<li class="inline-flex items-center gap-2 rounded-full bg-slate-100 px-3 py-1 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+											<span class="max-w-[220px] truncate">{attachment.name}</span>
+											<span class="text-slate-500 dark:text-slate-400">{formatBytes(attachment.size)}</span>
+											<button
+												type="button"
+												class="rounded-full px-1 font-bold text-red-700 hover:bg-red-100 disabled:opacity-60 dark:text-red-300 dark:hover:bg-red-950/40"
+												aria-label={`Remove ${attachment.name}`}
+												disabled={sending}
+												onclick={() => removeAttachment(index)}
+											>
+												×
+											</button>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+							<p class="mt-1 text-xs text-amber-700 dark:text-amber-300">
+								Attachments are not scanned for malware.
+							</p>
+						</div>
 						<div class="flex flex-wrap gap-2 md:col-span-2">
 							<button type="submit" class={primaryButtonClass} disabled={sending}>
 								{sending ? 'Sending…' : 'Send message'}
@@ -602,7 +755,7 @@
 								Cancel
 							</button>
 							<span class="self-center text-xs text-slate-500 dark:text-slate-400">
-								Plain-text message. Attachments and rich text are planned.
+								Plain-text message with optional file attachments.
 							</span>
 						</div>
 					</form>

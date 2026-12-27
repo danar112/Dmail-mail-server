@@ -58,6 +58,53 @@ export type MessageResponse = {
 	message: string;
 };
 
+export type MailTheme = 'system' | 'light' | 'dark';
+
+export type MailPreferences = {
+	theme: MailTheme;
+	language: string;
+	timezone: string | null;
+	signature: string | null;
+	updated_at: string | null;
+};
+
+export type UpdateMailPreferencesInput = {
+	theme?: MailTheme;
+	language?: string;
+	timezone?: string;
+	signature?: string;
+};
+
+export const TIMEZONE_OPTIONS = [
+	'',
+	'UTC',
+	'Asia/Jakarta',
+	'Asia/Makassar',
+	'Asia/Jayapura',
+	'Asia/Singapore',
+	'Asia/Tokyo',
+	'Europe/London',
+	'Europe/Berlin',
+	'America/New_York',
+	'America/Los_Angeles',
+	'Australia/Sydney'
+];
+
+export function applyTheme(theme: MailTheme) {
+	if (typeof document === 'undefined') return;
+	try {
+		localStorage.setItem('dmail-theme', theme);
+	} catch {
+		// Storage may be unavailable in private browsing; still apply for this page.
+	}
+	const dark =
+		theme === 'dark' ||
+		(theme === 'system' &&
+			typeof window !== 'undefined' &&
+			window.matchMedia('(prefers-color-scheme: dark)').matches);
+	document.documentElement.classList.toggle('dark', dark);
+}
+
 export type MailFolder = {
 	id: string;
 	name: string;
@@ -114,12 +161,19 @@ export type MailMessageListResponse = {
 	limit: number;
 };
 
+export type MailAttachmentUpload = {
+	name: string;
+	content_type: string;
+	data_base64: string;
+};
+
 export type SendMailMessageInput = {
 	to: string;
 	cc?: string;
 	bcc?: string;
 	subject?: string;
 	text_body: string;
+	attachments?: MailAttachmentUpload[];
 };
 
 export type UpdateMailMessageInput = {
@@ -221,6 +275,20 @@ export function createMailAppPassword(
 export function deleteMailAppPassword(id: string): Promise<void> {
 	return apiRequest<void>(`/api/v1/mail/app-passwords/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
+		...MAIL_CSRF
+	});
+}
+
+export function fetchMailPreferences(): Promise<MailPreferences> {
+	return apiRequest<MailPreferences>('/api/v1/mail/preferences');
+}
+
+export function updateMailPreferences(
+	input: UpdateMailPreferencesInput
+): Promise<MailPreferences> {
+	return apiRequest<MailPreferences>('/api/v1/mail/preferences', {
+		method: 'PATCH',
+		body: input,
 		...MAIL_CSRF
 	});
 }

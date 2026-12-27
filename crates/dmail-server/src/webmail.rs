@@ -1,6 +1,9 @@
 //! Webmail BFF endpoints backed by Stalwart JMAP using the mailbox's session app password.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json,
@@ -9,6 +12,10 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
@@ -16,6 +23,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     AppState,
     admin::map_stalwart_error,
+    crypto::random_bytes,
     error::ApiError,
     mail::VerifiedMailbox,
     stalwart::{StalwartError, UserJmap, normalize_email_address},
@@ -28,6 +36,22 @@ const MAX_SUBJECT_LENGTH: usize = 500;
 const MAX_BODY_LENGTH: usize = 250_000;
 const MAX_RECIPIENTS: usize = 50;
 const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
+const MAX_ATTACHMENTS: usize = 10;
+const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS_TOTAL_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AttachmentUpload {
+    name: String,
+    content_type: Option<String>,
+    data_base64: String,
+}
+
+struct PreparedAttachment {
+    name: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct MessageQuery {
@@ -55,6 +79,8 @@ pub(crate) struct SendMessageRequest {
     #[serde(default)]
     subject: String,
     text_body: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentUpload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,6 +398,8 @@ pub(crate) async fn send_message(
         )));
     }
 
+    let attachments = prepare_attachments(&payload.attachments)?;
+
     let jmap = user_jmap(&state, &mailbox)?;
     let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
     let drafts =
@@ -379,75 +407,141 @@ pub(crate) async fn send_message(
     let sent = folder_by_role(&folders, "sent").ok_or_else(|| mail_configuration_error("Sent"))?;
     let identity = fetch_identity(&jmap, &mailbox.account_id, &mailbox.email).await?;
 
-    let mut email = Map::new();
-    email.insert("mailboxIds".to_owned(), json!({ drafts.id.clone(): true }));
-    email.insert(
-        "keywords".to_owned(),
-        json!({ "$draft": true, "$seen": true }),
-    );
-    let mut from = Map::new();
-    from.insert("email".to_owned(), json!(identity.email));
-    if let Some(name) = identity.name.filter(|name| !name.is_empty()) {
-        from.insert("name".to_owned(), json!(name));
-    }
-    email.insert("from".to_owned(), json!([Value::Object(from)]));
-    if !to.is_empty() {
-        email.insert("to".to_owned(), Value::Array(to));
-    }
-    if !cc.is_empty() {
-        email.insert("cc".to_owned(), Value::Array(cc));
-    }
-    if !bcc.is_empty() {
-        email.insert("bcc".to_owned(), Value::Array(bcc));
-    }
-    email.insert("subject".to_owned(), json!(subject));
-    email.insert(
-        "textBody".to_owned(),
-        json!([{ "partId": "1", "type": "text/plain" }]),
-    );
-    email.insert(
-        "bodyValues".to_owned(),
-        json!({ "1": { "value": payload.text_body } }),
-    );
+    let (email_id, envelope) = if attachments.is_empty() {
+        let mut email = Map::new();
+        email.insert("mailboxIds".to_owned(), json!({ drafts.id.clone(): true }));
+        email.insert(
+            "keywords".to_owned(),
+            json!({ "$draft": true, "$seen": true }),
+        );
+        let mut from = Map::new();
+        from.insert("email".to_owned(), json!(identity.email));
+        if let Some(name) = identity.name.clone().filter(|name| !name.is_empty()) {
+            from.insert("name".to_owned(), json!(name));
+        }
+        email.insert("from".to_owned(), json!([Value::Object(from)]));
+        if !to.is_empty() {
+            email.insert("to".to_owned(), Value::Array(to.clone()));
+        }
+        if !cc.is_empty() {
+            email.insert("cc".to_owned(), Value::Array(cc.clone()));
+        }
+        if !bcc.is_empty() {
+            email.insert("bcc".to_owned(), Value::Array(bcc.clone()));
+        }
+        email.insert("subject".to_owned(), json!(subject));
+        email.insert(
+            "textBody".to_owned(),
+            json!([{ "partId": "1", "type": "text/plain" }]),
+        );
+        email.insert(
+            "bodyValues".to_owned(),
+            json!({ "1": { "value": payload.text_body } }),
+        );
 
-    let created = jmap
-        .call(
-            "Email/set",
-            json!({
-                "accountId": mailbox.account_id,
-                "create": { "m1": Value::Object(email) }
-            }),
-        )
-        .await
-        .map_err(map_user_jmap_error)?;
-    if let Some(error) = created.get("notCreated").and_then(|value| value.get("m1")) {
-        return Err(jmap_rejected_error(error));
-    }
-    let email_id = created
-        .get("created")
-        .and_then(|value| value.get("m1"))
-        .and_then(|value| value.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "send_failed",
-                "Stalwart did not create the outgoing message.",
+        let created = jmap
+            .call(
+                "Email/set",
+                json!({
+                    "accountId": mailbox.account_id,
+                    "create": { "m1": Value::Object(email) }
+                }),
             )
-        })?;
+            .await
+            .map_err(map_user_jmap_error)?;
+        if let Some(error) = created.get("notCreated").and_then(|value| value.get("m1")) {
+            return Err(jmap_rejected_error(error));
+        }
+        let email_id = created
+            .get("created")
+            .and_then(|value| value.get("m1"))
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "send_failed",
+                    "Stalwart did not create the outgoing message.",
+                )
+            })?;
+        (email_id, None)
+    } else {
+        let raw = build_mime_message(
+            &identity,
+            &to,
+            &cc,
+            &subject,
+            &payload.text_body,
+            &attachments,
+        )?;
+        let blob_id = jmap
+            .upload_blob(&mailbox.account_id, raw.into_bytes(), "message/rfc822")
+            .await
+            .map_err(map_user_jmap_error)?;
+        let imported = jmap
+            .call(
+                "Email/import",
+                json!({
+                    "accountId": mailbox.account_id,
+                    "emails": {
+                        "m1": {
+                            "blobId": blob_id,
+                            "mailboxIds": { drafts.id.clone(): true },
+                            "keywords": { "$draft": true, "$seen": true }
+                        }
+                    }
+                }),
+            )
+            .await
+            .map_err(map_user_jmap_error)?;
+        if let Some(error) = imported.get("notCreated").and_then(|value| value.get("m1")) {
+            return Err(jmap_rejected_error(error));
+        }
+        let email_id = imported
+            .get("created")
+            .and_then(|value| value.get("m1"))
+            .and_then(|value| value.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "send_failed",
+                    "Stalwart did not import the outgoing message.",
+                )
+            })?;
+        let rcpt_to = to
+            .iter()
+            .chain(cc.iter())
+            .chain(bcc.iter())
+            .filter_map(|value| value.get("email").and_then(Value::as_str))
+            .map(|email| json!({ "email": email }))
+            .collect::<Vec<_>>();
+        let envelope = json!({
+            "mailFrom": { "email": identity.email },
+            "rcptTo": rcpt_to
+        });
+        (email_id, Some(envelope))
+    };
 
+    let submission = match envelope {
+        Some(envelope) => json!({
+            "emailId": email_id,
+            "identityId": identity.id,
+            "envelope": envelope
+        }),
+        None => json!({
+            "emailId": email_id,
+            "identityId": identity.id
+        }),
+    };
     let submitted = jmap
         .call(
             "EmailSubmission/set",
             json!({
                 "accountId": mailbox.account_id,
-                "create": {
-                    "s1": {
-                        "emailId": email_id,
-                        "identityId": identity.id
-                    }
-                }
+                "create": { "s1": submission }
             }),
         )
         .await
@@ -486,6 +580,218 @@ pub(crate) async fn send_message(
     Ok(Json(SendMessageResponse {
         message: "Message sent.".to_owned(),
     }))
+}
+
+fn prepare_attachments(uploads: &[AttachmentUpload]) -> Result<Vec<PreparedAttachment>, ApiError> {
+    if uploads.len() > MAX_ATTACHMENTS {
+        return Err(ApiError::bad_request(format!(
+            "A message can have at most {MAX_ATTACHMENTS} attachments."
+        )));
+    }
+    let mut attachments = Vec::with_capacity(uploads.len());
+    let mut total = 0usize;
+    for upload in uploads {
+        let name = sanitize_attachment_name(&upload.name);
+        let content_type = sanitize_content_type(upload.content_type.as_deref());
+        let bytes = STANDARD
+            .decode(upload.data_base64.trim().as_bytes())
+            .map_err(|_| {
+                ApiError::bad_request(format!("Attachment `{name}` is not valid base64 data."))
+            })?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(ApiError::bad_request(format!(
+                "Attachment `{name}` is larger than 10 MB."
+            )));
+        }
+        total = total.saturating_add(bytes.len());
+        if total > MAX_ATTACHMENTS_TOTAL_BYTES {
+            return Err(ApiError::bad_request("Attachments total more than 10 MB."));
+        }
+        attachments.push(PreparedAttachment {
+            name,
+            content_type,
+            bytes,
+        });
+    }
+    Ok(attachments)
+}
+
+fn sanitize_content_type(raw: Option<&str>) -> String {
+    let candidate = raw
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let valid = !candidate.is_empty()
+        && candidate.len() <= 120
+        && candidate.split_once('/').is_some_and(|(kind, subtype)| {
+            !kind.is_empty()
+                && !subtype.is_empty()
+                && kind.bytes().chain(subtype.bytes()).all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                        )
+                })
+        });
+    if valid {
+        candidate.to_ascii_lowercase()
+    } else {
+        "application/octet-stream".to_owned()
+    }
+}
+
+fn build_mime_message(
+    identity: &Identity,
+    to: &[Value],
+    cc: &[Value],
+    subject: &str,
+    text_body: &str,
+    attachments: &[PreparedAttachment],
+) -> Result<String, ApiError> {
+    let boundary_bytes = random_bytes::<12>().map_err(|_| ApiError::internal())?;
+    let boundary = format!("dmail-{}", URL_SAFE_NO_PAD.encode(boundary_bytes));
+    let mut raw = String::new();
+    raw.push_str(&format!(
+        "From: {}\r\n",
+        format_mime_address(identity.name.as_deref(), &identity.email)
+    ));
+    if !to.is_empty() {
+        raw.push_str(&format!("To: {}\r\n", format_mime_addresses(to)?));
+    }
+    if !cc.is_empty() {
+        raw.push_str(&format!("Cc: {}\r\n", format_mime_addresses(cc)?));
+    }
+    raw.push_str(&format!("Subject: {}\r\n", encode_mime_header(subject)));
+    raw.push_str(&format!("Date: {}\r\n", format_rfc2822_now()));
+    let domain = identity
+        .email
+        .rsplit_once('@')
+        .map(|(_, domain)| domain)
+        .unwrap_or("localhost");
+    raw.push_str(&format!(
+        "Message-ID: <{}@{}>\r\n",
+        URL_SAFE_NO_PAD.encode(random_bytes::<12>().map_err(|_| ApiError::internal())?),
+        domain
+    ));
+    raw.push_str("MIME-Version: 1.0\r\n");
+    raw.push_str(&format!(
+        "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n"
+    ));
+    raw.push_str(&format!(
+        "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+        wrap_base64(text_body.as_bytes())
+    ));
+    for attachment in attachments {
+        let ascii_name: String = attachment
+            .name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_graphic() && character != '"' && character != '\\' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        raw.push_str(&format!(
+            "--{boundary}\r\nContent-Type: {}; name=\"{ascii_name}\"\r\nContent-Disposition: attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            attachment.content_type,
+            urlencoding::encode(&attachment.name),
+            wrap_base64(&attachment.bytes)
+        ));
+    }
+    raw.push_str(&format!("--{boundary}--\r\n"));
+    Ok(raw)
+}
+
+fn format_mime_addresses(addresses: &[Value]) -> Result<String, ApiError> {
+    let formatted = addresses
+        .iter()
+        .map(|address| {
+            let email = address
+                .get("email")
+                .and_then(Value::as_str)
+                .ok_or_else(ApiError::internal)?;
+            let name = address.get("name").and_then(Value::as_str);
+            Ok(format_mime_address(name, email))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(formatted.join(", "))
+}
+
+fn format_mime_address(name: Option<&str>, email: &str) -> String {
+    match name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name)
+            if name
+                .chars()
+                .all(|character| character.is_ascii_graphic() || character == ' ') =>
+        {
+            format!(
+                "\"{}\" <{email}>",
+                name.replace('\\', "\\\\").replace('"', "\\\"")
+            )
+        }
+        Some(name) => format!("{} <{email}>", encode_mime_header(name)),
+        None => format!("<{email}>"),
+    }
+}
+
+fn encode_mime_header(value: &str) -> String {
+    if value
+        .chars()
+        .all(|character| character.is_ascii() && !character.is_control())
+    {
+        value.to_owned()
+    } else {
+        format!("=?UTF-8?B?{}?=", STANDARD.encode(value.as_bytes()))
+    }
+}
+
+fn wrap_base64(bytes: &[u8]) -> String {
+    let encoded = STANDARD.encode(bytes);
+    encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+fn format_rfc2822_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days.rem_euclid(7)) as usize];
+    let (year, month, day) = civil_from_days(days);
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month.saturating_sub(1) as usize).min(11)];
+    format!(
+        "{weekday}, {day:02} {month_name} {year:04} {:02}:{:02}:{:02} +0000",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
 }
 
 pub(crate) async fn update_message(
@@ -1108,6 +1414,49 @@ mod tests {
             "evilname.pdf"
         );
         assert_eq!(sanitize_attachment_name(".."), "attachment");
+    }
+
+    #[test]
+    fn sanitizes_content_types_and_builds_mime_with_attachments() {
+        assert_eq!(
+            sanitize_content_type(Some("Text/Plain; charset=utf-8")),
+            "text/plain"
+        );
+        assert_eq!(
+            sanitize_content_type(Some("not a type")),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sanitize_content_type(Some("text/plain\r\nX-Evil: yes")),
+            "application/octet-stream"
+        );
+        let identity = Identity {
+            id: "id1".to_owned(),
+            email: "alice@example.com".to_owned(),
+            name: Some("Alice".to_owned()),
+        };
+        let mime = build_mime_message(
+            &identity,
+            &[json!({ "name": "Bob", "email": "bob@example.net" })],
+            &[],
+            "Héllo",
+            "Body text",
+            &[PreparedAttachment {
+                name: "hello world.txt".to_owned(),
+                content_type: "text/plain".to_owned(),
+                bytes: b"attachment body".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert!(mime.contains("From: \"Alice\" <alice@example.com>\r\n"));
+        assert!(mime.contains("To: \"Bob\" <bob@example.net>\r\n"));
+        assert!(mime.contains("Subject: =?UTF-8?B?"));
+        assert!(mime.contains("Content-Type: multipart/mixed; boundary=\"dmail-"));
+        assert!(mime.contains("Content-Disposition: attachment; filename=\"hello_world.txt\""));
+        assert!(mime.contains("filename*=UTF-8''hello%20world.txt"));
+        assert!(mime.contains(&STANDARD.encode(b"attachment body")));
+        assert!(!mime.contains("Bcc:"));
+        assert!(!mime.contains("Héllo"));
     }
 
     #[test]

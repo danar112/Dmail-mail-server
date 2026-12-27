@@ -50,6 +50,7 @@ pub const BUILD_COMMIT: &str = match option_env!("DMAIL_BUILD_COMMIT") {
 };
 
 const API_BODY_LIMIT_BYTES: usize = 16 * 1024;
+const MAIL_SEND_BODY_LIMIT_BYTES: usize = 20 * 1024 * 1024;
 
 /// Shared application state.
 #[derive(Clone)]
@@ -219,6 +220,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             get(mail::get_account).patch(mail::update_account),
         )
         .route("/mail/account/password", post(mail::change_password))
+        .route(
+            "/mail/preferences",
+            get(mail::get_preferences).patch(mail::update_preferences),
+        )
         .route("/mail/totp/setup", post(mail::totp_setup))
         .route("/mail/totp/enable", post(mail::totp_enable))
         .route("/mail/totp/disable", post(mail::totp_disable))
@@ -233,7 +238,9 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route("/mail/folders", get(webmail::list_folders))
         .route(
             "/mail/messages",
-            get(webmail::list_messages).post(webmail::send_message),
+            get(webmail::list_messages)
+                .post(webmail::send_message)
+                .layer(DefaultBodyLimit::max(MAIL_SEND_BODY_LIMIT_BYTES)),
         )
         .route(
             "/mail/messages/{id}",

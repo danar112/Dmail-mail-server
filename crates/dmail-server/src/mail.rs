@@ -98,6 +98,23 @@ pub(crate) struct ChangeMailPasswordRequest {
     new_password: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateMailPreferencesRequest {
+    theme: Option<String>,
+    language: Option<String>,
+    timezone: Option<String>,
+    signature: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MailPreferencesResponse {
+    theme: String,
+    language: String,
+    timezone: Option<String>,
+    signature: Option<String>,
+    updated_at: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct MessageResponse {
     message: String,
@@ -672,6 +689,163 @@ pub(crate) async fn change_password(
     .into_response();
     clear_session_cookies(&mut response, &state);
     Ok(response)
+}
+
+pub(crate) async fn get_preferences(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+) -> Result<Json<MailPreferencesResponse>, ApiError> {
+    Ok(Json(
+        load_preferences(&state.db, &mailbox.account_id).await?,
+    ))
+}
+
+pub(crate) async fn update_preferences(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateMailPreferencesRequest>, JsonRejection>,
+) -> Result<Json<MailPreferencesResponse>, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    if payload.theme.is_none()
+        && payload.language.is_none()
+        && payload.timezone.is_none()
+        && payload.signature.is_none()
+    {
+        return Err(ApiError::bad_request(
+            "Choose at least one preference to update.",
+        ));
+    }
+    let current = load_preferences(&state.db, &mailbox.account_id).await?;
+    let theme = match payload.theme {
+        Some(theme) => match theme.as_str() {
+            "system" | "light" | "dark" => theme,
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Theme must be system, light, or dark.",
+                ));
+            }
+        },
+        None => current.theme,
+    };
+    let language = match payload.language {
+        Some(language) => {
+            if language != "en" {
+                return Err(ApiError::bad_request(
+                    "Only English (en) is available in this release.",
+                ));
+            }
+            language
+        }
+        None => current.language,
+    };
+    let timezone = match payload.timezone {
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() {
+                None
+            } else {
+                if value.chars().count() > 64
+                    || !value.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-' | b'/')
+                    })
+                {
+                    return Err(ApiError::bad_request(
+                        "Timezone must be an IANA name such as Europe/Jakarta.",
+                    ));
+                }
+                Some(value.to_owned())
+            }
+        }
+        None => current.timezone,
+    };
+    let signature = match payload.signature {
+        Some(value) => {
+            if value.chars().count() > 2000 {
+                return Err(ApiError::bad_request(
+                    "Signature must be at most 2000 characters.",
+                ));
+            }
+            if value.chars().any(|character| {
+                character.is_control()
+                    && character != '\n'
+                    && character != '\r'
+                    && character != '\t'
+            }) {
+                return Err(ApiError::bad_request(
+                    "Signature contains unsupported control characters.",
+                ));
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => current.signature,
+    };
+
+    sqlx::query(
+        "INSERT INTO mailbox_preferences (account_id, theme, language, timezone, signature)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(account_id) DO UPDATE SET
+             theme = excluded.theme,
+             language = excluded.language,
+             timezone = excluded.timezone,
+             signature = excluded.signature,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+    )
+    .bind(&mailbox.account_id)
+    .bind(&theme)
+    .bind(&language)
+    .bind(&timezone)
+    .bind(&signature)
+    .execute(&state.db)
+    .await?;
+    audit_mail(
+        &state,
+        "mailbox",
+        "mail.preferences_updated",
+        &mailbox.account_id,
+        "success",
+        None,
+    )
+    .await?;
+    Ok(Json(
+        load_preferences(&state.db, &mailbox.account_id).await?,
+    ))
+}
+
+async fn load_preferences(
+    db: &SqlitePool,
+    account_id: &str,
+) -> Result<MailPreferencesResponse, ApiError> {
+    let row = sqlx::query(
+        "SELECT theme, language, timezone, signature, updated_at
+         FROM mailbox_preferences WHERE account_id = ?",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        Some(row) => MailPreferencesResponse {
+            theme: row.try_get("theme")?,
+            language: row.try_get("language")?,
+            timezone: row.try_get("timezone")?,
+            signature: row.try_get("signature")?,
+            updated_at: row.try_get("updated_at")?,
+        },
+        None => MailPreferencesResponse {
+            theme: "system".to_owned(),
+            language: "en".to_owned(),
+            timezone: None,
+            signature: None,
+            updated_at: None,
+        },
+    })
 }
 
 pub(crate) async fn totp_setup(

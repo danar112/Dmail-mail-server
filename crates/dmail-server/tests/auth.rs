@@ -3432,6 +3432,78 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     assert_eq!(account.json["max_disk_quota"], 512_u64 * 1024 * 1024);
     assert_eq!(account.json["totp_enabled"], false);
 
+    let preferences = app
+        .send(Method::GET, "/api/v1/mail/preferences", None, &[])
+        .await;
+    assert_eq!(preferences.status, StatusCode::OK);
+    assert_eq!(preferences.json["theme"], "system");
+    assert_eq!(preferences.json["language"], "en");
+    assert_eq!(preferences.json["timezone"], Value::Null);
+    assert_eq!(preferences.json["signature"], Value::Null);
+    let bad_theme = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/preferences",
+            Some(json!({ "theme": "neon" })),
+        )
+        .await;
+    assert_eq!(bad_theme.status, StatusCode::BAD_REQUEST);
+    let bad_timezone = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/preferences",
+            Some(json!({ "timezone": "Bad Zone!" })),
+        )
+        .await;
+    assert_eq!(bad_timezone.status, StatusCode::BAD_REQUEST);
+    let long_signature = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/preferences",
+            Some(json!({ "signature": "x".repeat(2001) })),
+        )
+        .await;
+    assert_eq!(long_signature.status, StatusCode::BAD_REQUEST);
+    let empty_preferences = app
+        .send_mail_csrf(Method::PATCH, "/api/v1/mail/preferences", Some(json!({})))
+        .await;
+    assert_eq!(empty_preferences.status, StatusCode::BAD_REQUEST);
+    let preferences_without_csrf = app
+        .send(
+            Method::PATCH,
+            "/api/v1/mail/preferences",
+            Some(json!({ "theme": "dark" })),
+            &[],
+        )
+        .await;
+    assert_eq!(preferences_without_csrf.status, StatusCode::FORBIDDEN);
+    let saved_preferences = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/preferences",
+            Some(json!({
+                "theme": "dark",
+                "language": "en",
+                "timezone": "Asia/Jakarta",
+                "signature": "—\nAlice"
+            })),
+        )
+        .await;
+    assert_eq!(
+        saved_preferences.status,
+        StatusCode::OK,
+        "{:?}",
+        saved_preferences.json
+    );
+    assert_eq!(saved_preferences.json["theme"], "dark");
+    assert_eq!(saved_preferences.json["timezone"], "Asia/Jakarta");
+    assert_eq!(saved_preferences.json["signature"], "—\nAlice");
+    let preferences = app
+        .send(Method::GET, "/api/v1/mail/preferences", None, &[])
+        .await;
+    assert_eq!(preferences.json["theme"], "dark");
+    assert_eq!(preferences.json["timezone"], "Asia/Jakarta");
+
     let missing_csrf = app
         .send(
             Method::POST,
@@ -3808,6 +3880,7 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     for expected in [
         "mail.login_succeeded",
         "mail.account_updated",
+        "mail.preferences_updated",
         "mail.app_password_created",
         "mail.app_password_revoked",
         "mail.totp_enabled",
@@ -3861,6 +3934,7 @@ async fn mailbox_login_is_rate_limited() {
 
 #[tokio::test]
 async fn webmail_lists_reads_sends_and_manages_messages() {
+    use base64::Engine as _;
     let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
     let mut app = TestApp::with_stalwart(&stalwart_url).await;
     app.setup_admin().await;
@@ -4142,6 +4216,44 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
         )
         .await;
     assert_eq!(no_recipients.status, StatusCode::BAD_REQUEST);
+    let invalid_attachment = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "to": "alice@example.com",
+                "text_body": "Hello",
+                "attachments": [{
+                    "name": "bad.txt",
+                    "content_type": "text/plain",
+                    "data_base64": "!!!not-base64"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(invalid_attachment.status, StatusCode::BAD_REQUEST);
+    let big_attachment = base64::engine::general_purpose::STANDARD.encode([b'a'; 20_000]);
+    let big_attachment_send = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "to": "alice@example.com",
+                "text_body": "Hello",
+                "attachments": [{
+                    "name": "big.txt",
+                    "content_type": "text/plain",
+                    "data_base64": big_attachment
+                }]
+            })),
+        )
+        .await;
+    assert_ne!(
+        big_attachment_send.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "mail send route must allow attachment-sized JSON bodies"
+    );
+    assert_eq!(big_attachment_send.status, StatusCode::BAD_GATEWAY);
 
     let sent = app
         .send_mail_csrf(

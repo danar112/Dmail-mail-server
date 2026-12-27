@@ -1505,6 +1505,46 @@ impl UserJmap {
         Ok(payload)
     }
 
+    /// Upload a raw MIME message blob for the mailbox user.
+    pub async fn upload_blob(
+        &self,
+        account_id: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+    ) -> Result<String, StalwartError> {
+        let url = format!(
+            "{}/jmap/upload/{}/",
+            self.base_url,
+            urlencoding::encode(account_id)
+        );
+        let response = self
+            .http
+            .post(url)
+            .basic_auth(&self.email, Some(&self.app_password))
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|error| StalwartError::Transport(error.to_string()))?;
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(StalwartError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(StalwartError::Http(status.as_u16()));
+        }
+        let value: Value = response.json().await.map_err(|_| {
+            StalwartError::InvalidResponse("upload response is not JSON".to_owned())
+        })?;
+        value
+            .get("blobId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse("upload response has no blobId".to_owned())
+            })
+    }
+
     /// Download an attachment blob for the mailbox user.
     pub async fn download_blob(
         &self,
