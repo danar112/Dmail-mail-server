@@ -1,17 +1,20 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json as AxumJson, Router,
-    body::Body,
-    extract::State as AxumState,
+    body::{Body, Bytes},
+    extract::{OriginalUri, State as AxumState},
     http::{HeaderMap, Method, Request, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use dmail_server::{
-    AppState, MasterKey, app, connect_in_memory_database, doctor::DoctorSettings,
+    AppState, MasterKey, app, connect_database, connect_in_memory_database, doctor::DoctorSettings,
     stalwart::StalwartClient, totp,
 };
 use http_body_util::BodyExt;
@@ -52,6 +55,25 @@ impl TestApp {
         let client = StalwartClient::new(base_url, "stalwart-test-token")
             .expect("Stalwart client should build");
         Self::build_with_settings(Some(client), settings).await
+    }
+
+    async fn with_stalwart_and_backups(base_url: &str, backup_dir: &Path) -> Self {
+        let client = StalwartClient::new(base_url, "stalwart-test-token")
+            .expect("Stalwart client should build");
+        // Snapshot tests use a file-backed database because SQLite's in-memory
+        // VFS does not create external files for VACUUM INTO.
+        let db = connect_database(&backup_dir.join("dmail.db"))
+            .await
+            .expect("file database should initialize");
+        let master_key = MasterKey::from_hex(MASTER_KEY_HEX).expect("test master key should parse");
+        let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true)
+            .with_stalwart(Some(client))
+            .with_backup_paths(backup_dir.to_path_buf(), backup_dir.join("stalwart"));
+        Self {
+            router: app(state, None),
+            db,
+            cookies: HashMap::new(),
+        }
     }
 
     async fn build(stalwart: Option<StalwartClient>) -> Self {
@@ -868,6 +890,17 @@ async fn audit_logs_are_paginated_and_limits_are_clamped() {
     assert_eq!(invalid.json["code"], "validation_error");
 }
 
+fn temp_test_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let path =
+        std::env::temp_dir().join(format!("dmail-test-{label}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&path).expect("temp test dir should create");
+    path
+}
+
 #[derive(Clone, Default)]
 struct FakeStalwart {
     domains: Arc<Mutex<Vec<Value>>>,
@@ -889,6 +922,10 @@ struct FakeStalwart {
     lookup_keys: Arc<Mutex<Vec<Value>>>,
     reload_count: Arc<std::sync::atomic::AtomicUsize>,
     lookup_reload_count: Arc<std::sync::atomic::AtomicUsize>,
+    data_retention: Arc<Mutex<Value>>,
+    backup_tasks: Arc<Mutex<HashMap<String, Value>>>,
+    backup_counter: Arc<std::sync::atomic::AtomicUsize>,
+    backup_fail_reason: Arc<Mutex<Option<String>>>,
 }
 
 fn fake_basic_matches(headers: &HeaderMap, state: &FakeStalwart) -> bool {
@@ -1597,6 +1634,218 @@ async fn fake_jmap(
                 }
             }
             json!({ "created": created, "notCreated": not_created })
+        }
+        "x:DataRetention/get" => {
+            let mut retention = state
+                .data_retention
+                .lock()
+                .expect("fake data retention lock");
+            if retention.is_null() {
+                *retention = json!({
+                    "id": "singleton",
+                    "backupTarget": { "@type": "Disabled" },
+                    "backupCompression": "zstd",
+                    "backupVerify": "size"
+                });
+            }
+            json!({ "accountId": "b", "list": [retention.clone()], "notFound": [] })
+        }
+        "x:DataRetention/set" => {
+            let mut retention = state
+                .data_retention
+                .lock()
+                .expect("fake data retention lock");
+            if retention.is_null() {
+                *retention = json!({
+                    "id": "singleton",
+                    "backupTarget": { "@type": "Disabled" },
+                    "backupCompression": "zstd",
+                    "backupVerify": "size"
+                });
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object() {
+                for (key, value) in patch {
+                    retention[key] = value.clone();
+                }
+            }
+            json!({ "accountId": "b", "updated": { "singleton": null } })
+        }
+        "x:Task/set" => {
+            let mut created = serde_json::Map::new();
+            let mut not_created = serde_json::Map::new();
+            let mut destroyed = Vec::new();
+            let mut not_destroyed = serde_json::Map::new();
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                for (key, value) in create {
+                    if value.get("@type").and_then(Value::as_str) != Some("StoreMaintenance")
+                        || value.get("maintenanceType").and_then(Value::as_str) != Some("backup")
+                    {
+                        not_created.insert(
+                            key.clone(),
+                            json!({ "type": "invalidPatch", "description": "Unsupported fake task." }),
+                        );
+                        continue;
+                    }
+                    let counter = state
+                        .backup_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    let task_id = format!("task{counter}");
+                    let forced_failure = state
+                        .backup_fail_reason
+                        .lock()
+                        .expect("fake backup failure lock")
+                        .clone();
+                    let target = {
+                        let retention = state
+                            .data_retention
+                            .lock()
+                            .expect("fake data retention lock");
+                        retention["backupTarget"].clone()
+                    };
+                    let failure_reason = if let Some(reason) = forced_failure {
+                        Some(reason)
+                    } else {
+                        match target.get("@type").and_then(Value::as_str) {
+                            Some("FileSystem") => {
+                                let path = target
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let backup_name = format!("backup-fake-{counter:06}");
+                                let dir = PathBuf::from(path).join(&backup_name);
+                                let result = std::fs::create_dir_all(dir.join("data"))
+                                    .and_then(|()| {
+                                        std::fs::write(
+                                            dir.join("manifest.json"),
+                                            format!("{{\"name\":\"{backup_name}\"}}"),
+                                        )
+                                    })
+                                    .and_then(|()| {
+                                        std::fs::write(dir.join("data/chunk.bin"), [7_u8; 32])
+                                    });
+                                match result {
+                                    Ok(()) => None,
+                                    Err(error) => {
+                                        Some(format!("fake local backup failed: {error}"))
+                                    }
+                                }
+                            }
+                            Some("S3") => {
+                                let endpoint = target
+                                    .get("region")
+                                    .and_then(|region| region.get("url"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .trim_end_matches('/')
+                                    .to_owned();
+                                let bucket = target
+                                    .get("bucket")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let prefix = target
+                                    .get("keyPrefix")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                let backup_name = format!("backup-fake-{counter:06}");
+                                let manifest_url = format!(
+                                    "{endpoint}/{bucket}/{prefix}{backup_name}/manifest.json"
+                                );
+                                let chunk_url = format!(
+                                    "{endpoint}/{bucket}/{prefix}{backup_name}/data/chunk.bin"
+                                );
+                                let client = reqwest::Client::new();
+                                let upload = async {
+                                    let manifest = client
+                                        .put(&manifest_url)
+                                        .header("Authorization", "AWS4-HMAC-SHA256 fake-stalwart")
+                                        .header("x-amz-date", "20261228T050000Z")
+                                        .header("x-amz-content-sha256", "fake")
+                                        .body(format!("{{\"name\":\"{backup_name}\"}}"))
+                                        .send()
+                                        .await
+                                        .map_err(|error| error.to_string())?;
+                                    if !manifest.status().is_success() {
+                                        return Err(format!("manifest HTTP {}", manifest.status()));
+                                    }
+                                    let chunk = client
+                                        .put(&chunk_url)
+                                        .header("Authorization", "AWS4-HMAC-SHA256 fake-stalwart")
+                                        .header("x-amz-date", "20261228T050000Z")
+                                        .header("x-amz-content-sha256", "fake")
+                                        .body(vec![9_u8; 32])
+                                        .send()
+                                        .await
+                                        .map_err(|error| error.to_string())?;
+                                    if !chunk.status().is_success() {
+                                        return Err(format!("chunk HTTP {}", chunk.status()));
+                                    }
+                                    Ok::<(), String>(())
+                                }
+                                .await;
+                                upload.err()
+                            }
+                            _ => Some("Backups are disabled".to_owned()),
+                        }
+                    };
+                    if let Some(reason) = failure_reason {
+                        state
+                            .backup_tasks
+                            .lock()
+                            .expect("fake backup tasks lock")
+                            .insert(
+                                task_id.clone(),
+                                json!({
+                                    "id": task_id,
+                                    "maintenanceType": "backup",
+                                    "@type": "StoreMaintenance",
+                                    "status": {
+                                        "@type": "Failed",
+                                        "failedAt": "2026-12-28T05:00:00Z",
+                                        "failedAttemptNumber": 1,
+                                        "failureReason": reason
+                                    }
+                                }),
+                            );
+                    }
+                    created.insert(key.clone(), json!({ "id": task_id }));
+                }
+            }
+            if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut tasks = state.backup_tasks.lock().expect("fake backup tasks lock");
+                for id in destroy {
+                    let Some(id) = id.as_str() else {
+                        continue;
+                    };
+                    if tasks.remove(id).is_some() {
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(id.to_owned(), json!({ "type": "notFound" }));
+                    }
+                }
+            }
+            json!({
+                "accountId": "b",
+                "created": created,
+                "notCreated": not_created,
+                "destroyed": destroyed,
+                "notDestroyed": not_destroyed
+            })
+        }
+        "x:Task/get" => {
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let tasks = state.backup_tasks.lock().expect("fake backup tasks lock");
+            let mut list = Vec::new();
+            let mut not_found = Vec::new();
+            for id in ids {
+                let id_text = id.as_str().unwrap_or_default();
+                if let Some(task) = tasks.get(id_text) {
+                    list.push(task.clone());
+                } else {
+                    not_found.push(id);
+                }
+            }
+            json!({ "accountId": "b", "list": list, "notFound": not_found })
         }
         "x:SpamSettings/get" => {
             let settings = state.spam_settings.lock().expect("fake spam settings lock");
@@ -2315,6 +2564,166 @@ async fn spawn_fake_stalwart_with_state() -> (String, FakeStalwart) {
 
 async fn spawn_fake_stalwart() -> String {
     spawn_fake_stalwart_with_state().await.0
+}
+
+#[derive(Clone, Default)]
+struct FakeS3 {
+    objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+    auth_headers: Arc<Mutex<Vec<String>>>,
+}
+
+fn parse_query_value(query: &str, wanted: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == wanted {
+            return Some(
+                urlencoding::decode(value)
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|_| value.to_owned()),
+            );
+        }
+    }
+    None
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+async fn fake_s3_handler(
+    AxumState(state): AxumState<FakeS3>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let has_amz_headers =
+        headers.contains_key("x-amz-date") && headers.contains_key("x-amz-content-sha256");
+    state
+        .requests
+        .lock()
+        .expect("fake S3 requests lock")
+        .push(format!("{method} {}", uri.path()));
+    if !authorization.starts_with("AWS4-HMAC-SHA256") || !has_amz_headers {
+        return (
+            StatusCode::FORBIDDEN,
+            [("content-type", "application/xml")],
+            "<Error><Code>AccessDenied</Code><Message>Signature required</Message></Error>",
+        )
+            .into_response();
+    }
+    state
+        .auth_headers
+        .lock()
+        .expect("fake S3 auth lock")
+        .push(authorization);
+
+    let path = uri.path().trim_start_matches('/');
+    let (bucket, raw_key) = path.split_once('/').unwrap_or((path, ""));
+    let key = urlencoding::decode(raw_key)
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|_| raw_key.to_owned());
+    let query = uri.query().unwrap_or_default();
+
+    match method {
+        Method::GET if key.is_empty() => {
+            let prefix = parse_query_value(query, "prefix").unwrap_or_default();
+            let delimiter = parse_query_value(query, "delimiter");
+            let objects = state.objects.lock().expect("fake S3 objects lock");
+            let bucket_prefix = format!("{bucket}/");
+            let mut keys: Vec<&str> = objects
+                .keys()
+                .filter_map(|full_key| full_key.strip_prefix(&bucket_prefix))
+                .filter(|key| key.starts_with(&prefix))
+                .collect();
+            keys.sort();
+            let mut leftovers = HashSet::new();
+            let mut contents = Vec::new();
+            for key in keys {
+                if let Some(delimiter) = delimiter.as_deref() {
+                    let remainder = &key[prefix.len()..];
+                    if let Some(index) = remainder.find(delimiter) {
+                        let boundary = prefix.len() + index + delimiter.len();
+                        leftovers.insert(key[..boundary].to_owned());
+                        continue;
+                    }
+                }
+                contents.push(key.to_owned());
+            }
+            let mut xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>",
+                xml_escape(bucket),
+                xml_escape(&prefix),
+                contents.len()
+            );
+            for key in contents {
+                let full_key = format!("{bucket}/{key}");
+                let size = objects.get(&full_key).map_or(0, Vec::len);
+                xml.push_str(&format!(
+                    "<Contents><Key>{}</Key><Size>{size}</Size></Contents>",
+                    xml_escape(&key)
+                ));
+            }
+            let mut prefixes: Vec<String> = leftovers.into_iter().collect();
+            prefixes.sort();
+            for prefix in prefixes {
+                xml.push_str(&format!(
+                    "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                    xml_escape(&prefix)
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
+        }
+        Method::PUT if !key.is_empty() => {
+            state
+                .objects
+                .lock()
+                .expect("fake S3 objects lock")
+                .insert(format!("{bucket}/{key}"), body.to_vec());
+            (StatusCode::OK, [("etag", "\"fake\"")], "").into_response()
+        }
+        Method::DELETE if !key.is_empty() => {
+            state
+                .objects
+                .lock()
+                .expect("fake S3 objects lock")
+                .remove(&format!("{bucket}/{key}"));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            [("content-type", "application/xml")],
+            "<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>",
+        )
+            .into_response(),
+    }
+}
+
+async fn spawn_fake_s3() -> (String, FakeS3) {
+    let fake = FakeS3::default();
+    let router = Router::new()
+        .fallback(fake_s3_handler)
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake S3 should bind");
+    let address = listener.local_addr().expect("fake S3 address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://{address}"), fake)
 }
 
 #[tokio::test]
@@ -6810,4 +7219,542 @@ async fn mailbox_filters_and_vacation_manage_sieve_script_and_vacation_response(
             "missing audit action {expected}"
         );
     }
+}
+
+async fn wait_for_backup_run(app: &mut TestApp, run_id: i64) -> Value {
+    for _ in 0..100 {
+        let response = app
+            .send(Method::GET, "/api/v1/admin/backups", None, &[])
+            .await;
+        assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
+        if let Some(run) = response.json["runs"]
+            .as_array()
+            .and_then(|runs| runs.iter().find(|run| run["id"] == run_id))
+            && run["status"] != "running"
+        {
+            return run.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("backup run {run_id} did not finish in time");
+}
+
+#[tokio::test]
+async fn backup_local_run_snapshots_sqlite_prunes_retention_and_handles_failures() {
+    let (stalwart_url, fake_stalwart) = spawn_fake_stalwart_with_state().await;
+    let backup_root = temp_test_dir("backup-local");
+    let mut app = TestApp::with_stalwart_and_backups(&stalwart_url, &backup_root).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let initial = app
+        .send(Method::GET, "/api/v1/admin/backups", None, &[])
+        .await;
+    assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
+    assert_eq!(initial.json["settings"]["enabled"], true);
+    assert_eq!(initial.json["settings"]["target"], "local");
+    assert_eq!(initial.json["settings"]["schedule_hours"], 6);
+    assert_eq!(initial.json["settings"]["retention_count"], 28);
+    assert_eq!(initial.json["settings"]["s3_secret_key_set"], false);
+    assert_eq!(initial.json["runs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(initial.json["running"], false);
+    assert!(initial.json["next_run_at"].is_string());
+
+    for (field, value) in [
+        ("schedule_hours", json!(0)),
+        ("schedule_hours", json!(169)),
+        ("retention_count", json!(0)),
+        ("retention_count", json!(366)),
+    ] {
+        let mut payload = json!({
+            "enabled": true,
+            "target": "local",
+            "schedule_hours": 6,
+            "retention_count": 1
+        });
+        payload[field] = value;
+        let invalid = app
+            .send_csrf(Method::PUT, "/api/v1/admin/backups", Some(payload))
+            .await;
+        assert_eq!(
+            invalid.status,
+            StatusCode::BAD_REQUEST,
+            "{field}: {:?}",
+            invalid.json
+        );
+    }
+    let no_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "local",
+                "schedule_hours": 6,
+                "retention_count": 1
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "local",
+                "schedule_hours": 6,
+                "retention_count": 1
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["settings"]["schedule_hours"], 6);
+    assert_eq!(saved.json["settings"]["retention_count"], 1);
+
+    let started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{:?}", started.json);
+    let first_run_id = started.json["id"].as_i64().expect("run id");
+    assert_eq!(started.json["status"], "running");
+    let first_run = wait_for_backup_run(&mut app, first_run_id).await;
+    assert_eq!(first_run["status"], "success", "{first_run}");
+    assert_eq!(first_run["target"], "local");
+    assert_eq!(first_run["trigger"], "manual");
+    let first_stalwart = first_run["stalwart_backup_name"]
+        .as_str()
+        .expect("stalwart backup name")
+        .to_owned();
+    assert!(first_stalwart.starts_with("backup-fake-"));
+    let first_snapshot = first_run["sqlite_backup_name"]
+        .as_str()
+        .expect("sqlite snapshot name")
+        .to_owned();
+    assert!(first_run["stalwart_size_bytes"].as_i64().unwrap_or(0) > 0);
+    assert!(first_run["sqlite_size_bytes"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(first_run["artifact_pruned"], false);
+    let stalwart_dir = backup_root.join("stalwart").join(&first_stalwart);
+    assert!(stalwart_dir.join("manifest.json").exists());
+    let snapshot_path = backup_root.join("dmail").join(&first_snapshot);
+    let snapshot_bytes = std::fs::read(&snapshot_path).expect("snapshot should exist");
+    assert!(snapshot_bytes.starts_with(b"SQLite format 3\0"));
+    let snapshot_options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&snapshot_path)
+        .read_only(true);
+    let snapshot_db = SqlitePool::connect_with(snapshot_options)
+        .await
+        .expect("snapshot should open");
+    let snapshot_run_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM backup_runs WHERE id = ?")
+            .bind(first_run_id)
+            .fetch_one(&snapshot_db)
+            .await
+            .unwrap();
+    assert_eq!(
+        snapshot_run_rows, 0,
+        "snapshot must not include its own in-progress run row"
+    );
+    let snapshot_admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+        .fetch_one(&snapshot_db)
+        .await
+        .unwrap();
+    assert_eq!(snapshot_admins, 1);
+    snapshot_db.close().await;
+    {
+        let retention = fake_stalwart.data_retention.lock().expect("retention lock");
+        assert_eq!(retention["backupTarget"]["@type"], "Disabled");
+    }
+
+    let second_started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(
+        second_started.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        second_started.json
+    );
+    let second_run_id = second_started.json["id"].as_i64().expect("run id");
+    let second_run = wait_for_backup_run(&mut app, second_run_id).await;
+    assert_eq!(second_run["status"], "success", "{second_run}");
+    let second_snapshot = second_run["sqlite_backup_name"]
+        .as_str()
+        .expect("second snapshot name")
+        .to_owned();
+    assert!(backup_root.join("dmail").join(&second_snapshot).exists());
+    assert!(!snapshot_path.exists(), "old snapshot should be pruned");
+    assert!(
+        !stalwart_dir.exists(),
+        "old local Stalwart backup should be pruned"
+    );
+    let dashboard = app
+        .send(Method::GET, "/api/v1/admin/backups", None, &[])
+        .await;
+    let first_after_prune = dashboard.json["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == first_run_id)
+        .cloned()
+        .expect("first run remains in history");
+    assert_eq!(first_after_prune["artifact_pruned"], true);
+
+    *fake_stalwart
+        .backup_fail_reason
+        .lock()
+        .expect("failure lock") = Some("simulated local backup failure".to_owned());
+    let failed_started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(
+        failed_started.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        failed_started.json
+    );
+    let failed_run_id = failed_started.json["id"].as_i64().expect("run id");
+    let failed_run = wait_for_backup_run(&mut app, failed_run_id).await;
+    assert_eq!(failed_run["status"], "failed", "{failed_run}");
+    let error = failed_run["error"].as_str().unwrap_or_default();
+    assert!(error.contains("simulated local backup failure"), "{error}");
+    assert!(failed_run["stalwart_backup_name"].is_null());
+    let snapshots: Vec<_> = std::fs::read_dir(backup_root.join("dmail"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(snapshots.len(), 1, "failed run should not leave a snapshot");
+    {
+        let retention = fake_stalwart.data_retention.lock().expect("retention lock");
+        assert_eq!(retention["backupTarget"]["@type"], "Disabled");
+    }
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"backup.settings_updated"));
+    assert!(actions.contains(&"backup.completed"));
+    assert!(actions.contains(&"backup.failed"));
+
+    let created_admin = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Backup Operator",
+                "email": "backup-operator@example.com",
+                "password": "another correct horse battery",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(
+        created_admin.status,
+        StatusCode::CREATED,
+        "{:?}",
+        created_admin.json
+    );
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let login = app
+        .login_as(
+            "backup-operator@example.com",
+            "another correct horse battery",
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    complete_totp_enrollment(&mut app).await;
+    let forbidden_get = app
+        .send(Method::GET, "/api/v1/admin/backups", None, &[])
+        .await;
+    assert_eq!(forbidden_get.status, StatusCode::FORBIDDEN);
+    let forbidden_put = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "local",
+                "schedule_hours": 6,
+                "retention_count": 1
+            })),
+        )
+        .await;
+    assert_eq!(forbidden_put.status, StatusCode::FORBIDDEN);
+    let forbidden_run = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(forbidden_run.status, StatusCode::FORBIDDEN);
+    let forbidden_test = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/test", Some(json!({})))
+        .await;
+    assert_eq!(forbidden_test.status, StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_dir_all(&backup_root);
+}
+
+#[tokio::test]
+async fn backup_s3_settings_test_connection_run_and_prune_artifacts() {
+    let (stalwart_url, fake_stalwart) = spawn_fake_stalwart_with_state().await;
+    let (s3_endpoint, fake_s3) = spawn_fake_s3().await;
+    let backup_root = temp_test_dir("backup-s3");
+    let mut app = TestApp::with_stalwart_and_backups(&stalwart_url, &backup_root).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let invalid_bucket = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "s3",
+                "schedule_hours": 6,
+                "retention_count": 2,
+                "s3_endpoint": s3_endpoint,
+                "s3_region": "us-east-1",
+                "s3_bucket": "Bad_Bucket",
+                "s3_prefix": "team/mail",
+                "s3_access_key": "test-access",
+                "s3_secret_key": "super-secret-s3-key"
+            })),
+        )
+        .await;
+    assert_eq!(invalid_bucket.status, StatusCode::BAD_REQUEST);
+    let invalid_prefix = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "s3",
+                "schedule_hours": 6,
+                "retention_count": 2,
+                "s3_endpoint": s3_endpoint,
+                "s3_region": "us-east-1",
+                "s3_bucket": "dmail-test",
+                "s3_prefix": "../escape",
+                "s3_access_key": "test-access",
+                "s3_secret_key": "super-secret-s3-key"
+            })),
+        )
+        .await;
+    assert_eq!(invalid_prefix.status, StatusCode::BAD_REQUEST);
+
+    let payload = json!({
+        "enabled": true,
+        "target": "s3",
+        "schedule_hours": 6,
+        "retention_count": 2,
+        "s3_endpoint": s3_endpoint,
+        "s3_region": "us-east-1",
+        "s3_bucket": "dmail-test",
+        "s3_prefix": "team/mail",
+        "s3_access_key": "test-access",
+        "s3_secret_key": "super-secret-s3-key"
+    });
+    let saved = app
+        .send_csrf(Method::PUT, "/api/v1/admin/backups", Some(payload.clone()))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["settings"]["target"], "s3");
+    assert_eq!(saved.json["settings"]["s3_bucket"], "dmail-test");
+    assert_eq!(saved.json["settings"]["s3_prefix"], "team/mail/");
+    assert_eq!(saved.json["settings"]["s3_secret_key_set"], true);
+    assert!(!saved.json.to_string().contains("super-secret-s3-key"));
+    let encrypted: Option<String> =
+        sqlx::query_scalar("SELECT s3_secret_key_encrypted FROM backup_settings WHERE id = 1")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    let encrypted = encrypted.expect("secret should be stored encrypted");
+    assert!(encrypted.starts_with("v1:"));
+    assert!(!encrypted.contains("super-secret-s3-key"));
+    let fetched = app
+        .send(Method::GET, "/api/v1/admin/backups", None, &[])
+        .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert!(!fetched.json.to_string().contains("super-secret-s3-key"));
+    assert!(!fetched.json.to_string().contains(&encrypted));
+
+    let test_ok = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/backups/test",
+            Some(json!({
+                "s3_endpoint": s3_endpoint,
+                "s3_region": "us-east-1",
+                "s3_bucket": "dmail-test",
+                "s3_access_key": "test-access"
+            })),
+        )
+        .await;
+    assert_eq!(test_ok.status, StatusCode::OK, "{:?}", test_ok.json);
+    assert_eq!(test_ok.json["ok"], true, "{:?}", test_ok.json);
+    assert!(
+        test_ok.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dmail-test")
+    );
+    {
+        let auths = fake_s3.auth_headers.lock().expect("auth headers lock");
+        assert!(!auths.is_empty());
+        assert!(
+            auths
+                .iter()
+                .all(|auth| auth.starts_with("AWS4-HMAC-SHA256 Credential=test-access/"))
+        );
+    }
+    let test_failed = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/backups/test",
+            Some(json!({
+                "s3_endpoint": "http://127.0.0.1:1",
+                "s3_region": "us-east-1",
+                "s3_bucket": "dmail-test",
+                "s3_access_key": "test-access",
+                "s3_secret_key": "super-secret-s3-key"
+            })),
+        )
+        .await;
+    assert_eq!(test_failed.status, StatusCode::OK, "{:?}", test_failed.json);
+    assert_eq!(test_failed.json["ok"], false);
+    assert!(
+        test_failed.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("failed")
+    );
+
+    let started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{:?}", started.json);
+    let first_run_id = started.json["id"].as_i64().expect("run id");
+    let first_run = wait_for_backup_run(&mut app, first_run_id).await;
+    assert_eq!(first_run["status"], "success", "{first_run}");
+    assert_eq!(first_run["target"], "s3");
+    let first_stalwart = first_run["stalwart_backup_name"]
+        .as_str()
+        .expect("stalwart name");
+    let first_snapshot_name = first_run["sqlite_backup_name"]
+        .as_str()
+        .expect("snapshot name");
+    assert!(first_run["stalwart_size_bytes"].as_i64().unwrap_or(0) > 0);
+    assert!(first_run["sqlite_size_bytes"].as_i64().unwrap_or(0) > 0);
+    let first_manifest = format!("dmail-test/team/mail/stalwart/{first_stalwart}/manifest.json");
+    let first_snapshot_key = format!("dmail-test/team/mail/dmail/{first_snapshot_name}");
+    {
+        let objects = fake_s3.objects.lock().expect("fake S3 objects lock");
+        assert!(
+            objects.contains_key(&first_manifest),
+            "{:?}",
+            objects.keys().collect::<Vec<_>>()
+        );
+        let snapshot = objects
+            .get(&first_snapshot_key)
+            .expect("snapshot should be uploaded");
+        assert!(snapshot.starts_with(b"SQLite format 3\0"));
+    }
+    let local_snapshots: Vec<_> = std::fs::read_dir(backup_root.join("dmail"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        local_snapshots.is_empty(),
+        "S3 snapshot should not remain locally"
+    );
+    {
+        let retention = fake_stalwart.data_retention.lock().expect("retention lock");
+        assert_eq!(retention["backupTarget"]["@type"], "Disabled");
+    }
+
+    let mut updated_payload = payload.clone();
+    updated_payload["retention_count"] = json!(1);
+    updated_payload["s3_secret_key"] = json!("");
+    let updated = app
+        .send_csrf(Method::PUT, "/api/v1/admin/backups", Some(updated_payload))
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    assert_eq!(updated.json["settings"]["retention_count"], 1);
+    assert_eq!(updated.json["settings"]["s3_secret_key_set"], true);
+
+    let second_started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(
+        second_started.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        second_started.json
+    );
+    let second_run_id = second_started.json["id"].as_i64().expect("run id");
+    let second_run = wait_for_backup_run(&mut app, second_run_id).await;
+    assert_eq!(second_run["status"], "success", "{second_run}");
+    let second_stalwart = second_run["stalwart_backup_name"]
+        .as_str()
+        .expect("stalwart name");
+    let second_snapshot_name = second_run["sqlite_backup_name"]
+        .as_str()
+        .expect("snapshot name");
+    {
+        let objects = fake_s3.objects.lock().expect("fake S3 objects lock");
+        let stale_keys: Vec<&String> = objects
+            .keys()
+            .filter(|key| key.contains(first_stalwart) || key.ends_with(first_snapshot_name))
+            .collect();
+        assert!(
+            stale_keys.is_empty(),
+            "old S3 artifacts should be pruned: {stale_keys:?}"
+        );
+        assert!(objects.contains_key(&format!(
+            "dmail-test/team/mail/stalwart/{second_stalwart}/manifest.json"
+        )));
+        assert!(objects.contains_key(&format!(
+            "dmail-test/team/mail/dmail/{second_snapshot_name}"
+        )));
+    }
+    let dashboard = app
+        .send(Method::GET, "/api/v1/admin/backups", None, &[])
+        .await;
+    let first_after_prune = dashboard.json["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == first_run_id)
+        .cloned()
+        .expect("first run in history");
+    assert_eq!(first_after_prune["artifact_pruned"], true);
+    let requests = fake_s3.requests.lock().expect("fake requests lock");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("DELETE "))
+    );
+    let auths = fake_s3.auth_headers.lock().expect("auth headers lock");
+    assert!(
+        auths
+            .iter()
+            .any(|auth| auth.starts_with("AWS4-HMAC-SHA256 Credential=test-access/"))
+    );
+    let stray_key = auths
+        .iter()
+        .find(|auth| auth.contains("super-secret-s3-key"));
+    assert!(stray_key.is_none());
+
+    let _ = std::fs::remove_dir_all(&backup_root);
 }

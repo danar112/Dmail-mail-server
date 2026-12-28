@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.4] - 2026-12-28
+
+### Added
+
+- Add superadmin-only backup APIs backed by new `backup_settings` and `backup_runs` migrations:
+  - `GET`/`PUT /api/v1/admin/backups` for backup settings, run history, running state, last success, and next scheduled run.
+  - `POST /api/v1/admin/backups/test` for an S3-compatible connection test using the edited form values or the stored encrypted secret.
+  - `POST /api/v1/admin/backups/run` to start an immediate manual run and return the queued run record.
+  - Audit actions `backup.settings_updated`, `backup.tested`, `backup.completed`, and `backup.failed`; S3 secret keys are encrypted with `DMAIL_MASTER_KEY` and never returned or written to logs/audit metadata.
+- Implement backup execution:
+  - Each run creates a consistent Dmail SQLite snapshot using `VACUUM INTO` with private permissions and trims the in-progress run row from the snapshot.
+  - Each run configures Stalwart's native `DataRetention` backup target temporarily, creates a `StoreMaintenance` `backup` task, polls status, handles `Retry`/`Stalled`/`Failed` reasons, destroys failed tasks, and always returns the target to `Disabled`.
+  - Local target uses the shared `dmail-backups` Docker volume (`/backups/stalwart` for Stalwart, `/backups/dmail` for Dmail snapshots); S3-compatible target uses custom region/endpoint, path-style addressing, bucket, and prefix (`<prefix>stalwart/`, `<prefix>dmail/`).
+  - Implement a minimal AWS Signature Version 4 S3 client for bucket connection tests, streaming SQLite snapshot uploads, object listing, single deletes, and concurrent prefix deletion.
+- Add a built-in backup scheduler (checks every 60 seconds, default enabled, every 6 hours, single-flight semaphore) with stale `running` runs marked failed after a restart, plus successful-run retention pruning (default 28) that removes older Stalwart folders/objects and Dmail snapshots across targets; failed runs clean up temporary snapshots.
+- Add `dmail backup restore-sqlite --from PATH [--database PATH] [--force]` CLI with SQLite integrity and Dmail-schema validation, stale WAL/SHM cleanup, atomic temp-file replacement, and overwrite protection.
+- Add a **Backup & restore** card in `/admin` for superadmins with destination selector, enabled toggle, schedule/retention controls, local-volume explanation, S3 endpoint/region/bucket/prefix/access/secret fields, save/test/backup-now actions, secret placeholders without re-display, live polling while runs execute, retention/pruned labels, and detailed run history.
+- Extend Compose and image permissions with the shared `dmail-backups` volume mounted at `/backups` in Stalwart and Dmail, a dedicated Stalwart group plus `umask 0002` so Dmail can clean old local Stalwart backups, and `DMAIL_BACKUP_DIR=/backups` in the Dmail image.
+- Document backup configuration, target layout, what is included/excluded, local and S3 restore runbooks, restore verification drills, and known encryption limitations in `docs/INSTALL.md`, `README.md`, and the landing page.
+- Add unit/integration coverage for S3 SigV4/path encoding/list XML parsing, backup settings validation and superadmin-only access, local Stalwart + SQLite runs with artifact pruning and failure cleanup, S3 settings/test/run/retention with encrypted secret checks, scheduler due/interrupted-run handling, SQLite snapshot creation/restore validation, and CLI restore flow; validate local and S3 backup UI/API flows, secret hiding, retention pruning, and restore of both Stalwart and Dmail data end-to-end against live Stalwart v1.3.2 in Docker and headless Chrome.
+
 ## [0.4.0-alpha.3] - 2026-12-28
 
 ### Added
@@ -269,7 +290,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.3...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.4...HEAD
+[0.4.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.4
 [0.4.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.3
 [0.4.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.2
 [0.4.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.1

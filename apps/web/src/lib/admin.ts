@@ -131,6 +131,72 @@ export type SecurityPolicy = {
 	updated_at: string | null;
 };
 
+export type BackupTarget = 'local' | 's3';
+
+export type BackupSettings = {
+	enabled: boolean;
+	target: BackupTarget;
+	schedule_hours: number;
+	retention_count: number;
+	s3_endpoint: string | null;
+	s3_region: string;
+	s3_bucket: string | null;
+	s3_prefix: string;
+	s3_access_key: string | null;
+	s3_secret_key_set: boolean;
+	updated_at: string | null;
+};
+
+export type BackupRun = {
+	id: number;
+	trigger: 'manual' | 'schedule';
+	target: BackupTarget;
+	status: 'running' | 'success' | 'failed';
+	started_at: string;
+	finished_at: string | null;
+	duration_ms: number | null;
+	stalwart_backup_name: string | null;
+	sqlite_backup_name: string | null;
+	stalwart_size_bytes: number | null;
+	sqlite_size_bytes: number | null;
+	error: string | null;
+	artifact_pruned: boolean;
+};
+
+export type BackupDashboard = {
+	settings: BackupSettings;
+	runs: BackupRun[];
+	running: boolean;
+	last_success_at: string | null;
+	next_run_at: string | null;
+};
+
+export type UpdateBackupInput = {
+	enabled: boolean;
+	target: BackupTarget;
+	schedule_hours: number;
+	retention_count: number;
+	s3_endpoint?: string;
+	s3_region?: string;
+	s3_bucket?: string;
+	s3_prefix?: string;
+	s3_access_key?: string;
+	s3_secret_key?: string;
+};
+
+export type BackupTestInput = {
+	s3_endpoint?: string;
+	s3_region?: string;
+	s3_bucket?: string;
+	s3_access_key?: string;
+	s3_secret_key?: string;
+};
+
+export type BackupTestResult = {
+	ok: boolean;
+	message: string;
+};
+
 export type AntispamSettings = {
 	enabled: boolean;
 	score_spam: number;
@@ -359,6 +425,30 @@ export function updateSecurityPolicy(
 	return apiRequest<SecurityPolicy>('/api/v1/admin/security', {
 		method: 'PUT',
 		body: input
+	});
+}
+
+export function fetchBackups(): Promise<BackupDashboard> {
+	return apiRequest<BackupDashboard>('/api/v1/admin/backups');
+}
+
+export function updateBackupSettings(input: UpdateBackupInput): Promise<BackupDashboard> {
+	return apiRequest<BackupDashboard>('/api/v1/admin/backups', {
+		method: 'PUT',
+		body: input
+	});
+}
+
+export function testBackupConnection(input: BackupTestInput): Promise<BackupTestResult> {
+	return apiRequest<BackupTestResult>('/api/v1/admin/backups/test', {
+		method: 'POST',
+		body: input
+	});
+}
+
+export function runBackupNow(): Promise<BackupRun> {
+	return apiRequest<BackupRun>('/api/v1/admin/backups/run', {
+		method: 'POST'
 	});
 }
 

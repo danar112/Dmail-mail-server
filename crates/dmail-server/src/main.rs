@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::new(pool.clone(), setup_token, master_key, cookie_secure)
         .with_stalwart(stalwart)
         .with_doctor_settings(dmail_server::doctor::DoctorSettings::from_env());
+    dmail_server::spawn_backup_scheduler(state.clone());
 
     let web_dir = std::env::var_os("DMAIL_WEB_DIR").map(PathBuf::from);
     if let Some(dir) = &web_dir {

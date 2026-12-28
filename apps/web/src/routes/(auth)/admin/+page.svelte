@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../../lib/api';
@@ -16,6 +16,7 @@
 		fetchAdmins,
 		fetchAntispam,
 		fetchAuditLogs,
+		fetchBackups,
 		fetchDoctor,
 		fetchDomains,
 		fetchLogs,
@@ -27,9 +28,12 @@
 		fetchSecurityPolicy,
 		deleteQueuedMessage,
 		retryQueuedMessage,
+		runBackupNow,
 		setDomainCatchAll,
+		testBackupConnection,
 		testOutbound,
 		updateAntispam,
+		updateBackupSettings,
 		updateMailbox,
 		updateMailingList,
 		updateOutbound,
@@ -37,6 +41,8 @@
 		type AdminListItem,
 		type AntispamSettings,
 		type AuditLogItem,
+		type BackupDashboard,
+		type BackupTestResult,
 		type DoctorCheck,
 		type DoctorReport,
 		type Domain,
@@ -130,6 +136,28 @@
 		minMailboxPasswordLength: '12'
 	});
 
+	let backup = $state<BackupDashboard | null>(null);
+	let backupError = $state('');
+	let backupFormError = $state('');
+	let backupFormSuccess = $state('');
+	let backupSaving = $state(false);
+	let backupTesting = $state(false);
+	let backupStartingRun = $state(false);
+	let backupRunError = $state('');
+	let backupTestResult = $state<BackupTestResult | null>(null);
+	let backupEnabled = $state(true);
+	let backupTarget = $state<'local' | 's3'>('local');
+	let backupScheduleHours = $state('6');
+	let backupRetentionCount = $state('28');
+	let backupS3Endpoint = $state('');
+	let backupS3Region = $state('us-east-1');
+	let backupS3Bucket = $state('');
+	let backupS3Prefix = $state('dmail/');
+	let backupS3AccessKey = $state('');
+	let backupS3SecretKey = $state('');
+	let backupS3SecretSet = $state(false);
+	let backupPollTimer: ReturnType<typeof setTimeout> | null = null;
+
 	let antispam = $state<AntispamSettings | null>(null);
 	let antispamError = $state('');
 	let antispamEnabled = $state(true);
@@ -195,6 +223,10 @@
 
 	onMount(() => {
 		void initialise();
+	});
+
+	onDestroy(() => {
+		if (backupPollTimer) clearTimeout(backupPollTimer);
 	});
 
 	function messageFor(error: unknown): string {
@@ -309,9 +341,18 @@
 						outbound = null;
 						outboundError = messageFor(error);
 					}
+					try {
+						applyBackupDashboard(await fetchBackups());
+						backupError = '';
+					} catch (error) {
+						backup = null;
+						backupError = messageFor(error);
+					}
 				} else {
 					outbound = null;
 					outboundError = '';
+					backup = null;
+					backupError = '';
 				}
 			} else {
 				domains = [];
@@ -329,6 +370,8 @@
 				antispamError = '';
 				outbound = null;
 				outboundError = '';
+				backup = null;
+				backupError = '';
 			}
 		} catch (error) {
 			actionError = messageFor(error);
@@ -823,6 +866,161 @@
 		}
 	}
 
+	function applyBackupDashboard(data: BackupDashboard) {
+		backup = data;
+		backupEnabled = data.settings.enabled;
+		backupTarget = data.settings.target;
+		backupScheduleHours = String(data.settings.schedule_hours);
+		backupRetentionCount = String(data.settings.retention_count);
+		backupS3Endpoint = data.settings.s3_endpoint ?? '';
+		backupS3Region = data.settings.s3_region;
+		backupS3Bucket = data.settings.s3_bucket ?? '';
+		backupS3Prefix = data.settings.s3_prefix;
+		backupS3AccessKey = data.settings.s3_access_key ?? '';
+		backupS3SecretKey = '';
+		backupS3SecretSet = data.settings.s3_secret_key_set;
+		if (data.running) {
+			scheduleBackupPoll();
+		} else if (backupPollTimer) {
+			clearTimeout(backupPollTimer);
+			backupPollTimer = null;
+		}
+	}
+
+	function scheduleBackupPoll() {
+		if (backupPollTimer) return;
+		backupPollTimer = setTimeout(async () => {
+			backupPollTimer = null;
+			try {
+				applyBackupDashboard(await fetchBackups());
+				backupError = '';
+			} catch (error) {
+				backupError = messageFor(error);
+				if (backup?.running) scheduleBackupPoll();
+			}
+		}, 1500);
+	}
+
+	function parseBackupInteger(label: string, raw: string, minimum: number, maximum: number): number {
+		const value = Number(raw);
+		if (!Number.isInteger(value) || value < minimum || value > maximum) {
+			throw new Error(`${label} must be a whole number between ${minimum} and ${maximum}.`);
+		}
+		return value;
+	}
+
+	function validateBackupS3Fields(): void {
+		const endpoint = backupS3Endpoint.trim();
+		if (!endpoint) throw new Error('Enter an S3 endpoint URL.');
+		if (!/^https?:\/\//i.test(endpoint)) {
+			throw new Error('S3 endpoint URL must start with http:// or https://.');
+		}
+		if (!backupS3Bucket.trim()) throw new Error('Enter an S3 bucket name.');
+		if (!backupS3AccessKey.trim()) throw new Error('Enter an S3 access key ID.');
+		if (!backupS3SecretSet && !backupS3SecretKey) {
+			throw new Error('Enter an S3 secret access key.');
+		}
+	}
+
+	async function handleSaveBackup(event: SubmitEvent) {
+		event.preventDefault();
+		backupFormError = '';
+		backupFormSuccess = '';
+		backupRunError = '';
+		backupTestResult = null;
+		try {
+			const schedule_hours = parseBackupInteger(
+				'Backup schedule hours',
+				backupScheduleHours,
+				1,
+				168
+			);
+			const retention_count = parseBackupInteger(
+				'Backup retention count',
+				backupRetentionCount,
+				1,
+				365
+			);
+			if (backupTarget === 's3') validateBackupS3Fields();
+			const input: Parameters<typeof updateBackupSettings>[0] = {
+				enabled: backupEnabled,
+				target: backupTarget,
+				schedule_hours,
+				retention_count,
+				s3_endpoint: backupS3Endpoint.trim(),
+				s3_region: backupS3Region.trim() || 'us-east-1',
+				s3_bucket: backupS3Bucket.trim(),
+				s3_prefix: backupS3Prefix.trim(),
+				s3_access_key: backupS3AccessKey.trim()
+			};
+			if (backupS3SecretKey) input.s3_secret_key = backupS3SecretKey;
+			backupSaving = true;
+			const saved = await updateBackupSettings(input);
+			applyBackupDashboard(saved);
+			backupFormSuccess =
+				'Backup settings saved. The next scheduled or manual backup uses the new target, schedule, and retention.';
+		} catch (error) {
+			backupFormError = messageFor(error);
+		} finally {
+			backupSaving = false;
+		}
+	}
+
+	async function handleTestBackup() {
+		backupFormError = '';
+		backupFormSuccess = '';
+		backupRunError = '';
+		backupTestResult = null;
+		try {
+			validateBackupS3Fields();
+		} catch (error) {
+			backupFormError = error instanceof Error ? error.message : 'Check the S3 settings.';
+			return;
+		}
+		backupTesting = true;
+		try {
+			const input: Parameters<typeof testBackupConnection>[0] = {
+				s3_endpoint: backupS3Endpoint.trim(),
+				s3_region: backupS3Region.trim() || 'us-east-1',
+				s3_bucket: backupS3Bucket.trim(),
+				s3_access_key: backupS3AccessKey.trim()
+			};
+			if (backupS3SecretKey) input.s3_secret_key = backupS3SecretKey;
+			backupTestResult = await testBackupConnection(input);
+		} catch (error) {
+			backupFormError = messageFor(error);
+		} finally {
+			backupTesting = false;
+		}
+	}
+
+	async function handleRunBackupNow() {
+		backupFormError = '';
+		backupFormSuccess = '';
+		backupRunError = '';
+		backupTestResult = null;
+		backupStartingRun = true;
+		try {
+			await runBackupNow();
+			const next = await fetchBackups();
+			applyBackupDashboard(next);
+			backupRunError = '';
+		} catch (error) {
+			backupRunError = messageFor(error);
+		} finally {
+			backupStartingRun = false;
+		}
+	}
+
+	function formatBackupDuration(durationMs: number | null): string {
+		if (durationMs === null) return '—';
+		if (durationMs < 1000) return `${durationMs} ms`;
+		const seconds = durationMs / 1000;
+		if (seconds < 60) return `${seconds.toFixed(1)} s`;
+		const minutes = Math.floor(seconds / 60);
+		return `${minutes}m ${Math.round(seconds % 60)}s`;
+	}
+
 	function applyAntispam(data: AntispamSettings) {
 		antispam = data;
 		antispamEnabled = data.enabled;
@@ -1228,6 +1426,10 @@
 		'outbound.updated': 'Outbound delivery updated',
 		'antispam.updated': 'Antispam settings updated',
 		'security.updated': 'Security policy updated',
+		'backup.settings_updated': 'Backup settings updated',
+		'backup.tested': 'Backup target tested',
+		'backup.completed': 'Backup completed',
+		'backup.failed': 'Backup failed',
 		'admin.password_reset': 'Admin password reset (break-glass)',
 		'admin.totp_reset': 'Admin 2FA reset (break-glass)',
 		'admin.unlocked': 'Admin account unlocked (break-glass)',
@@ -2888,6 +3090,374 @@
 								{/if}
 							</div>
 						</form>
+					{/if}
+				</section>
+			{/if}
+
+			{#if overview?.stalwart_configured && isSuperadmin}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Backup &amp; restore</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Each run saves a consistent Stalwart data-store backup and a Dmail SQLite snapshot
+							using the shared backup volume or S3-compatible storage. S3 credentials are encrypted
+							at rest and never shown again; only superadmins can change backup settings. See the
+							restore runbook in docs/INSTALL.md before relying on backups.
+						</p>
+					</div>
+					{#if backupError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{backupError}
+						</div>
+					{:else if backup}
+						{#if backupFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{backupFormError}
+							</div>
+						{/if}
+						{#if backupFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{backupFormSuccess}
+							</div>
+						{/if}
+						{#if backupRunError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{backupRunError}
+							</div>
+						{/if}
+						<form class="mt-4 space-y-5" onsubmit={handleSaveBackup} novalidate>
+							<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+								<div class="sm:col-span-2 lg:col-span-1">
+									<label
+										for="backup-enabled"
+										class="flex items-start gap-3 rounded-xl border border-slate-200 p-3.5 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-200"
+									>
+										<input
+											id="backup-enabled"
+											type="checkbox"
+											bind:checked={backupEnabled}
+											class="mt-0.5"
+											disabled={backupSaving || backupTesting}
+										/>
+										<span>
+											<span class="block font-medium">Scheduled backups</span>
+											<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+												Manual backups still work when this is off.
+											</span>
+										</span>
+									</label>
+								</div>
+								<div>
+									<label for="backup-target" class={labelClass}>Destination</label>
+									<select
+										id="backup-target"
+										bind:value={backupTarget}
+										class={inputClass}
+										disabled={backupSaving || backupTesting}
+									>
+										<option value="local">Local shared volume</option>
+										<option value="s3">S3-compatible storage</option>
+									</select>
+								</div>
+								<div>
+									<label for="backup-schedule-hours" class={labelClass}>Schedule every (hours)</label>
+									<input
+										id="backup-schedule-hours"
+										type="number"
+										min="1"
+										max="168"
+										step="1"
+										bind:value={backupScheduleHours}
+										class={inputClass}
+										disabled={backupSaving || backupTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours; default 6</p>
+								</div>
+								<div>
+									<label for="backup-retention-count" class={labelClass}>Retention (successful runs)</label>
+									<input
+										id="backup-retention-count"
+										type="number"
+										min="1"
+										max="365"
+										step="1"
+										bind:value={backupRetentionCount}
+										class={inputClass}
+										disabled={backupSaving || backupTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										1–365; older Stalwart + Dmail artifacts are pruned after a successful run
+									</p>
+								</div>
+							</div>
+
+							{#if backupTarget === 'local'}
+								<div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs leading-5 text-slate-600 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-300">
+									Local backups use the shared <code>dmail-backups</code> Docker volume:
+									Stalwart writes to <code>/backups/stalwart</code> and Dmail stores SQLite snapshots
+									in <code>/backups/dmail</code>. Keep the volume on storage with enough free space for
+									the current data plus the retained copies.
+								</div>
+							{:else}
+								<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+									<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+										S3-compatible storage
+									</legend>
+									<div class="mt-2 grid gap-4 sm:grid-cols-2">
+										<div class="sm:col-span-2">
+											<label for="backup-s3-endpoint" class={labelClass}>Endpoint URL</label>
+											<input
+												id="backup-s3-endpoint"
+												type="url"
+												autocomplete="off"
+												autocapitalize="none"
+												spellcheck="false"
+												placeholder="https://s3.example.com"
+												bind:value={backupS3Endpoint}
+												class={inputClass}
+												disabled={backupSaving || backupTesting}
+											/>
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+												HTTP(S) endpoint; path-style addressing is used. Do not include a bucket or path here.
+											</p>
+										</div>
+										<div>
+											<label for="backup-s3-region" class={labelClass}>Region</label>
+											<input
+												id="backup-s3-region"
+												type="text"
+												autocomplete="off"
+												autocapitalize="none"
+												spellcheck="false"
+												placeholder="us-east-1"
+												bind:value={backupS3Region}
+												class={inputClass}
+												disabled={backupSaving || backupTesting}
+											/>
+										</div>
+										<div>
+											<label for="backup-s3-bucket" class={labelClass}>Bucket</label>
+											<input
+												id="backup-s3-bucket"
+												type="text"
+												autocomplete="off"
+												autocapitalize="none"
+												spellcheck="false"
+												placeholder="dmail-backups"
+												bind:value={backupS3Bucket}
+												class={inputClass}
+												disabled={backupSaving || backupTesting}
+											/>
+										</div>
+										<div>
+											<label for="backup-s3-prefix" class={labelClass}>Key prefix</label>
+											<input
+												id="backup-s3-prefix"
+												type="text"
+												autocomplete="off"
+												autocapitalize="none"
+												spellcheck="false"
+												placeholder="dmail/"
+												bind:value={backupS3Prefix}
+												class={inputClass}
+												disabled={backupSaving || backupTesting}
+											/>
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+												Stalwart backups use <code>&lt;prefix&gt;stalwart/</code> and Dmail snapshots use <code>&lt;prefix&gt;dmail/</code>
+											</p>
+										</div>
+										<div>
+											<label for="backup-s3-access-key" class={labelClass}>Access key ID</label>
+											<input
+												id="backup-s3-access-key"
+												type="text"
+												autocomplete="off"
+												autocapitalize="none"
+												spellcheck="false"
+												bind:value={backupS3AccessKey}
+												class={inputClass}
+												disabled={backupSaving || backupTesting}
+											/>
+										</div>
+										<div class="sm:col-span-2">
+											<label for="backup-s3-secret-key" class={labelClass}>Secret access key</label>
+											<input
+												id="backup-s3-secret-key"
+												type="password"
+												autocomplete="new-password"
+												placeholder={backupS3SecretSet
+													? 'Leave blank to keep the stored secret'
+													: 'Required'}
+												bind:value={backupS3SecretKey}
+												class={inputClass}
+												disabled={backupSaving || backupTesting}
+											/>
+											{#if backupS3SecretSet}
+												<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+													A secret key is stored encrypted. Leaving this blank keeps it when testing or saving.
+												</p>
+											{/if}
+										</div>
+									</div>
+									<p class="mt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
+										The bucket must already exist. Credentials need permission to list the bucket,
+										put objects, and delete objects so Dmail can test connectivity and enforce retention.
+										S3 backups do not include the <code>.env</code> secrets or master key; store those separately.
+									</p>
+								</fieldset>
+							{/if}
+
+							{#if backupTestResult}
+								<div
+									role={backupTestResult.ok ? 'status' : 'alert'}
+									class={backupTestResult.ok
+										? 'rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200'
+										: 'rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'}
+								>
+									{backupTestResult.message}
+								</div>
+							{/if}
+
+							<div class="flex flex-wrap items-center gap-3">
+								<button
+									type="submit"
+									class={primaryButtonClass}
+									disabled={backupSaving || backupTesting || backupStartingRun}
+								>
+									{backupSaving ? 'Saving…' : 'Save backup settings'}
+								</button>
+								{#if backupTarget === 's3'}
+									<button
+										type="button"
+										class={secondaryButtonClass}
+										disabled={backupSaving || backupTesting || backupStartingRun}
+										onclick={() => void handleTestBackup()}
+									>
+										{backupTesting ? 'Testing connection…' : 'Test S3 connection'}
+									</button>
+								{/if}
+								<button
+									type="button"
+									class={secondaryButtonClass}
+									disabled={backup.running || backupSaving || backupTesting || backupStartingRun}
+									onclick={() => void handleRunBackupNow()}
+								>
+									{backup.running || backupStartingRun ? 'Backup running…' : 'Backup now'}
+								</button>
+								{#if backup.settings.updated_at}
+									<span class="text-xs text-slate-500 dark:text-slate-400">
+										Updated {formatDate(backup.settings.updated_at)}
+									</span>
+								{/if}
+							</div>
+						</form>
+
+						<div class="mt-4 grid gap-2 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-3">
+							<p>
+								<span class="font-medium text-slate-800 dark:text-slate-100">Last successful backup:</span>
+								{formatDate(backup.last_success_at)}
+							</p>
+							<p>
+								<span class="font-medium text-slate-800 dark:text-slate-100">Next scheduled backup:</span>
+								{backup.settings.enabled ? formatDate(backup.next_run_at) : 'Disabled'}
+							</p>
+							<p>
+								<span class="font-medium text-slate-800 dark:text-slate-100">Retention:</span>
+								keep newest {backup.settings.retention_count} successful run{backup.settings.retention_count === 1 ? '' : 's'}
+							</p>
+						</div>
+
+						<div class="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Backup history</h3>
+								<span class="text-xs text-slate-500 dark:text-slate-400">Newest first · last 50 runs</span>
+							</div>
+							{#if backup.runs.length === 0}
+								<p class="mt-3 text-sm text-slate-500 dark:text-slate-400">
+									No backups have run yet. Use <strong>Backup now</strong> after saving the settings,
+									then verify the history shows a successful run.
+								</p>
+							{:else}
+								<ul class="mt-3 space-y-3">
+									{#each backup.runs as run (run.id)}
+										<li class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+											<div class="flex flex-wrap items-start justify-between gap-3">
+												<div class="flex flex-wrap items-center gap-2">
+													<span
+														class={run.status === 'success'
+															? 'rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+															: run.status === 'failed'
+																? 'rounded-full bg-red-100 px-2.5 py-1 text-xs font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'
+																: 'rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'}
+													>
+														{run.status === 'success'
+															? 'Success'
+															: run.status === 'failed'
+																? 'Failed'
+																: 'Running'}
+													</span>
+													<span class="text-sm font-medium text-slate-900 dark:text-slate-100">
+														Run #{run.id} · {run.trigger === 'manual' ? 'Manual' : 'Scheduled'} · {run.target === 'local'
+															? 'Local'
+															: 'S3'}
+													</span>
+													{#if run.artifact_pruned}
+														<span class="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+															Pruned by retention
+														</span>
+													{/if}
+												</div>
+												<span class="text-xs text-slate-500 dark:text-slate-400">
+													{formatDate(run.started_at)}
+												</span>
+											</div>
+											{#if run.status === 'failed' && run.error}
+												<p class="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs leading-5 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+													{run.error}
+												</p>
+											{:else if run.status === 'success'}
+												<div class="mt-3 grid gap-2 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-2 lg:grid-cols-4">
+													<p>
+														<span class="font-medium text-slate-800 dark:text-slate-100">Stalwart backup:</span>
+														{run.stalwart_backup_name ?? '—'}
+														{run.stalwart_size_bytes !== null ? ` (${formatBytes(run.stalwart_size_bytes)})` : ''}
+													</p>
+													<p>
+														<span class="font-medium text-slate-800 dark:text-slate-100">Dmail snapshot:</span>
+														{run.sqlite_backup_name ?? '—'}
+														{run.sqlite_size_bytes !== null ? ` (${formatBytes(run.sqlite_size_bytes)})` : ''}
+													</p>
+													<p>
+														<span class="font-medium text-slate-800 dark:text-slate-100">Duration:</span>
+														{formatBackupDuration(run.duration_ms)}
+													</p>
+													<p>
+														<span class="font-medium text-slate-800 dark:text-slate-100">Finished:</span>
+														{formatDate(run.finished_at)}
+													</p>
+												</div>
+											{:else}
+												<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
+													Snapshotting Dmail and waiting for the Stalwart backup task to finish…
+												</p>
+											{/if}
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</div>
 					{/if}
 				</section>
 			{/if}

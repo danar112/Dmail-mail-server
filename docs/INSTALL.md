@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.3`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and backup/automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.4`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -30,7 +30,7 @@ This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre
 - At least 4 GB RAM for a comfortable CloudPanel + Dmail deployment
 - At least 40 GB disk; more if you keep a large local backup history
 - A public IPv4 address and, optionally, a public IPv6 address
-- Systemd, for automatic updates and backup timers
+- Systemd, for automatic updates (backup scheduling runs inside the Dmail container)
 
 ### Network
 
@@ -160,7 +160,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.3` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.4` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -183,16 +183,17 @@ Automatic update installation requires systemd on the host and is planned. Until
 3. Add your first domain. Dmail creates it in Stalwart and shows the generated DNS records (MX, SPF, DKIM, DMARC, autodiscover/autoconfig, and more) with a copy button.
 4. Create a test mailbox. You can add single-destination aliases, set one catch-all address per domain, and create mailing lists/distribution groups for multiple recipients.
 5. In **Outbound mail** (superadmin only), choose direct MX delivery or an authenticated SMTP relay. Relay passwords are encrypted at rest and never displayed again; use **Test relay connection** to verify DNS, TLS, and AUTH before saving. Changes apply through Stalwart's `ReloadSettings` action. In **Security policy** (superadmin only), tune admin/mailbox session hours, idle timeouts, failed-login lockouts, and minimum password lengths; changes apply to new logins, lockout calculations, password changes/creation, and the next request's idle check. In **Antispam settings**, administrators can enable or disable Stalwart's spam filter, set spam/reject/discard thresholds (0 disables reject/discard), toggle trusted contacts/replies, and manage blocked/trusted domain lists (exact domains or `*.domain`, up to 100 each). Domain lists sync to Stalwart's `blocked-domains`/`trusted-domains` lookup namespaces and trigger `ReloadLookupStores`; no antivirus engine is included.
-6. Use **Mail queue** to inspect blocked messages, see recipient errors, retry delivery, or cancel a message, and **Server and delivery logs** to search recent Stalwart events by text or level.
-7. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients. **Open webmail** takes them to `/mail` to browse folders, read and search mail, compose/send in rich-text or plain-text mode with optional attachments (up to 10 files / 10 MB total), reply, reply all, forward, flag, move, delete, and download attachments. Compose drafts save automatically to Stalwart's Drafts folder, can be reopened with recipients, Bcc, body, and attachments intact, and are removed after sending or when discarded; rich messages include both text and sanitized HTML parts. Use message checkboxes or **Select all on page** to run bulk actions (mark read/unread, star/unstar, archive, move, mark spam/not spam, add/remove label, delete). **Archive** creates a role-`archive` folder named `Archive` in Stalwart on first use. **Mark spam** moves messages to Junk and sets `$junk`; **Not spam** moves them to Inbox and sets `$notjunk`; these feed Stalwart's native spam classifier when it is enabled. Under **Mail labels** on `/account`, users can create up to 30 labels and delete them with confirmation; `/mail` shows labels in the sidebar, lets the reader toggle them, adds/removes them in bulk, and filters messages by label across folders. Label definitions live in Dmail SQLite and message membership uses Stalwart keyword atoms (`dmail-label-*`); deleting a label also removes its keyword from matching messages. `/mail` refreshes automatically through an authenticated SSE stream backed by Stalwart JMAP change tracking, with a 15-second polling fallback if the stream is unavailable. **Enable notifications** in the webmail header asks the browser for permission and then shows sender/subject notifications when inbox unread mail increases; notifications are optional and never sent without permission. When reading a message that belongs to a multi-message conversation, the reader shows a **Conversation** panel listing the thread in chronological order; click another entry to switch the open message. Single-message threads do not show the panel. Use the **All / Unread / Starred / Attachments** quick-filter buttons above the message list, or keyboard shortcuts when enabled (`c` compose, `/` search, `j`/`k` next/previous, `r`/`a`/`f` reply/reply all/forward, `u` read/unread, `s` star, `e` archive, `Esc` close/clear). `/account` → **Preferences** lets each user choose **Comfortable** or **Compact** message-list density and enable/disable keyboard shortcuts. HTML is rendered in a sandboxed frame with remote images blocked until explicitly loaded; attachments are not scanned for malware. Theme, timezone, and email signature can be set under **Preferences** on `/account`. Under **Vacation auto-reply** they can enable an auto-reply, and under **Mail filters** they can create simple rules (From/To/Subject/Body contains → move to folder, mark read, star, or delete). Dmail compiles filters and vacation together into one active Sieve script named `dmail-filters` in Stalwart; avoid editing that script outside Dmail.
-8. Run **Dmail Doctor** from the admin console, or from the host:
+6. In **Backup & restore** (superadmin only), keep the default local shared-volume target or select **S3-compatible storage** and fill endpoint, region, bucket, key prefix, access key ID, and secret key. Use **Test S3 connection** before saving, set the schedule interval and successful-run retention, save, then use **Backup now** and confirm the history shows a successful run with Stalwart and Dmail artifact sizes. See [Backups](#8-backups) for what is included and the restore runbook.
+7. Use **Mail queue** to inspect blocked messages, see recipient errors, retry delivery, or cancel a message, and **Server and delivery logs** to search recent Stalwart events by text or level.
+8. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients. **Open webmail** takes them to `/mail` to browse folders, read and search mail, compose/send in rich-text or plain-text mode with optional attachments (up to 10 files / 10 MB total), reply, reply all, forward, flag, move, delete, and download attachments. Compose drafts save automatically to Stalwart's Drafts folder, can be reopened with recipients, Bcc, body, and attachments intact, and are removed after sending or when discarded; rich messages include both text and sanitized HTML parts. Use message checkboxes or **Select all on page** to run bulk actions (mark read/unread, star/unstar, archive, move, mark spam/not spam, add/remove label, delete). **Archive** creates a role-`archive` folder named `Archive` in Stalwart on first use. **Mark spam** moves messages to Junk and sets `$junk`; **Not spam** moves them to Inbox and sets `$notjunk`; these feed Stalwart's native spam classifier when it is enabled. Under **Mail labels** on `/account`, users can create up to 30 labels and delete them with confirmation; `/mail` shows labels in the sidebar, lets the reader toggle them, adds/removes them in bulk, and filters messages by label across folders. Label definitions live in Dmail SQLite and message membership uses Stalwart keyword atoms (`dmail-label-*`); deleting a label also removes its keyword from matching messages. `/mail` refreshes automatically through an authenticated SSE stream backed by Stalwart JMAP change tracking, with a 15-second polling fallback if the stream is unavailable. **Enable notifications** in the webmail header asks the browser for permission and then shows sender/subject notifications when inbox unread mail increases; notifications are optional and never sent without permission. When reading a message that belongs to a multi-message conversation, the reader shows a **Conversation** panel listing the thread in chronological order; click another entry to switch the open message. Single-message threads do not show the panel. Use the **All / Unread / Starred / Attachments** quick-filter buttons above the message list, or keyboard shortcuts when enabled (`c` compose, `/` search, `j`/`k` next/previous, `r`/`a`/`f` reply/reply all/forward, `u` read/unread, `s` star, `e` archive, `Esc` close/clear). `/account` → **Preferences** lets each user choose **Comfortable** or **Compact** message-list density and enable/disable keyboard shortcuts. HTML is rendered in a sandboxed frame with remote images blocked until explicitly loaded; attachments are not scanned for malware. Theme, timezone, and email signature can be set under **Preferences** on `/account`. Under **Vacation auto-reply** they can enable an auto-reply, and under **Mail filters** they can create simple rules (From/To/Subject/Body contains → move to folder, mark read, star, or delete). Dmail compiles filters and vacation together into one active Sieve script named `dmail-filters` in Stalwart; avoid editing that script outside Dmail.
+9. Run **Dmail Doctor** from the admin console, or from the host:
    ```bash
    cd /opt/dmail
    sudo docker compose exec dmail dmail doctor
    sudo docker compose exec dmail dmail doctor --json
    ```
    Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed.
-9. Backup target configuration, server failure notifications, anti-abuse limits, webmail polish (thread grouping in message lists), and verified automatic updates are planned for later pre-releases; until then backups require manual procedures.
+10. Server failure notifications, anti-abuse limits, webmail polish (thread grouping in message lists), and verified automatic updates are planned for later pre-releases.
 
 ### Break-glass administrator recovery
 
@@ -235,14 +236,99 @@ Tested clients and screenshots will be published with the first release. If your
 ## 8. Backups
 
 > [!NOTE]
-> Planned for Dmail `1.0.0`; see the restore runbook once published.
+> Backup configuration, scheduling, retention, manual runs, S3 connection tests, and local restore procedures are available in `0.4.0-alpha.4`. Backups are not client-side encrypted in this pre-release; protect the local volume and S3 bucket with disk permissions, bucket policies, TLS, and server-side encryption where available.
 
-- Configure S3-compatible storage (endpoint, region, bucket, prefix, access key, secret key) in the admin dashboard.
-- Default schedule: every 6 hours, with retention of 7 daily, 4 weekly, and 3 monthly snapshots in S3.
-- Use a dedicated bucket with restricted credentials. Do not reuse credentials from another application.
-- Keep the backup encryption key and restic passphrase outside the VPS.
-- Run a manual backup and verify its status before relying on the schedule.
-- A backup that has never been restored is not a tested backup. Restore into a clean environment at least once before going live.
+Each backup run creates two artifacts:
+
+- **Stalwart data-store backup:** Stalwart's native online backup (`StoreMaintenance` task of type `backup`) of its RocksDB data store. With the default Stalwart configuration (`Default` blob store), this includes accounts, domains, mailbox metadata, configuration objects, DKIM keys, and message blobs/attachments.
+- **Dmail SQLite snapshot:** a consistent `VACUUM INTO` copy of Dmail's control-plane database (admins, encrypted TOTP/recovery/S3/relay secrets, settings, preferences, labels, filters, audit logs, backup history).
+
+Keep these **outside** the automated backup as well:
+
+- `.env` (contains `DMAIL_MASTER_KEY`, `DMAIL_SETUP_TOKEN`, and `DMAIL_STALWART_TOKEN`)
+- `secrets/stalwart-admin.json` (Stalwart administrator recovery credential)
+- the Stalwart `stalwart-etc` volume's `/etc/stalwart/config.json` (for example, `docker compose cp stalwart:/etc/stalwart/config.json ./stalwart-config.json`)
+
+The Dmail snapshot's encrypted secrets (TOTP, relay password, S3 secret key) require the same `DMAIL_MASTER_KEY` to decrypt after restore. Without it, restore the database anyway and use the local break-glass CLI plus re-enter secrets.
+
+### Configure backups
+
+1. Sign in as a **superadmin** and open **Admin → Backup & restore** (`/admin`).
+2. Choose a destination:
+   - **Local shared volume (default):** the Compose stack mounts the `dmail-backups` volume at `/backups` in both containers. Stalwart writes `/backups/stalwart/backup-<timestamp>/`, and Dmail writes `/backups/dmail/dmail-<run>-<timestamp>.db`. The volume persists across container recreation; include it in host-level snapshots and ensure it has free space for current data plus retained copies.
+   - **S3-compatible storage:** enter an `http://` or `https://` endpoint (without bucket/path), region, existing bucket name, key prefix (default `dmail/`), access key ID, and secret key. Addressing is path-style (`endpoint/bucket/key`). Stalwart backups are stored under `<prefix>stalwart/backup-<timestamp>/` and Dmail snapshots under `<prefix>dmail/dmail-<run>-<timestamp>.db`. The credentials are sent to Stalwart for its native backup upload and encrypted in Dmail SQLite for its own upload, connection test, and retention cleanup; the secret is never returned by the API or shown in the UI again. The bucket must already exist and credentials need permission to list the bucket, put objects, and delete objects (for example `s3:ListBucket`, `s3:PutObject`, `s3:DeleteObject` scoped to the bucket/prefix).
+3. Use **Test S3 connection** to verify the endpoint and bucket before relying on it. Errors from S3 are shown in the UI without including the secret key.
+4. Set **Schedule every (hours)** (default 6, range 1–168) and **Retention (successful runs)** (default 28, range 1–365). Scheduled backups are enabled by default on the local target; the scheduler runs inside Dmail and is single-flight.
+5. Save, click **Backup now** for an immediate run, and confirm the history shows **Success** with Stalwart and Dmail sizes and names. Failures show the recorded error; interrupted runs are marked failed after a restart.
+
+Retention prunes older **successful** runs after each new success, removing both Dmail snapshots and Stalwart backup folders (local or S3 objects). Failed runs do not count toward retention and their temporary Dmail snapshot is removed. For S3, use a lifecycle rule as an extra safety net for incomplete uploads or orphaned prefixes when credentials/buckets change.
+
+Backup runs, settings changes, connection tests, and completions/failures are recorded in the audit log (`backup.settings_updated`, `backup.tested`, `backup.completed`, `backup.failed`). Stalwart's native backup scheduler is deliberately disabled; Dmail configures the target only for each run and disables it afterward so Dmail's schedule and retention remain authoritative.
+
+### Restore from a local backup
+
+Stop both services before restoring so no process holds the databases open. Replace placeholders with names from **Backup & restore → Backup history**.
+
+```bash
+cd /opt/dmail
+
+# 1. Stop Dmail and Stalwart.
+sudo docker compose stop dmail stalwart
+
+# 2. Restore Dmail SQLite from /backups/dmail/dmail-<run>-<timestamp>.db.
+sudo docker compose run --rm --no-deps --entrypoint /usr/local/bin/dmail dmail \
+  backup restore-sqlite --from /backups/dmail/<snapshot>.db --force
+
+# 3. Restore the newest Stalwart backup from /backups/stalwart, or name one explicitly.
+sudo docker compose run --rm --no-deps --entrypoint /usr/local/bin/stalwart stalwart \
+  --config /etc/stalwart/config.json --restore-backup /backups/stalwart --force
+# To pick a specific backup, add: --backup-name backup-<timestamp>
+
+# 4. Start the stack again.
+sudo docker compose up -d stalwart dmail
+```
+
+`dmail backup restore-sqlite` verifies SQLite integrity and the Dmail schema before replacing `/data/dmail.db` (or the `--database` path), removes stale `-wal`/`-shm` sidecars, and refuses to overwrite an existing database without `--force`. Stalwart's `--restore-backup` restores into the data store named in `config.json`, verifies staging data, and refuses to overwrite an existing database unless `--force` is supplied. `--force` discards data written after the chosen backup.
+
+### Restore from S3-compatible storage
+
+Download the backup objects with any S3 CLI, for example AWS CLI:
+
+```bash
+# Download one Stalwart backup folder (include manifest.json and every chunk under data/).
+aws s3 sync \
+  s3://<bucket>/<prefix>/stalwart/backup-<timestamp>/ \
+  /tmp/stalwart-backup/
+
+# Download one Dmail SQLite snapshot.
+aws s3 cp \
+  s3://<bucket>/<prefix>/dmail/dmail-<run>-<timestamp>.db \
+  /tmp/dmail-snapshot.db
+
+cd /opt/dmail
+sudo docker compose stop dmail stalwart
+
+sudo docker compose run --rm --no-deps \
+  -v /tmp/dmail-snapshot.db:/restore/dmail-snapshot.db:ro \
+  --entrypoint /usr/local/bin/dmail dmail \
+  backup restore-sqlite --from /restore/dmail-snapshot.db --force
+
+sudo docker compose run --rm --no-deps \
+  -v /tmp/stalwart-backup:/restore/stalwart-backup:ro \
+  --entrypoint /usr/local/bin/stalwart stalwart \
+  --config /etc/stalwart/config.json --restore-backup /restore/stalwart-backup --force
+
+sudo docker compose up -d stalwart dmail
+```
+
+Restore into a clean VPS also means restoring `.env`, `secrets/stalwart-admin.json`, and the Stalwart `config.json` beforehand (or recreating the deployment from `scripts/setup.sh` and applying the backup before starting Dmail). Reuse the original `DMAIL_MASTER_KEY` from `.env` so encrypted Dmail secrets remain readable.
+
+### Verify and drill
+
+- After starting, sign in to `/admin` as an administrator, confirm domains/mailboxes/messages are present, check **Backup & restore** history, and check `dmail doctor`.
+- A backup that has never been restored is not a tested backup. Restore into a clean environment at least once before going live and periodically after Stalwart/Dmail upgrades.
+- Before upgrading Dmail, keep a copy of `.env`, `secrets/`, `config.json`, a Dmail snapshot, and a Stalwart backup outside the server.
+- Do not rotate or lose `DMAIL_MASTER_KEY` without re-entering encrypted secrets. The current pre-release does not encrypt the backup files themselves; if you need client-side backup encryption, encrypt the local volume/bucket objects or wait for the planned backup-encryption key support.
 
 ## 9. Updates
 
@@ -293,7 +379,7 @@ Before handing the server to users:
 | Web interface works locally but not publicly | Reverse proxy, DNS, or Cloudflare proxy setting | CloudPanel site, DNS-only record, proxy logs |
 | Docker ports are reachable despite UFW rules | Docker bypasses UFW | `DOCKER-USER` chain or provider firewall |
 | TOTP codes are rejected | Clock not synchronized | `timedatectl status`, start NTP |
-| Backup fails | Wrong credentials, bucket permissions, or no disk space | Dashboard error, S3 permissions, `df -h` |
+| Backup fails | Wrong credentials, bucket permissions, missing shared backup volume, or no disk space | Backup history error, connection test, S3 permissions, `df -h`, Compose mounts for `/backups` |
 | Outbound mail is stuck in the queue | Relay credentials/TLS, blocked outbound port, or remote rejection | Outbound mail test result, Mail queue error, relay/provider logs |
 | Outbound relay saves but mail still uses direct delivery | Stalwart settings reload failed | Check Dmail logs, Stalwart route/strategy, and `dmail doctor` relay check |
 | Log viewer says logs are unavailable | Stalwart has no readable `Log` tracer directory | Re-run `scripts/setup.sh` or configure a Log tracer path readable by Stalwart |
@@ -302,7 +388,7 @@ Before handing the server to users:
 ## 12. Upgrade, rollback, and uninstall
 
 > [!NOTE]
-> Detailed runbooks will be added before Dmail `1.0.0`. In the current pre-alpha, automatic updates are not available; treat every pre-release as an evaluation build and keep `.env`, `secrets/`, and the Docker volumes backed up before changing versions.
+> Detailed runbooks will be added before Dmail `1.0.0`. In the current pre-alpha, automatic updates are not available; treat every pre-release as an evaluation build and keep `.env`, `secrets/`, `config.json`, and the Docker volumes (or current backups) backed up before changing versions.
 
 - Prefer the in-app update flow for eligible stable releases.
 - Before any manual upgrade, take a backup and read the release notes for manual steps.

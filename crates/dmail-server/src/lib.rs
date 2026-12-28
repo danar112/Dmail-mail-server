@@ -3,6 +3,7 @@
 mod admin;
 mod antispam;
 mod auth;
+mod backup;
 pub mod crypto;
 mod db;
 pub mod doctor;
@@ -16,6 +17,7 @@ mod password;
 mod queue;
 pub mod recovery;
 mod relay;
+mod s3;
 mod security;
 mod setup;
 pub mod stalwart;
@@ -37,6 +39,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+pub use backup::{restore_sqlite_snapshot, spawn_backup_scheduler};
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
 use doctor::DoctorSettings;
@@ -66,6 +69,9 @@ pub struct AppState {
     pub(crate) cookie_secure: bool,
     pub(crate) stalwart: Option<StalwartClient>,
     pub(crate) doctor_settings: DoctorSettings,
+    pub(crate) backup_dir: Arc<PathBuf>,
+    pub(crate) stalwart_backup_path: Arc<PathBuf>,
+    pub(crate) backup_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -75,6 +81,12 @@ impl AppState {
         master_key: MasterKey,
         cookie_secure: bool,
     ) -> Self {
+        let backup_dir = std::env::var_os("DMAIL_BACKUP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("data/backups"));
+        let stalwart_backup_path = std::env::var_os("DMAIL_STALWART_BACKUP_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| backup_dir.join("stalwart"));
         Self {
             db,
             setup_token: setup_token.map(Arc::from),
@@ -82,6 +94,9 @@ impl AppState {
             cookie_secure,
             stalwart: None,
             doctor_settings: DoctorSettings::default(),
+            backup_dir: Arc::new(backup_dir),
+            stalwart_backup_path: Arc::new(stalwart_backup_path),
+            backup_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -96,6 +111,16 @@ impl AppState {
     #[must_use]
     pub fn with_doctor_settings(mut self, settings: DoctorSettings) -> Self {
         self.doctor_settings = settings;
+        self
+    }
+
+    /// Configure where Dmail writes SQLite snapshots and where Stalwart writes
+    /// local data-store backups. Both paths are visible inside the containers
+    /// through the shared backup volume.
+    #[must_use]
+    pub fn with_backup_paths(mut self, backup_dir: PathBuf, stalwart_backup_path: PathBuf) -> Self {
+        self.backup_dir = Arc::new(backup_dir);
+        self.stalwart_backup_path = Arc::new(stalwart_backup_path);
         self
     }
 }
@@ -216,6 +241,12 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/admin/security",
             get(security::get_security).put(security::update_security),
         )
+        .route(
+            "/admin/backups",
+            get(backup::get_backups).put(backup::update_backups),
+        )
+        .route("/admin/backups/test", post(backup::test_backup_connection))
+        .route("/admin/backups/run", post(backup::run_backup_now))
         .route("/admin/logs", get(logs::list_logs))
         .route("/admin/queue", get(queue::list_queue))
         .route("/admin/queue/{id}/retry", post(queue::retry_queued_message))

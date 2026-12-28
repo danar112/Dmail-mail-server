@@ -148,6 +148,31 @@ pub struct SpamSettingsConfig {
     pub trust_replies: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupTargetConfig {
+    Disabled,
+    FileSystem {
+        path: String,
+    },
+    S3 {
+        bucket: String,
+        endpoint: String,
+        region: String,
+        access_key: String,
+        secret_key: String,
+        key_prefix: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupTaskState {
+    Pending,
+    Retry { reason: Option<String> },
+    Stalled { reason: Option<String> },
+    Failed { reason: Option<String> },
+    Unknown(String),
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LogEntry {
     pub id: String,
@@ -586,6 +611,119 @@ impl StalwartClient {
             return Err(StalwartError::InvalidResponse(
                 "Action/set did not confirm ReloadSettings".to_owned(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Configure, or disable, Stalwart's native data-store backup target.
+    pub async fn set_backup_target(
+        &self,
+        target: &BackupTargetConfig,
+    ) -> Result<(), StalwartError> {
+        let target_value = match target {
+            BackupTargetConfig::Disabled => json!({ "@type": "Disabled" }),
+            BackupTargetConfig::FileSystem { path } => json!({
+                "@type": "FileSystem",
+                "path": path
+            }),
+            BackupTargetConfig::S3 {
+                bucket,
+                endpoint,
+                region,
+                access_key,
+                secret_key,
+                key_prefix,
+            } => {
+                let mut value = json!({
+                    "@type": "S3",
+                    "bucket": bucket,
+                    "region": {
+                        "@type": "Custom",
+                        "url": endpoint,
+                        "region": region
+                    },
+                    "accessKeyId": { "@type": "Value", "value": access_key },
+                    "secretKey": { "@type": "Value", "secret": secret_key },
+                    "sessionToken": { "@type": "None" }
+                });
+                if !key_prefix.is_empty() {
+                    value["keyPrefix"] = json!(key_prefix);
+                }
+                value
+            }
+        };
+        let payload = self
+            .call(
+                "x:DataRetention/set",
+                json!({ "update": { "singleton": { "backupTarget": target_value } } }),
+            )
+            .await?;
+        check_update_result(&payload, "singleton", "DataRetention/set")
+    }
+
+    /// Create a Stalwart StoreMaintenance backup task and return its task id.
+    pub async fn create_backup_task(&self) -> Result<String, StalwartError> {
+        let due =
+            crate::doctor::format_rfc3339(std::time::SystemTime::now() - Duration::from_secs(1));
+        let payload = self
+            .call(
+                "x:Task/set",
+                json!({
+                    "create": {
+                        "b1": {
+                            "@type": "StoreMaintenance",
+                            "maintenanceType": "backup",
+                            "status": { "@type": "Pending", "due": due }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        if let Some(error) = set_error(&payload, "b1") {
+            return Err(error);
+        }
+        created_id(&payload, "b1", "Task/set")
+    }
+
+    /// Fetch a Stalwart task's status. A missing task means it completed and was removed.
+    pub async fn get_backup_task(
+        &self,
+        id: &str,
+    ) -> Result<Option<BackupTaskState>, StalwartError> {
+        let payload = self.call("x:Task/get", json!({ "ids": [id] })).await?;
+        let Some(task) = payload
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+        else {
+            return Ok(None);
+        };
+        let status = task.get("status").cloned().unwrap_or(Value::Null);
+        let kind = status
+            .get("@type")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        let reason = status
+            .get("failureReason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(Some(match kind {
+            "Pending" => BackupTaskState::Pending,
+            "Retry" => BackupTaskState::Retry { reason },
+            "Stalled" => BackupTaskState::Stalled { reason },
+            "Failed" => BackupTaskState::Failed { reason },
+            other => BackupTaskState::Unknown(other.to_owned()),
+        }))
+    }
+
+    /// Delete a Stalwart task, treating an already-missing task as success.
+    pub async fn destroy_task(&self, id: &str) -> Result<(), StalwartError> {
+        let payload = self.call("x:Task/set", json!({ "destroy": [id] })).await?;
+        if let Some(error) = payload.get("notDestroyed").and_then(|value| value.get(id)) {
+            if error.get("type").and_then(Value::as_str) == Some("notFound") {
+                return Ok(());
+            }
+            return Err(rejected_error(error));
         }
         Ok(())
     }

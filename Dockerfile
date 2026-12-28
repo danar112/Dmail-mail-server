@@ -20,9 +20,16 @@ FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 2000 stalwart \
     && useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin dmail \
-    && mkdir -p /app/web /data \
-    && chown -R dmail:dmail /app /data
+    && usermod -aG stalwart dmail \
+    && mkdir -p /app/web /data /backups/dmail /backups/stalwart \
+    && chown -R dmail:dmail /app /data \
+    && chmod 755 /backups \
+    && chown dmail:dmail /backups/dmail \
+    && chmod 700 /backups/dmail \
+    && chown 2000:2000 /backups/stalwart \
+    && chmod 2775 /backups/stalwart
 
 COPY --from=server-builder /src/target/release/dmail-server /usr/local/bin/dmail-server
 COPY --from=server-builder /src/target/release/dmail /usr/local/bin/dmail
@@ -33,7 +40,8 @@ USER dmail
 
 ENV DMAIL_BIND_ADDR=0.0.0.0:8080 \
     DMAIL_DATABASE_PATH=/data/dmail.db \
-    DMAIL_WEB_DIR=/app/web
+    DMAIL_WEB_DIR=/app/web \
+    DMAIL_BACKUP_DIR=/backups
 
 EXPOSE 8080
 VOLUME ["/data"]

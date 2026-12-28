@@ -8,6 +8,7 @@ use dmail_server::{
     recovery::{
         RecoverableAdmin, disable_admin_totp, list_admins, reset_admin_password, unlock_admin,
     },
+    restore_sqlite_snapshot,
     stalwart::StalwartClient,
 };
 
@@ -20,6 +21,7 @@ Usage:
   dmail admin reset-password --email EMAIL [--password-stdin]
   dmail admin disable-2fa --email EMAIL
   dmail admin unlock --email EMAIL
+  dmail backup restore-sqlite --from PATH [--database PATH] [--force]
 
 Commands:
   doctor    Run non-destructive health checks and print a report.
@@ -33,9 +35,15 @@ Commands:
             disable-2fa      Clear TOTP, delete recovery codes, clear lockout, and
                              revoke active sessions. The admin must enroll TOTP again.
             unlock           Clear a login lockout without changing password or 2FA.
+  backup    Backup recovery helpers. Stop Dmail before restoring.
+            restore-sqlite   Validate a Dmail SQLite snapshot, then replace the target
+                             database. Refuses to overwrite an existing database unless
+                             --force is supplied. --database defaults to
+                             DMAIL_DATABASE_PATH, or data/dmail.db.
 
 Environment:
   DMAIL_DATABASE_PATH       SQLite database path (default: data/dmail.db)
+  DMAIL_BACKUP_DIR          Shared backup directory (default: data/backups in local runs)
   DMAIL_STALWART_URL        Stalwart management API base URL
   DMAIL_STALWART_TOKEN      Stalwart management API token
   DMAIL_MAIL_HOSTNAME       Public mail hostname (default: mail.<domain>)
@@ -48,6 +56,7 @@ async fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("doctor") => run_doctor_command(&args[1..]).await,
         Some("admin") => run_admin_command(&args[1..]).await,
+        Some("backup") => run_backup_command(&args[1..]).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -285,6 +294,89 @@ fn print_admin_table(admins: &[RecoverableAdmin]) {
             },
             if admin.locked { "yes" } else { "no" }
         );
+    }
+}
+
+async fn run_backup_command(args: &[String]) -> ExitCode {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        eprintln!("Missing backup subcommand.\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(subcommand, "-h" | "--help" | "help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if subcommand != "restore-sqlite" {
+        eprintln!("Unknown backup subcommand `{subcommand}`.\n\n{USAGE}");
+        return ExitCode::from(2);
+    }
+
+    let mut from: Option<PathBuf> = None;
+    let mut database: Option<PathBuf> = None;
+    let mut force = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--from" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--from requires a path.\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                if from.is_some() {
+                    eprintln!("--from can only be provided once.");
+                    return ExitCode::from(2);
+                }
+                from = Some(PathBuf::from(value));
+            }
+            "--database" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--database requires a path.\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                if database.is_some() {
+                    eprintln!("--database can only be provided once.");
+                    return ExitCode::from(2);
+                }
+                database = Some(PathBuf::from(value));
+            }
+            "--force" => force = true,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown argument `{other}`.\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+    let Some(from) = from else {
+        eprintln!("--from is required.\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let database = database.unwrap_or_else(|| {
+        std::env::var("DMAIL_DATABASE_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("data/dmail.db"))
+    });
+
+    match restore_sqlite_snapshot(&from, &database, force).await {
+        Ok(bytes) => {
+            println!(
+                "Restored Dmail SQLite database {} from {} ({bytes} bytes).",
+                database.display(),
+                from.display()
+            );
+            println!("Start Dmail and verify the admin login and backup history.");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(1)
+        }
     }
 }
 
