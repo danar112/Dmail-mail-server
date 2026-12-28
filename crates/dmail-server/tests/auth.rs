@@ -4633,6 +4633,10 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unauthorized.json["code"], "not_authenticated");
+    let events_unauthorized = app
+        .send(Method::GET, "/api/v1/mail/events", None, &[])
+        .await;
+    assert_eq!(events_unauthorized.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../lib/api';
@@ -107,6 +107,12 @@
 	let draftSavePromise: Promise<boolean> | null = null;
 	let composeSession = 0;
 
+	let notificationPermission = $state<'default' | 'granted' | 'denied' | 'unsupported'>('default');
+	let notificationRequesting = $state(false);
+	let eventSource: EventSource | null = null;
+	let fallbackPollTimer: ReturnType<typeof setInterval> | undefined;
+	let realtimeRefreshBusy = false;
+
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
 	const selectedLabel = $derived(
 		selectedLabelId === null
@@ -131,8 +137,122 @@
 	});
 
 	onMount(() => {
+		updateNotificationPermission();
 		void initialise();
 	});
+
+	onDestroy(() => {
+		stopRealtime();
+	});
+
+	function updateNotificationPermission() {
+		if (typeof window === 'undefined' || !('Notification' in window)) {
+			notificationPermission = 'unsupported';
+			return;
+		}
+		notificationPermission = Notification.permission as 'default' | 'granted' | 'denied';
+	}
+
+	async function requestNotifications() {
+		if (notificationPermission !== 'default' || typeof Notification === 'undefined') return;
+		notificationRequesting = true;
+		try {
+			const permission = await Notification.requestPermission();
+			notificationPermission = permission;
+		} catch {
+			actionError = 'Could not request browser notification permission.';
+		} finally {
+			notificationRequesting = false;
+		}
+	}
+
+	function startRealtime() {
+		stopRealtime();
+		if (typeof EventSource === 'undefined') {
+			startFallbackPolling();
+			return;
+		}
+		const source = new EventSource('/api/v1/mail/events');
+		eventSource = source;
+		source.onopen = () => {
+			if (eventSource === source) stopFallbackPolling();
+		};
+		source.addEventListener('mail_changed', () => {
+			if (eventSource === source) void handleRealtimeChange();
+		});
+		source.onerror = () => {
+			if (eventSource === source) startFallbackPolling();
+		};
+	}
+
+	function stopRealtime() {
+		if (eventSource) {
+			eventSource.close();
+			eventSource = null;
+		}
+		stopFallbackPolling();
+	}
+
+	function startFallbackPolling() {
+		if (fallbackPollTimer !== undefined) return;
+		fallbackPollTimer = setInterval(() => {
+			void handleRealtimeChange();
+		}, 15000);
+	}
+
+	function stopFallbackPolling() {
+		if (fallbackPollTimer !== undefined) {
+			clearInterval(fallbackPollTimer);
+			fallbackPollTimer = undefined;
+		}
+	}
+
+	function inboxUnreadCount(): number {
+		return folders.find((folder) => folder.role === 'inbox')?.unread_emails ?? 0;
+	}
+
+	async function handleRealtimeChange() {
+		if (realtimeRefreshBusy || loading || !userEmail) return;
+		realtimeRefreshBusy = true;
+		const beforeUnread = inboxUnreadCount();
+		try {
+			await loadFolders(false);
+			const afterUnread = inboxUnreadCount();
+			if (afterUnread > beforeUnread) {
+				await notifyNewMail();
+			}
+		} finally {
+			realtimeRefreshBusy = false;
+		}
+	}
+
+	async function notifyNewMail() {
+		if (notificationPermission !== 'granted' || typeof Notification === 'undefined') return;
+		let title = 'New mail';
+		let body = 'You have new mail in Dmail.';
+		const inbox = folders.find((folder) => folder.role === 'inbox');
+		if (inbox) {
+			try {
+				const result = await fetchMailMessages({ mailbox_id: inbox.id, limit: 1 });
+				const message = result.items[0];
+				if (message) {
+					title = `New mail from ${senderLabel(message)}`;
+					body = message.subject || '(no subject)';
+				}
+			} catch {
+				// Use the generic notification text if the preview cannot be loaded.
+			}
+		}
+		try {
+			const notification = new Notification(title, { body, tag: 'dmail-new-mail' });
+			notification.onclick = () => {
+				window.focus();
+				notification.close();
+			};
+		} catch {
+			// Notification construction may be disallowed by the browser.
+		}
+	}
 
 	function messageFor(error: unknown): string {
 		if (error instanceof ApiError) return error.message;
@@ -165,6 +285,7 @@
 			}
 			await loadFolders(true);
 			await loadLabels();
+			startRealtime();
 		} catch (error) {
 			if (await handleAuthError(error)) return;
 			loadError = messageFor(error);
@@ -1285,6 +1406,22 @@
 				</a>
 			</div>
 			<div class="flex items-center gap-2 sm:gap-3">
+				{#if notificationPermission !== 'unsupported'}
+					<button
+						type="button"
+						class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+						disabled={notificationRequesting || notificationPermission !== 'default'}
+						onclick={() => void requestNotifications()}
+					>
+						{notificationPermission === 'granted'
+							? 'Notifications on'
+							: notificationPermission === 'denied'
+								? 'Notifications blocked'
+								: notificationRequesting
+									? 'Requesting…'
+									: 'Enable notifications'}
+					</button>
+				{/if}
 				<a href="/account" class="hidden text-sm text-slate-600 hover:text-slate-900 sm:inline dark:text-slate-300 dark:hover:text-white">
 					Account
 				</a>

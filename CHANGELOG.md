@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.8] - 2026-12-28
+
+### Added
+
+- Add authenticated mail event stream `GET /api/v1/mail/events` (Server-Sent Events): reads the mailbox's initial JMAP `Email/get` state, polls `Email/changes` every 5 seconds, emits `mail_changed` events when messages are created/updated/destroyed, sends keepalives, and stops its background task when the client disconnects or the mail session becomes unauthorized.
+- Add live webmail refresh using `EventSource` for the event stream, automatically reloading folders and the current message list when mail changes; clean up the stream on page unmount.
+- Add polling fallback in `/mail`: if `EventSource` is unavailable or errors, Dmail polls for changes every 15 seconds and stops polling once the stream reconnects.
+- Add optional browser notifications in `/mail`: an **Enable notifications** control requests browser permission, reflects `default`/`granted`/`denied`/unsupported state, and shows a browser notification with sender and subject when inbox unread mail increases after a live refresh; notifications are never sent without permission and use a stable `dmail-new-mail` tag.
+- Add `tokio-stream` for the SSE receiver stream and keep-alive response.
+- Validate real-time behavior end-to-end in headless Chrome against live Stalwart v1.3.2: open the SSE stream, opt in to notifications, deliver a new SMTP message from a second mailbox and observe it appear automatically with the expected notification title/body, then block `/api/v1/mail/events` and verify the 15-second fallback polling still delivers another new message without reload; verify clean browser console.
+
+### Changed
+
+- Add `sync` to Tokio features for the SSE channel alongside the existing runtime features.
+
 ## [0.3.0-alpha.7] - 2026-12-28
 
 ### Added
@@ -190,7 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.7...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.8...HEAD
+[0.3.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.8
 [0.3.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.7
 [0.3.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.6
 [0.3.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.5

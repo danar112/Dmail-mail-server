@@ -2,7 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::{SystemTime, UNIX_EPOCH},
+    convert::Infallible,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -10,7 +11,10 @@ use axum::{
     body::Body,
     extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
 use base64::{
     Engine as _,
@@ -19,6 +23,7 @@ use base64::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     AppState,
@@ -1882,6 +1887,92 @@ pub(crate) async fn delete_message(
         return Err(jmap_rejected_error(error));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn mail_events(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+) -> Result<Response, ApiError> {
+    let jmap = user_jmap(&state, &mailbox)?;
+    let account_id = mailbox.account_id.clone();
+    let initial_state = fetch_email_state(&jmap, &account_id)
+        .await
+        .map_err(map_user_jmap_error)?;
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+    tokio::spawn(async move {
+        let mut since_state = initial_state;
+        loop {
+            tokio::select! {
+                _ = sender.closed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                    match fetch_email_changes(&jmap, &account_id, &since_state).await {
+                        Ok((new_state, changed)) => {
+                            since_state = new_state;
+                            if changed {
+                                let event = Event::default().event("mail_changed").data("{}");
+                                if sender.send(Ok(event)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(StalwartError::Unauthorized) => break,
+                        Err(error) => {
+                            tracing::warn!(%error, "mailbox event change check failed");
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receiver);
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn fetch_email_state(jmap: &UserJmap, account_id: &str) -> Result<String, StalwartError> {
+    let result = jmap
+        .call(
+            "Email/get",
+            json!({ "accountId": account_id, "ids": [], "properties": ["id"] }),
+        )
+        .await?;
+    result
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            StalwartError::InvalidResponse("Email/get did not return a state".to_owned())
+        })
+}
+
+async fn fetch_email_changes(
+    jmap: &UserJmap,
+    account_id: &str,
+    since_state: &str,
+) -> Result<(String, bool), StalwartError> {
+    let result = jmap
+        .call(
+            "Email/changes",
+            json!({
+                "accountId": account_id,
+                "sinceState": since_state,
+                "maxChanges": 50
+            }),
+        )
+        .await?;
+    let new_state = result
+        .get("newState")
+        .and_then(Value::as_str)
+        .unwrap_or(since_state)
+        .to_owned();
+    let changed = ["created", "updated", "destroyed"].iter().any(|key| {
+        result
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    });
+    Ok((new_state, changed))
 }
 
 pub(crate) async fn download_attachment(

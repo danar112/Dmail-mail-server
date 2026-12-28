@@ -279,6 +279,7 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             "/mail/drafts/{id}",
             axum::routing::delete(webmail::delete_draft),
         )
+        .route("/mail/events", get(webmail::mail_events))
         .route(
             "/mail/attachments/{blob_id}",
             get(webmail::download_attachment),
