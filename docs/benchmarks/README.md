@@ -1,0 +1,167 @@
+# Dmail RAM benchmarks
+
+This directory contains the reproducible RAM benchmark harness configuration,
+soft per-container budgets, the current baseline, and the published reports for
+Dmail pre-releases.
+
+Dmail follows the PRD 1.2 memory policy: RAM usage is continuously optimized
+and measured, but there is **no hard ≤500 MB idle or ≤1 GB under-load cap**.
+All planned security, backup, notification, and webmail features stay enabled.
+Budgets and regression checks are engineering review thresholds for catching
+surprises, not runtime limits enforced by the product.
+
+## Published reports
+
+| Release | Environment | Report | Result |
+|---|---|---|---|
+| `0.4.0-alpha.9` | Local rootless Docker 29.1.3, Linux Mint 27, x86_64, 12 CPUs, 15.4 GiB host RAM | [Markdown](0.4.0-alpha.9-local-rootless.md) · [JSON](0.4.0-alpha.9-local-rootless.json) | Idle **184.00 MiB** mean total (Stalwart 155.26 + Dmail 28.74); load **185.95 MiB** mean total (Stalwart 156.12 + Dmail 29.83), peak 186.61 MiB; 120 requests / 0 errors; all budgets and baseline checks passed |
+
+The `0.4.0-alpha.9` report is a local lab measurement, not a 24-hour VPS soak.
+Run the harness for 24 hours and on a real VPS before `1.0.0` using the
+commands below. Each R1 release should add a report for its idle and load
+measurements.
+
+- [budgets.json](budgets.json) — soft latest per-container and total budgets, plus the 10% regression threshold.
+- [baseline.json](baseline.json) — accepted memory metrics used for regression detection. The initial baseline was recorded from the first official `0.4.0-alpha.9` run at `2026-12-28T13:23:29Z`; the published report is the verification rerun generated at `2026-12-28T13:25:18Z` (all metrics within ~2.6% of baseline).
+
+## Budgets
+
+All values are MiB for Docker container working-set memory. `total` is
+Stalwart + Dmail. Budgets apply to both mean and peak samples in each phase.
+
+| Phase | Component | Mean budget (MiB) | Peak budget (MiB) |
+|---|---|---:|---:|
+| Idle | Stalwart | 384 | 448 |
+| Idle | Dmail | 192 | 224 |
+| Idle | Total | 512 | 640 |
+| Load | Stalwart | 448 | 512 |
+| Load | Dmail | 224 | 256 |
+| Load | Total | 640 | 768 |
+
+The machine-readable values live in [`budgets.json`](budgets.json). Exceeding
+any budget or a **>10%** increase over [`baseline.json`](baseline.json) makes
+the harness exit with status `2`; the report still records the measurement for
+investigation. A regression must be fixed or justified in the release report.
+
+## What the harness measures
+
+`scripts/benchmark.py` discovers the `stalwart` and `dmail` containers of a
+running Docker Compose project, records reproducible environment metadata
+(without hostnames, credentials, or container names), and samples memory with:
+
+```text
+docker stats --no-stream --format '{{json .}}' STALWART_CONTAINER DMAIL_CONTAINER
+```
+
+It parses `MemUsage` (working set; the Docker CLI excludes inactive file cache)
+for both containers and computes `total` as their sum. Reports include raw
+sample arrays and mean/min/median/peak summaries. No email content, session
+cookies, passwords, or environment secrets are written to reports.
+
+Two phases are run:
+
+1. **Idle** — after a warmup (default 10 s), sample for 30 s every 2 s with no
+   benchmark traffic.
+2. **Load** — 4 concurrent read-only workers for 30 s, each with a 1 s think
+   time by default (about 4 webmail requests/second total). When mailbox
+   credentials are supplied, workers sign in to a dedicated mailbox without
+   Dmail web TOTP and exercise Dmail's webmail BFF: folders, grouped and
+   ungrouped message lists (`collapseThreads`), search, message detail, thread
+   detail, preferences, and account, plus `/healthz`. Without credentials, the
+   harness exercises public `/healthz`, `/api/v1/meta`, `/`, `/account/login`,
+   and `/api/v1/setup/status` endpoints instead.
+
+The default pacing avoids Stalwart's default HTTP listener request limit. At
+zero think time or very high concurrency, Dmail can receive HTTP 429 from
+Stalwart and return HTTP 502; those are recorded as load errors and fail the
+run rather than being hidden in a memory average.
+
+## Reproduce a report
+
+1. Check out the release to measure and start a test stack:
+
+   ```bash
+   cd /path/to/mail-server
+   DMAIL_COOKIE_SECURE=false ./scripts/setup.sh
+   ```
+
+   Complete first-run setup and create a dedicated benchmark mailbox **without**
+   Dmail web TOTP. For the `0.4.0-alpha.9` report, the mailbox contained 40
+   synthetic messages across 10 four-message threads with mixed read state
+   (20 unread), imported through Stalwart's JMAP API using `References`,
+   `In-Reply-To`, and matching conversation subjects. Any realistic mailbox
+   contents can be used; indexes and message counts are recorded in the report
+   scenario section.
+
+2. Run the harness from the repository root. Put the mailbox password in the
+   environment rather than shell history:
+
+   ```bash
+   export DMAIL_BENCH_EMAIL="bench@example.test"
+   read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
+   export DMAIL_BENCH_PASSWORD
+
+   ./scripts/benchmark.py run \
+     --project dmail \
+     --dmail-url http://127.0.0.1:8080 \
+     --label local-rootless \
+     --output docs/benchmarks/0.4.0-alpha.9-local-rootless.json \
+     --save-baseline docs/benchmarks/baseline.json
+   ```
+
+   Use `--baseline PATH` to compare against another baseline or pass
+   `--save-baseline PATH` only after reviewing a passing run. To measure a
+   running public-only instance without mailbox credentials, omit the
+   `--mailbox-email`/`--mailbox-password` environment variables.
+
+3. Useful options:
+
+   - `--phase both|idle|load` — run one phase for a quicker check.
+   - `--idle-warmup`, `--idle-seconds`, `--load-seconds`, `--sample-interval`.
+   - `--load-concurrency`, `--think-time-ms`.
+   - `--budgets PATH`, `--baseline PATH`, `--regression-threshold PCT`.
+   - `--output BASE` writes `BASE.json` and `BASE.md`.
+
+   For a 24-hour idle baseline, keep the stack otherwise quiet and run:
+
+   ```bash
+   ./scripts/benchmark.py run --phase idle --idle-seconds 86400 --sample-interval 60
+   ```
+
+4. Validate an existing report later or in CI:
+
+   ```bash
+   ./scripts/benchmark.py check \
+     --report docs/benchmarks/0.4.0-alpha.9-local-rootless.json \
+     --baseline docs/benchmarks/baseline.json \
+     --budgets docs/benchmarks/budgets.json
+   ```
+
+Exit codes: `0` all checks passed; `2` a budget, load-error, or >10% baseline
+regression check failed (the report is still written, except `--save-baseline`
+does not overwrite the baseline on failure); `1` setup/tool error.
+
+## Report format
+
+Both `.json` and `.md` reports contain:
+
+- environment metadata (Docker/Compose versions, rootless flag, OS, kernel,
+  architecture, CPU count/model, host memory, cgroup version, image names/IDs);
+- scenario parameters and mailbox scale counts (no message content);
+- idle and load memory sample arrays plus summaries for Stalwart, Dmail, total;
+- budget checks and >10% baseline comparisons;
+- load profile (total requests, errors, requests/s, p50/p95/p99/max latency,
+  and per-endpoint counts/latency);
+- an overall pass/fail summary and methodology notes.
+
+## Tests
+
+The harness has standard-library unit tests covering Docker memory parsing,
+summary statistics, budget flattening, budget and >10% regression detection,
+load-error failure, baseline extraction, and Markdown rendering:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p '*_test.py' -v
+```
+
+CI runs these tests alongside ShellCheck and the Rust/web suites.

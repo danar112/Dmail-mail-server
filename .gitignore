@@ -42,3 +42,7 @@ playwright-report/
 # Local logs and scratch files
 *.log
 tmp/
+
+# Python bytecode from helper scripts/tests
+__pycache__/
+*.pyc

@@ -9331,7 +9331,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.8");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.9");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);

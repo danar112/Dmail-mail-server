@@ -44,6 +44,12 @@
 			icon: 'M4 4h16v6H4zM4 14h16v6H4zM8 7h.01M8 17h.01'
 		},
 		{
+			title: 'Memory, measured',
+			description:
+				'Reproducible idle and load RAM benchmarks with soft per-container budgets, published reports, and >10% regression detection.',
+			icon: 'M3 3v18h18M7 14l3-3 3 2 4-5'
+		},
+		{
 			title: 'Complete mail stack',
 			description:
 				'SMTP, IMAP, POP3, and JMAP through Stalwart, with webmail, administration, and self-service in one focused web app.',
@@ -329,7 +335,8 @@
 						message lists, quick filters, keyboard shortcuts, and compact density; admins can tune Stalwart's spam thresholds,
 						domain lists, and security policy, manage scheduled local/S3-compatible backups
 						with retention and restore CLI, configure email/webhook failure notifications, set
-						anti-abuse send/recipient/size limits, download redacted diagnostics, and recover locked-out accounts with the local
+						anti-abuse send/recipient/size limits, download redacted diagnostics, run the RAM benchmark harness with
+						per-container budgets and published reports, and recover locked-out accounts with the local
 						break-glass CLI. Verified updates and remaining hardening are next.
 					</p>
 				</div>

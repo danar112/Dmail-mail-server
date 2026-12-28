@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "policy": "Soft engineering budgets used to flag surprises during benchmark review. Dmail does not enforce hard runtime RAM limits and keeps all planned security, backup, notification, and webmail features enabled. Every budget exceedance or >10% baseline regression must be investigated and either fixed or documented in the release report.",
+  "regression_threshold_percent": 10,
+  "budgets": {
+    "idle": {
+      "stalwart": {
+        "mean_mib": 384,
+        "peak_mib": 448
+      },
+      "dmail": {
+        "mean_mib": 192,
+        "peak_mib": 224
+      },
+      "total": {
+        "mean_mib": 512,
+        "peak_mib": 640
+      }
+    },
+    "load": {
+      "stalwart": {
+        "mean_mib": 448,
+        "peak_mib": 512
+      },
+      "dmail": {
+        "mean_mib": 224,
+        "peak_mib": 256
+      },
+      "total": {
+        "mean_mib": 640,
+        "peak_mib": 768
+      }
+    }
+  }
+}

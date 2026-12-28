@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.9] - 2026-12-28
+
+### Added
+
+- Add a host-side RAM benchmark harness (`scripts/benchmark.py`, standard library only) for a running Dmail Docker Compose stack:
+  - Discovers the `stalwart` and `dmail` containers from Compose labels, checks `/healthz` and `/api/v1/meta`, and records reproducible environment metadata (Docker/Compose versions, rootless flag, OS, kernel, architecture, CPU count/model, host memory, cgroup version, Stalwart/Dmail image names and IDs) without hostnames, container names, credentials, or message content.
+  - Samples container working-set memory with `docker stats --no-stream --format '{{json .}}'` `MemUsage` during an idle phase (configurable warmup and sample window, e.g. `--phase idle --idle-seconds 86400` for a 24-hour soak) and a paced read-only load phase; computes Stalwart, Dmail, and total mean/min/median/peak summaries plus raw samples.
+  - Adds an authenticated read-only webmail load profile (folders, grouped/ungrouped `collapseThreads` lists, search, message detail, thread detail, preferences, account, health) against a dedicated non-TOTP mailbox supplied via `--mailbox-email`/`--mailbox-password` or `DMAIL_BENCH_EMAIL`/`DMAIL_BENCH_PASSWORD`, with session logout afterwards. Without credentials it uses public `/healthz`, `/api/v1/meta`, `/`, `/account/login`, and `/api/v1/setup/status` endpoints. Reports request counts, errors, requests/s, p50/p95/p99/max latency, and per-endpoint latency; load errors fail checks.
+  - Writes both JSON and Markdown reports (default under `docs/benchmarks/`) with environment, scenario, memory summaries/samples, load profile, checks, and methodology; `--output` chooses the report base path.
+- Add soft per-container and total benchmark budgets in `docs/benchmarks/budgets.json` for idle/load mean and peak memory (Stalwart idle 384/448 MiB mean/peak, Dmail 192/224 MiB, total 512/640 MiB; load Stalwart 448/512 MiB, Dmail 224/256 MiB, total 640/768 MiB) with explicit policy notes that these are investigation thresholds, not hard runtime caps, and all planned features stay enabled.
+- Add >10% baseline regression detection against `docs/benchmarks/baseline.json`, a `check` subcommand for re-validating reports, `--save-baseline` (only written when checks pass), and exit code `2` for budget, load-error, or regression failures (reports still written for investigation).
+- Publish the initial `0.4.0-alpha.9` local rootless Docker benchmark report (`docs/benchmarks/0.4.0-alpha.9-local-rootless.md` + `.json`): idle **184.00 MiB** mean total (Stalwart 155.26 + Dmail 28.74), paced webmail load **185.95 MiB** mean total (Stalwart 156.12 + Dmail 29.83, peak 186.61 MiB), 120 requests / 0 errors, all budgets and baseline checks passing. Add `docs/benchmarks/README.md` with methodology, budget table, reproduction steps, pacing/rate-limit notes, baseline policy, and the note that this is a local lab result rather than a 24-hour/VPS soak.
+- Add `scripts/benchmark_test.py` (12 unit tests) covering Docker memory parsing, sample statistics, budget flattening, budget and >10% regression detection, exact-threshold behavior, load-error failure, baseline extraction, repository benchmark asset consistency, and Markdown rendering; run them in the CI script job and ignore Python bytecode in `.gitignore`.
+- Update README, `docs/INSTALL.md`, and the landing page with the benchmark harness, published local results, 24-hour/VPS follow-up, and troubleshooting for overly aggressive load pacing (default 4 workers × 1000 ms think time avoids Stalwart's HTTP listener request limit; throttle-induced HTTP 429/502 responses fail the load check).
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.9`.
+
 ## [0.4.0-alpha.8] - 2026-12-28
 
 ### Added
@@ -351,7 +370,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.8...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.9...HEAD
+[0.4.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.9
 [0.4.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.8
 [0.4.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.7
 [0.4.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.6
