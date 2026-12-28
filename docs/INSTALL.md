@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.6`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.7`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -162,7 +162,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.6` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.7` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -196,7 +196,7 @@ Automatic update installation requires systemd on the host and is planned. Until
    sudo docker compose exec dmail dmail doctor
    sudo docker compose exec dmail dmail doctor --json
    ```
-   Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed.
+   Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed. For bug reports, use **Dmail Doctor → Download diagnostics bundle** in `/admin`; the JSON attachment contains system/Doctor data and redacted Dmail/Stalwart logs without passwords, tokens, email content, or private keys.
 12. Webmail polish (thread grouping in message lists) and verified automatic updates are planned for later pre-releases.
 
 ### Break-glass administrator recovery
@@ -421,6 +421,19 @@ Before handing the server to users:
 7. Confirm that only the intended ports are reachable from the public internet.
 8. Check RAM usage after 24 hours of operation and compare it with the published benchmark; investigate significant growth or OOM risk rather than targeting a fixed 500 MB/1 GB cap, and make sure all planned security and operational features remain enabled.
 
+### Diagnostics bundle for bug reports
+
+**Admin → Dmail Doctor → Download diagnostics bundle** (or `GET /api/v1/admin/diagnostics` as a verified administrator) downloads `dmail-diagnostics-<timestamp>.json`. It includes:
+
+- Dmail version/commit, setup state, and whitelisted non-secret environment flags (raw `DMAIL_MASTER_KEY`, setup token, and Stalwart token are never included; only `*_SET` booleans).
+- Host/container OS, kernel, hostname, CPU count, uptime, memory, and disk usage.
+- The latest Dmail Doctor report.
+- Recent Dmail application logs from a bounded in-memory buffer (500 events) and the newest 200 Stalwart log entries, when available.
+- The newest 100 audit-log summaries (actor/action/target/result/metadata), Domain/mailbox/queue counts, and collection notes.
+- A `redaction` section listing the active redaction rules.
+
+Redaction removes private-key blocks, sensitive key/value assignments (`password`, `secret`, `token`, `authorization`, `cookie`, API/access keys, webhook/relay/S3/TOTP secrets, etc.), Bearer/Basic token values, URL userinfo, `v1:` encrypted secrets, long hex keys, common access-key prefixes, and email local parts (`***@domain`). The bundle never includes mailbox content, raw environment secrets, or file contents such as `.env`/`config.json`. Downloading the bundle writes a `diagnostics.downloaded` audit entry. Because redaction is pattern-based, still review a bundle before posting it publicly.
+
 ## 13. Troubleshooting
 
 | Symptom | Likely cause | What to check |
@@ -441,6 +454,7 @@ Before handing the server to users:
 | Webmail rejects with too many recipients / message too large / too many attachments | Anti-abuse limits are lower than the message | Admin → Anti-abuse limits; adjust recipient or size caps |
 | Sender gets `452 4.4.5 Rate limit exceeded` or webmail returns 429 `send_rate_limited` | Per-user or per-sender-domain hourly throttle reached | Wait for the throttle window, check Admin → Anti-abuse limits, and inspect Stalwart logs for `smtp.rate-limit-exceeded` |
 | Queue warning shown in Anti-abuse card | Queue count reached Failure notifications threshold | Check Mail queue for stuck messages and notification settings; do not confuse with disk space |
+| Need to report a bug but cannot use shell | Want redacted logs/system info | Admin → Dmail Doctor → **Download diagnostics bundle**; attach it to the issue (no secrets or email content) |
 | Outbound mail is stuck in the queue | Relay credentials/TLS, blocked outbound port, or remote rejection | Outbound mail test result, Mail queue error, relay/provider logs |
 | Outbound relay saves but mail still uses direct delivery | Stalwart settings reload failed | Check Dmail logs, Stalwart route/strategy, and `dmail doctor` relay check |
 | Log viewer says logs are unavailable | Stalwart has no readable `Log` tracer directory | Re-run `scripts/setup.sh` or configure a Log tracer path readable by Stalwart |

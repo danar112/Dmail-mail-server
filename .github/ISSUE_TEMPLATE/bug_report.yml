@@ -7,6 +7,9 @@ body:
     attributes:
       value: |
         Do not include passwords, tokens, private keys, mailbox contents, or personal data.
+        If possible, attach the redacted diagnostics bundle from Admin → Dmail Doctor → Download
+        diagnostics bundle; it contains system info, Doctor results, and redacted Dmail/Stalwart
+        logs without passwords, tokens, email content, or private keys.
         For security vulnerabilities, follow SECURITY.md and report privately instead.
   - type: textarea
     id: summary
@@ -41,7 +44,7 @@ body:
     id: version
     attributes:
       label: Dmail version or commit
-      placeholder: "0.4.0-alpha.6 or commit SHA"
+      placeholder: "0.4.0-alpha.7 or commit SHA"
     validations:
       required: true
   - type: input

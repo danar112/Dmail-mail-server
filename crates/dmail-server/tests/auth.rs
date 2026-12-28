@@ -9222,3 +9222,87 @@ async fn antiabuse_limits_apply_to_webmail_and_map_stalwart_rate_errors() {
             .contains("Too many recipients")
     );
 }
+
+#[tokio::test]
+async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    let unauthenticated = app
+        .send(Method::GET, "/api/v1/admin/diagnostics", None, &[])
+        .await;
+    assert_eq!(unauthenticated.status, StatusCode::UNAUTHORIZED);
+
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    fake.logs.lock().expect("fake logs lock").push(json!({
+        "id": "l-diag",
+        "timestamp": "2026-12-28T06:00:00Z",
+        "level": "info",
+        "event": "smtp.diag",
+        "details": "Authorization: Bearer diag-bearer-secret password=diag-password user alice@example.com -----BEGIN PRIVATE KEY-----\nDIAGKEY\n-----END PRIVATE KEY-----"
+    }));
+    sqlx::query(
+        "INSERT INTO audit_logs (actor_type, action, target_type, target_id, result, metadata)
+         VALUES ('system', 'test.diag', 'test', '1', 'success', ?)",
+    )
+    .bind(r#"{"password":"audit-secret","email":"bob@example.com"}"#)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO audit_logs (actor_type, action, result, metadata)
+         VALUES ('system', 'test.diag.cookie', 'success', 'Cookie: session=audit-cookie; token=audit-token')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let response = app
+        .send(Method::GET, "/api/v1/admin/diagnostics", None, &[])
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
+    let bundle = &response.json;
+    assert_eq!(bundle["bundle_version"], 1);
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.7");
+    assert_eq!(bundle["dmail"]["setup_completed"], true);
+    assert_eq!(bundle["dmail"]["stalwart_configured"], true);
+    assert_eq!(bundle["counts"]["admins"], 1);
+    assert!(bundle["system"].is_object());
+    assert!(bundle["doctor"]["summary"].is_object());
+    assert!(bundle["environment"].is_object());
+    assert_eq!(bundle["environment"]["DMAIL_MASTER_KEY_SET"], "false");
+    assert!(bundle["dmail_logs"].is_array());
+    assert!(
+        bundle["stalwart_logs"]
+            .as_array()
+            .is_some_and(|logs| !logs.is_empty())
+    );
+    assert!(bundle["redaction"]["rules"].is_array());
+    let text = bundle.to_string();
+    for forbidden in [
+        "diag-bearer-secret",
+        "diag-password",
+        "DIAGKEY",
+        "alice@example.com",
+        "audit-secret",
+        "audit-cookie",
+        "audit-token",
+        "bob@example.com",
+        MASTER_KEY_HEX,
+        "test-setup-token-0123456789abcdef",
+        "stalwart-test-token",
+    ] {
+        assert!(!text.contains(forbidden), "diagnostics leaked: {forbidden}");
+    }
+    assert!(text.contains("[REDACTED]"), "{text}");
+    assert!(text.contains("***@example.com"), "{text}");
+    assert!(text.contains("test.diag"));
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_logs WHERE action = 'diagnostics.downloaded'")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(actions.len(), 1);
+}

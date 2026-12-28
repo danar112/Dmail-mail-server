@@ -4485,7 +4485,8 @@
 						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
 							Non-destructive checks for the Stalwart API, DNS records (A/AAAA, MX, SPF, DKIM,
 							DMARC, PTR), mail ports, TLS expiry, clock, disk, and memory. Secrets and message
-							content are never included.
+							content are never included. The diagnostics bundle adds redacted Dmail/Stalwart
+							logs, system info, the Doctor report, and recent audit summaries for bug reports.
 						</p>
 					</div>
 					<div class="flex flex-wrap gap-2">
@@ -4497,6 +4498,13 @@
 						>
 							{doctorLoading ? 'Running checks…' : 'Run Dmail Doctor'}
 						</button>
+						<a
+							href="/api/v1/admin/diagnostics"
+							download
+							class="{secondaryButtonClass} px-4 py-2 text-xs"
+						>
+							Download diagnostics bundle
+						</a>
 						{#if doctorReport}
 							<button
 								type="button"

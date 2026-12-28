@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.7] - 2026-12-28
+
+### Added
+
+- Add administrator diagnostics bundle download `GET /api/v1/admin/diagnostics` returning `dmail-diagnostics-<timestamp>.json` with `Content-Disposition: attachment`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`.
+- Bundle contents: Dmail version/build/setup state, whitelisted non-secret environment values plus `*_SET` booleans (never raw master/setup/Stalwart tokens), host/container OS/kernel/hostname/CPU/uptime/memory/disk information, latest Dmail Doctor report, recent Dmail logs captured by a bounded 500-entry in-memory tracing layer, newest 200 Stalwart log entries when available, newest 100 audit-log summaries, domain/mailbox/queue counts, collection notes, and a redaction-rules list.
+- Add pattern-based redaction for private-key blocks, sensitive key/value assignments (`password`, `secret`, `token`, `authorization`, `cookie`, API/access keys, webhook/relay/S3/TOTP secrets, etc.), Bearer/Basic token values, URL userinfo, encrypted `v1:` secrets, long hex keys, common access-key prefixes, and email local parts (`***@domain`). Raw environment secrets and message/file contents are never included.
+- Record each download in the audit log as `diagnostics.downloaded`.
+- Add **Download diagnostics bundle** link in the `/admin` Dmail Doctor card, update the bug-report issue template to request attaching the redacted bundle, and document bundle contents/redaction in `docs/INSTALL.md` and `README.md`.
+- Add unit tests for redaction, private-key blocks, JSON recursive redaction, and log capture; integration coverage for unauthenticated rejection, bundle contents, redaction of Stalwart/audit logs, raw-secret absence, environment whitelist flags, and download audit; verify the browser download, captured Dmail/Stalwart/audit logs, system/Doctor data, and absence of master/setup/Stalwart tokens live against Stalwart v1.3.2 in Docker and headless Chrome.
+
 ## [0.4.0-alpha.6] - 2026-12-28
 
 ### Added
@@ -327,7 +338,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.6...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.7...HEAD
+[0.4.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.7
 [0.4.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.6
 [0.4.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.5
 [0.4.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.4

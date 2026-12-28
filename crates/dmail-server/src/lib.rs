@@ -7,6 +7,7 @@ mod auth;
 mod backup;
 pub mod crypto;
 mod db;
+pub mod diagnostics;
 pub mod doctor;
 mod error;
 mod logs;
@@ -294,6 +295,7 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             axum::routing::delete(queue::delete_queued_message),
         )
         .route("/admin/doctor", get(admin::doctor))
+        .route("/admin/diagnostics", get(diagnostics::download_diagnostics))
         .route("/mail/auth/login", post(mail::login))
         .route("/mail/auth/totp", post(mail::verify_totp))
         .route("/mail/auth/logout", post(mail::logout))

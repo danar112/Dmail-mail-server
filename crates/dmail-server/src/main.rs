@@ -4,7 +4,7 @@ use dmail_server::{
     AppState, MasterKey, SERVICE_NAME, VERSION, app, connect_database, stalwart::StalwartClient,
 };
 use tokio::{net::TcpListener, signal};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
 const DEFAULT_DATABASE_PATH: &str = "data/dmail.db";
@@ -119,7 +119,12 @@ fn read_cookie_secure() -> Result<bool, Box<dyn std::error::Error>> {
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("dmail_server=info,tower_http=info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let capture = dmail_server::diagnostics::init_log_capture();
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(dmail_server::diagnostics::capture_layer(capture))
+        .init();
 }
 
 async fn shutdown_signal() {

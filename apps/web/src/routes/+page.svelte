@@ -58,7 +58,7 @@
 		{
 			title: 'Dmail Doctor',
 			description:
-				'Guided checks for DNS, ports, TLS, PTR, time sync, disk, memory, and relay connectivity, with clear next steps when something is wrong.',
+				'Guided checks for DNS, ports, TLS, PTR, time sync, disk, memory, and relay connectivity, plus a redacted diagnostics bundle for bug reports.',
 			icon: 'M3 12h4l2-7 4 14 2-7h6'
 		},
 		{
@@ -329,7 +329,7 @@
 						shortcuts, and compact density; admins can tune Stalwart's spam thresholds,
 						domain lists, and security policy, manage scheduled local/S3-compatible backups
 						with retention and restore CLI, configure email/webhook failure notifications, set
-						anti-abuse send/recipient/size limits, and recover locked-out accounts with the local
+						anti-abuse send/recipient/size limits, download redacted diagnostics, and recover locked-out accounts with the local
 						break-glass CLI. Verified updates and remaining hardening are next.
 					</p>
 				</div>
