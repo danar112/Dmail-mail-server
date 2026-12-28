@@ -102,6 +102,7 @@ pub(crate) struct UpdateMailPreferencesRequest {
     signature: Option<String>,
     density: Option<String>,
     keyboard_shortcuts: Option<bool>,
+    group_threads: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,6 +113,7 @@ pub(crate) struct MailPreferencesResponse {
     signature: Option<String>,
     density: String,
     keyboard_shortcuts: bool,
+    group_threads: bool,
     updated_at: Option<String>,
 }
 
@@ -719,6 +721,7 @@ pub(crate) async fn update_preferences(
         && payload.signature.is_none()
         && payload.density.is_none()
         && payload.keyboard_shortcuts.is_none()
+        && payload.group_threads.is_none()
     {
         return Err(ApiError::bad_request(
             "Choose at least one preference to update.",
@@ -807,11 +810,12 @@ pub(crate) async fn update_preferences(
     let keyboard_shortcuts = payload
         .keyboard_shortcuts
         .unwrap_or(current.keyboard_shortcuts);
+    let group_threads = payload.group_threads.unwrap_or(current.group_threads);
 
     sqlx::query(
         "INSERT INTO mailbox_preferences
-         (account_id, theme, language, timezone, signature, density, keyboard_shortcuts)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+         (account_id, theme, language, timezone, signature, density, keyboard_shortcuts, group_threads)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(account_id) DO UPDATE SET
              theme = excluded.theme,
              language = excluded.language,
@@ -819,6 +823,7 @@ pub(crate) async fn update_preferences(
              signature = excluded.signature,
              density = excluded.density,
              keyboard_shortcuts = excluded.keyboard_shortcuts,
+             group_threads = excluded.group_threads,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
     )
     .bind(&mailbox.account_id)
@@ -828,6 +833,7 @@ pub(crate) async fn update_preferences(
     .bind(&signature)
     .bind(&density)
     .bind(i64::from(keyboard_shortcuts))
+    .bind(i64::from(group_threads))
     .execute(&state.db)
     .await?;
     audit_mail(
@@ -849,7 +855,8 @@ async fn load_preferences(
     account_id: &str,
 ) -> Result<MailPreferencesResponse, ApiError> {
     let row = sqlx::query(
-        "SELECT theme, language, timezone, signature, density, keyboard_shortcuts, updated_at
+        "SELECT theme, language, timezone, signature, density, keyboard_shortcuts,
+                group_threads, updated_at
          FROM mailbox_preferences WHERE account_id = ?",
     )
     .bind(account_id)
@@ -863,6 +870,7 @@ async fn load_preferences(
             signature: row.try_get("signature")?,
             density: row.try_get("density")?,
             keyboard_shortcuts: row.try_get::<i64, _>("keyboard_shortcuts")? != 0,
+            group_threads: row.try_get::<i64, _>("group_threads")? != 0,
             updated_at: row.try_get("updated_at")?,
         },
         None => MailPreferencesResponse {
@@ -872,6 +880,7 @@ async fn load_preferences(
             signature: None,
             density: "comfortable".to_owned(),
             keyboard_shortcuts: true,
+            group_threads: true,
             updated_at: None,
         },
     })

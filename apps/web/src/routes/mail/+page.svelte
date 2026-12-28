@@ -20,6 +20,7 @@
 		saveMailDraft,
 		sendMailMessage,
 		updateMailMessage,
+		updateMailPreferences,
 		type BulkMailAction,
 		type MailAddress,
 		type MailFolder,
@@ -108,6 +109,7 @@
 	let draftSavedAt = $state('');
 	let confirmDiscardDraft = $state(false);
 	let preferences = $state<MailPreferences | null>(null);
+	let groupingBusy = $state(false);
 
 	let draftRevision = 0;
 	let draftSavedRevision = 0;
@@ -122,6 +124,7 @@
 	let realtimeRefreshBusy = false;
 	const density = $derived(preferences?.density ?? 'comfortable');
 	const shortcutsEnabled = $derived(preferences?.keyboard_shortcuts !== false);
+	const groupThreads = $derived(preferences?.group_threads !== false);
 
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
 	const selectedLabel = $derived(
@@ -132,7 +135,7 @@
 	const activeFolder = $derived(selectedLabelId === null ? selectedFolder : undefined);
 	const selectedFolderRole = $derived(activeFolder?.role ?? null);
 	const allPageSelected = $derived(
-		messages.length > 0 && messages.every((message) => selectedIds.has(message.id))
+		messages.length > 0 && messages.every((message) => messageSelected(message))
 	);
 	const junkFolderId = $derived(folders.find((folder) => folder.role === 'junk')?.id ?? '');
 	const trashFolderId = $derived(folders.find((folder) => folder.role === 'trash')?.id ?? '');
@@ -347,6 +350,46 @@
 		}
 	}
 
+	function messageSelectionIds(message: MailMessageSummary): string[] {
+		return message.thread_message_ids && message.thread_message_ids.length > 0
+			? message.thread_message_ids
+			: [message.id];
+	}
+
+	function messageSelected(message: MailMessageSummary): boolean {
+		return messageSelectionIds(message).every((id) => selectedIds.has(id));
+	}
+
+	function isListMessageUnread(message: MailMessageSummary): boolean {
+		return message.thread_unread > 0;
+	}
+
+	async function toggleGroupThreads() {
+		if (groupingBusy || listLoading) return;
+		groupingBusy = true;
+		actionError = '';
+		actionSuccess = '';
+		try {
+			const updated = await updateMailPreferences({ group_threads: !groupThreads });
+			preferences = updated;
+			position = 0;
+			selectedMessageId = null;
+			detail = null;
+			detailError = '';
+			clearThreadState();
+			clearSelection();
+			await loadMessages();
+			actionSuccess = updated.group_threads
+				? 'Conversation grouping enabled.'
+				: 'Conversation grouping disabled.';
+		} catch (error) {
+			if (await handleAuthError(error)) return;
+			actionError = messageFor(error);
+		} finally {
+			groupingBusy = false;
+		}
+	}
+
 	async function loadMessages() {
 		if (selectedLabelId === null && !selectedFolderId) {
 			messages = [];
@@ -362,13 +405,14 @@
 					: { mailbox_id: selectedFolderId }),
 				search: search.trim() || undefined,
 				quick_filter: quickFilter,
+				group_threads: groupThreads,
 				limit: PAGE_SIZE,
 				position
 			});
 			messages = result.items;
 			total = result.total;
 			if (selectedIds.size > 0) {
-				const visible = new Set(result.items.map((message) => message.id));
+				const visible = new Set(result.items.flatMap(messageSelectionIds));
 				const pruned = new Set([...selectedIds].filter((id) => visible.has(id)));
 				if (pruned.size !== selectedIds.size) selectedIds = pruned;
 			}
@@ -621,9 +665,23 @@
 				try {
 					await updateMailMessage(message.id, { read: true });
 					detail = { ...loaded, unread: false };
-					messages = messages.map((item) =>
-						item.id === message.id ? { ...item, unread: false } : item
-					);
+					messages = messages.map((item) => {
+						if (item.id === message.id) {
+							return {
+								...item,
+								unread: false,
+								thread_unread: Math.max(0, item.thread_unread - 1)
+							};
+						}
+						if (
+							item.thread_id &&
+							item.thread_id === message.thread_id &&
+							item.thread_message_ids.length > 0
+						) {
+							return { ...item, thread_unread: Math.max(0, item.thread_unread - 1) };
+						}
+						return item;
+					});
 					threadMessages = threadMessages.map((item) =>
 						item.id === message.id ? { ...item, unread: false } : item
 					);
@@ -658,19 +716,23 @@
 		confirmBulkDelete = false;
 	}
 
-	function toggleMessageSelection(messageId: string, selected: boolean) {
+	function toggleMessageSelection(message: MailMessageSummary, selected: boolean) {
 		const next = new Set(selectedIds);
-		if (selected) {
-			next.add(messageId);
-		} else {
-			next.delete(messageId);
+		for (const id of messageSelectionIds(message)) {
+			if (selected) {
+				next.add(id);
+			} else {
+				next.delete(id);
+			}
 		}
 		selectedIds = next;
 		confirmBulkDelete = false;
 	}
 
 	function toggleSelectAll() {
-		selectedIds = allPageSelected ? new Set() : new Set(messages.map((message) => message.id));
+		selectedIds = allPageSelected
+			? new Set()
+			: new Set(messages.flatMap(messageSelectionIds));
 		confirmBulkDelete = false;
 	}
 
@@ -741,16 +803,20 @@
 		actionSuccess = '';
 		confirmBulkDelete = false;
 		try {
-			const result = await bulkMailMessages({
-				ids,
-				action,
-				mailbox_id: action === 'move' ? moveTarget : undefined,
-				label_id: labelId
-			});
+			let updated = 0;
+			for (let index = 0; index < ids.length; index += 100) {
+				const result = await bulkMailMessages({
+					ids: ids.slice(index, index + 100),
+					action,
+					mailbox_id: action === 'move' ? moveTarget : undefined,
+					label_id: labelId
+				});
+				updated += result.updated;
+			}
 			if (selectedMessageId && ids.includes(selectedMessageId)) closeDetail();
 			selectedIds = new Set();
 			await loadFolders(false);
-			actionSuccess = `${result.updated} message${result.updated === 1 ? '' : 's'} ${bulkActionDescription(action, targetFolderName, labelName)}.`;
+			actionSuccess = `${updated} message${updated === 1 ? '' : 's'} ${bulkActionDescription(action, targetFolderName, labelName)}.`;
 		} catch (error) {
 			if (await handleAuthError(error)) return;
 			actionError = messageFor(error);
@@ -1621,7 +1687,7 @@
 				<div>
 					<h1 class="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">Mail</h1>
 					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-						{selectedLabel?.name ?? selectedFolder?.name ?? 'Mailbox'} · {total} message{total === 1 ? '' : 's'}
+						{selectedLabel?.name ?? selectedFolder?.name ?? 'Mailbox'} · {total} {groupThreads ? 'conversation' : 'message'}{total === 1 ? '' : 's'}
 					</p>
 				</div>
 				<button type="button" class={primaryButtonClass} onclick={() => void openCompose()}>
@@ -2038,20 +2104,34 @@
 						{/if}
 					</form>
 
-					<div class="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick filters">
-						{#each [{ value: 'all', label: 'All' }, { value: 'unread', label: 'Unread' }, { value: 'flagged', label: 'Starred' }, { value: 'attachments', label: 'Attachments' }] as filter (filter.value)}
-							<button
-								type="button"
-								class={quickFilter === filter.value
-									? 'rounded-full bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white'
-									: 'rounded-full border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'}
-								aria-pressed={quickFilter === filter.value}
-								disabled={listLoading || bulkBusy}
-								onclick={() => void setQuickFilter(filter.value as MailQuickFilter)}
-							>
-								{filter.label}
-							</button>
-						{/each}
+					<div class="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+						<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick filters">
+							{#each [{ value: 'all', label: 'All' }, { value: 'unread', label: 'Unread' }, { value: 'flagged', label: 'Starred' }, { value: 'attachments', label: 'Attachments' }] as filter (filter.value)}
+								<button
+									type="button"
+									class={quickFilter === filter.value
+										? 'rounded-full bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white'
+										: 'rounded-full border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'}
+									aria-pressed={quickFilter === filter.value}
+									disabled={listLoading || bulkBusy}
+									onclick={() => void setQuickFilter(filter.value as MailQuickFilter)}
+								>
+									{filter.label}
+								</button>
+							{/each}
+						</div>
+						<button
+							type="button"
+							class={groupThreads
+								? 'rounded-full bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white disabled:opacity-60'
+								: 'rounded-full border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'}
+							aria-pressed={groupThreads}
+							title="Group messages from the same conversation into one list row"
+							disabled={listLoading || bulkBusy || groupingBusy}
+							onclick={() => void toggleGroupThreads()}
+						>
+							{groupingBusy ? 'Updating…' : groupThreads ? 'Grouped' : 'Ungrouped'}
+						</button>
 					</div>
 
 					{#if selectedIds.size > 0}
@@ -2235,10 +2315,10 @@
 									<input
 										type="checkbox"
 										class="ml-1 mt-3 h-4 w-4 shrink-0 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
-										checked={selectedIds.has(message.id)}
+										checked={messageSelected(message)}
 										onchange={(event) =>
 											toggleMessageSelection(
-												message.id,
+												message,
 												(event.currentTarget as HTMLInputElement).checked
 											)}
 										disabled={bulkBusy}
@@ -2253,19 +2333,29 @@
 										onclick={() => void openMessage(message)}
 									>
 										<div class="flex items-start justify-between gap-2">
-											<span
-												class={message.unread
-													? 'min-w-0 truncate text-sm font-bold text-slate-900 dark:text-white'
-													: 'min-w-0 truncate text-sm font-medium text-slate-800 dark:text-slate-200'}
-											>
-												{senderLabel(message)}
+											<span class="flex min-w-0 items-center gap-1.5">
+												<span
+													class={isListMessageUnread(message)
+														? 'min-w-0 truncate text-sm font-bold text-slate-900 dark:text-white'
+														: 'min-w-0 truncate text-sm font-medium text-slate-800 dark:text-slate-200'}
+												>
+													{senderLabel(message)}
+												</span>
+												{#if message.thread_count > 1}
+													<span
+														class="shrink-0 rounded-full bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:bg-slate-700 dark:text-slate-200"
+														title={`Conversation with ${message.thread_count} messages${message.thread_unread > 0 ? `, ${message.thread_unread} unread` : ''}`}
+													>
+														{message.thread_count} msgs{#if message.thread_unread > 0} · {message.thread_unread} unread{/if}
+													</span>
+												{/if}
 											</span>
 											<span class="shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
 												{formatShortDate(message.received_at ?? message.sent_at)}
 											</span>
 										</div>
 										<p
-											class={message.unread
+											class={isListMessageUnread(message)
 												? 'mt-0.5 truncate text-sm font-semibold text-slate-900 dark:text-white'
 												: 'mt-0.5 truncate text-sm text-slate-700 dark:text-slate-200'}
 										>

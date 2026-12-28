@@ -1352,6 +1352,13 @@ async fn fake_jmap(
                     .as_str()
                     .cmp(&left["receivedAt"].as_str())
             });
+            if arguments["collapseThreads"].as_bool() == Some(true) {
+                let mut seen_threads = HashSet::new();
+                matched.retain(|email| {
+                    let thread_id = email["threadId"].as_str().unwrap_or_default().to_owned();
+                    seen_threads.insert(thread_id)
+                });
+            }
             let total = matched.len();
             let ids: Vec<Value> = matched
                 .into_iter()
@@ -4709,6 +4716,7 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     assert_eq!(preferences.json["signature"], Value::Null);
     assert_eq!(preferences.json["density"], "comfortable");
     assert_eq!(preferences.json["keyboard_shortcuts"], true);
+    assert_eq!(preferences.json["group_threads"], true);
     let bad_theme = app
         .send_mail_csrf(
             Method::PATCH,
@@ -4764,7 +4772,8 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
                 "timezone": "Asia/Jakarta",
                 "signature": "—\nAlice",
                 "density": "compact",
-                "keyboard_shortcuts": false
+                "keyboard_shortcuts": false,
+                "group_threads": false
             })),
         )
         .await;
@@ -4779,6 +4788,7 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     assert_eq!(saved_preferences.json["signature"], "—\nAlice");
     assert_eq!(saved_preferences.json["density"], "compact");
     assert_eq!(saved_preferences.json["keyboard_shortcuts"], false);
+    assert_eq!(saved_preferences.json["group_threads"], false);
     let preferences = app
         .send(Method::GET, "/api/v1/mail/preferences", None, &[])
         .await;
@@ -4786,6 +4796,7 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     assert_eq!(preferences.json["timezone"], "Asia/Jakarta");
     assert_eq!(preferences.json["density"], "compact");
     assert_eq!(preferences.json["keyboard_shortcuts"], false);
+    assert_eq!(preferences.json["group_threads"], false);
 
     let missing_csrf = app
         .send(
@@ -6431,7 +6442,7 @@ async fn webmail_threads_return_sorted_conversation_messages() {
         .await;
     assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
     {
-        let email = |id: &str, thread: &str, subject: &str, received: &str| {
+        let email = |id: &str, thread: &str, subject: &str, received: &str, seen: bool| {
             json!({
                 "id": id,
                 "threadId": thread,
@@ -6442,7 +6453,7 @@ async fn webmail_threads_return_sorted_conversation_messages() {
                 "receivedAt": received,
                 "sentAt": received,
                 "size": 42,
-                "keywords": {},
+                "keywords": if seen { json!({ "$seen": true }) } else { json!({}) },
                 "mailboxIds": { "f-inbox": true },
                 "hasAttachment": false,
                 "attachments": []
@@ -6455,10 +6466,10 @@ async fn webmail_threads_return_sorted_conversation_messages() {
             json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
         ];
         *fake.mail_emails.lock().expect("fake emails lock") = vec![
-            email("m1", "t1", "First reply", "2026-12-28T11:00:00Z"),
-            email("m2", "t1", "Thread root", "2026-12-28T09:00:00Z"),
-            email("m3", "t1", "Second reply", "2026-12-28T10:00:00Z"),
-            email("m4", "t2", "Separate", "2026-12-28T12:00:00Z"),
+            email("m1", "t1", "First reply", "2026-12-28T11:00:00Z", true),
+            email("m2", "t1", "Thread root", "2026-12-28T09:00:00Z", false),
+            email("m3", "t1", "Second reply", "2026-12-28T10:00:00Z", false),
+            email("m4", "t2", "Separate", "2026-12-28T12:00:00Z", false),
         ];
     }
     let login = app
@@ -6473,6 +6484,61 @@ async fn webmail_threads_return_sorted_conversation_messages() {
         )
         .await;
     assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+
+    let raw_list = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&group_threads=false",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(raw_list.status, StatusCode::OK, "{:?}", raw_list.json);
+    assert_eq!(raw_list.json["total"], 4);
+    assert_eq!(raw_list.json["items"].as_array().map(Vec::len), Some(4));
+
+    let grouped = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&group_threads=true",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(grouped.status, StatusCode::OK, "{:?}", grouped.json);
+    assert_eq!(grouped.json["total"], 2);
+    let grouped_items = grouped.json["items"].as_array().unwrap();
+    assert_eq!(grouped_items.len(), 2);
+    assert_eq!(grouped_items[0]["id"], "m4");
+    assert_eq!(grouped_items[0]["thread_count"], 1);
+    assert_eq!(grouped_items[0]["thread_unread"], 1);
+    assert_eq!(grouped_items[0]["thread_message_ids"], json!(["m4"]));
+    assert_eq!(grouped_items[1]["id"], "m1");
+    assert_eq!(grouped_items[1]["thread_count"], 3);
+    assert_eq!(grouped_items[1]["thread_unread"], 2);
+    let grouped_ids: Vec<&str> = grouped_items[1]["thread_message_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(grouped_ids.len(), 3);
+    assert!(grouped_ids.contains(&"m1"));
+    assert!(grouped_ids.contains(&"m2"));
+    assert!(grouped_ids.contains(&"m3"));
+
+    let paged = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&group_threads=true&limit=1",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(paged.status, StatusCode::OK);
+    assert_eq!(paged.json["total"], 2);
+    assert_eq!(paged.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(paged.json["items"][0]["id"], "m4");
 
     let thread = app
         .send(Method::GET, "/api/v1/mail/threads/t1", None, &[])
@@ -9265,7 +9331,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.7");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.8");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);

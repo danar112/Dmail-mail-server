@@ -68,6 +68,7 @@ export type MailPreferences = {
 	signature: string | null;
 	density: MailDensity;
 	keyboard_shortcuts: boolean;
+	group_threads: boolean;
 	updated_at: string | null;
 };
 
@@ -78,6 +79,7 @@ export type UpdateMailPreferencesInput = {
 	signature?: string;
 	density?: MailDensity;
 	keyboard_shortcuts?: boolean;
+	group_threads?: boolean;
 };
 
 export type MailFilterAction = 'move' | 'mark_read' | 'star' | 'delete';
@@ -218,6 +220,9 @@ export type MailMessageSummary = {
 	has_attachment: boolean;
 	mailbox_ids: string[];
 	label_keywords: string[];
+	thread_count: number;
+	thread_unread: number;
+	thread_message_ids: string[];
 };
 
 export type MailMessageDetail = MailMessageSummary & {
@@ -486,6 +491,7 @@ export function fetchMailMessages(options: {
 	label_id?: number;
 	search?: string;
 	quick_filter?: MailQuickFilter;
+	group_threads?: boolean;
 	limit?: number;
 	position?: number;
 }): Promise<MailMessageListResponse> {
@@ -495,6 +501,9 @@ export function fetchMailMessages(options: {
 	if (options.search) params.set('search', options.search);
 	if (options.quick_filter && options.quick_filter !== 'all') {
 		params.set('quick_filter', options.quick_filter);
+	}
+	if (options.group_threads !== undefined) {
+		params.set('group_threads', String(options.group_threads));
 	}
 	if (options.limit !== undefined) params.set('limit', String(options.limit));
 	if (options.position !== undefined) params.set('position', String(options.position));

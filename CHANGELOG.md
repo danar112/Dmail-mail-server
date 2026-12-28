@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.8] - 2026-12-28
+
+### Added
+
+- Add per-mailbox `group_threads` preference (default enabled) in `mailbox_preferences` via migration, exposed by `GET`/`PATCH /api/v1/mail/preferences` and editable in `/account` → **Preferences**.
+- Add conversation grouping in the webmail message list:
+  - `GET /api/v1/mail/messages?group_threads=true` sends JMAP `Email/query` `collapseThreads: true` so Stalwart paginates and totals by conversation; ungrouped requests remain raw message lists.
+  - Enrich grouped summaries with exact `thread_count` from Stalwart `Thread/get`, thread unread count from chunked `Email/get` keyword reads (newest up to 100 thread messages), and `thread_message_ids` for bulk actions.
+  - `/mail` shows grouped conversation rows with a `N msgs · U unread` badge, unread styling derived from the thread, **Grouped / Ungrouped** toggle next to quick filters, conversation counts in the header/pagination, and thread-wide selection checkboxes so bulk mark-read/star/archive/move/spam/label/delete actions apply to all selected thread messages. The existing reader Conversation panel works unchanged when a grouped row is opened.
+  - Account Preferences UI adds a **Group messages by conversation in webmail lists** checkbox; toggling from the message list persists through the same API and reloads the current page.
+- Update README/INSTALL/landing documentation, including a troubleshooting row for grouped/ungrouped list behaviour and notes on thread headers.
+- Extend automated tests for preferences default/update and grouped listing (deduplication, `thread_count`, `thread_unread`, `thread_message_ids`, total/pagination, ungrouped parity); verify real Stalwart `collapseThreads`, imported same-thread messages with mixed read state, grouped badge/select-all, toggle/reload persistence, and account preference sync live in Docker and headless Chrome.
+
 ## [0.4.0-alpha.7] - 2026-12-28
 
 ### Added
@@ -338,7 +351,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.7...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.8...HEAD
+[0.4.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.8
 [0.4.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.7
 [0.4.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.6
 [0.4.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.5

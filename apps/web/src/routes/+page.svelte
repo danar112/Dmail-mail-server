@@ -325,8 +325,8 @@
 						filters, and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
 						webmail MVP with rich-text compose, autosaved drafts, attachments, archive,
 						spam/not-spam feedback, bulk actions, custom labels, live refresh, optional
-						browser notifications, conversation-thread panels, quick filters, keyboard
-						shortcuts, and compact density; admins can tune Stalwart's spam thresholds,
+						browser notifications, conversation-thread panels, conversation grouping in
+						message lists, quick filters, keyboard shortcuts, and compact density; admins can tune Stalwart's spam thresholds,
 						domain lists, and security policy, manage scheduled local/S3-compatible backups
 						with retention and restore CLI, configure email/webhook failure notifications, set
 						anti-abuse send/recipient/size limits, download redacted diagnostics, and recover locked-out accounts with the local

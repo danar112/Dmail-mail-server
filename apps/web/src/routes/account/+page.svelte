@@ -86,6 +86,7 @@
 	let prefSignature = $state('');
 	let prefDensity = $state<MailDensity>('comfortable');
 	let prefShortcuts = $state(true);
+	let prefGroupThreads = $state(true);
 	let prefSaving = $state(false);
 	let prefError = $state('');
 	let prefSuccess = $state('');
@@ -162,6 +163,7 @@
 			prefSignature = nextPreferences.signature ?? '';
 			prefDensity = nextPreferences.density;
 			prefShortcuts = nextPreferences.keyboard_shortcuts;
+			prefGroupThreads = nextPreferences.group_threads;
 			applyTheme(nextPreferences.theme);
 			try {
 				const [nextFolders, nextFilters, nextVacation, nextLabels] = await Promise.all([
@@ -404,13 +406,15 @@
 				timezone: prefTimezone,
 				signature: prefSignature,
 				density: prefDensity,
-				keyboard_shortcuts: prefShortcuts
+				keyboard_shortcuts: prefShortcuts,
+				group_threads: prefGroupThreads
 			});
 			prefTheme = updated.theme;
 			prefTimezone = updated.timezone ?? '';
 			prefSignature = updated.signature ?? '';
 			prefDensity = updated.density;
 			prefShortcuts = updated.keyboard_shortcuts;
+			prefGroupThreads = updated.group_threads;
 			applyTheme(updated.theme);
 			prefSuccess = 'Preferences saved.';
 		} catch (error) {
@@ -709,7 +713,8 @@
 					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
 						Theme applies to Dmail pages in this browser. The timezone is used for message dates
 						in webmail, and the signature is added to new messages and replies. Choose compact
-						message-list density and optionally disable webmail keyboard shortcuts.
+						message-list density, optional conversation grouping, and optionally disable webmail
+						keyboard shortcuts.
 					</p>
 					<form class="mt-4" onsubmit={handleSavePreferences} novalidate>
 						{#if prefError}
@@ -743,6 +748,16 @@
 								</select>
 							</div>
 						</div>
+						<label class="mt-3 flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
+							<input
+								id="pref-group-threads"
+								type="checkbox"
+								bind:checked={prefGroupThreads}
+								class="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+								disabled={prefSaving}
+							/>
+							<span>Group messages by conversation in webmail lists</span>
+						</label>
 						<label class="mt-3 flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
 							<input
 								type="checkbox"

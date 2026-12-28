@@ -78,6 +78,7 @@ pub(crate) struct MessageQuery {
     label_id: Option<i64>,
     search: Option<String>,
     quick_filter: Option<String>,
+    group_threads: Option<bool>,
     limit: Option<usize>,
     position: Option<usize>,
 }
@@ -205,6 +206,9 @@ pub(crate) struct MessageSummary {
     has_attachment: bool,
     mailbox_ids: Vec<String>,
     label_keywords: Vec<String>,
+    thread_count: u64,
+    thread_unread: u64,
+    thread_message_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -328,6 +332,7 @@ pub(crate) async fn list_messages(
         1 => conditions.pop(),
         _ => Some(json!({ "operator": "AND", "conditions": conditions })),
     };
+    let group_threads = query.group_threads.unwrap_or(false);
     let mut arguments = Map::new();
     arguments.insert("accountId".to_owned(), json!(mailbox.account_id));
     arguments.insert(
@@ -337,6 +342,9 @@ pub(crate) async fn list_messages(
     arguments.insert("limit".to_owned(), json!(limit));
     arguments.insert("position".to_owned(), json!(position));
     arguments.insert("calculateTotal".to_owned(), json!(true));
+    if group_threads {
+        arguments.insert("collapseThreads".to_owned(), json!(true));
+    }
     if let Some(filter) = filter {
         arguments.insert("filter".to_owned(), filter);
     }
@@ -366,7 +374,10 @@ pub(crate) async fn list_messages(
         }));
     }
 
-    let summaries = fetch_summaries(&jmap, &mailbox.account_id, &ids).await?;
+    let mut summaries = fetch_summaries(&jmap, &mailbox.account_id, &ids).await?;
+    if group_threads {
+        enrich_thread_summaries(&jmap, &mailbox.account_id, &mut summaries).await?;
+    }
     let by_id: std::collections::HashMap<String, MessageSummary> = summaries
         .into_iter()
         .map(|item| (item.id.clone(), item))
@@ -2327,7 +2338,134 @@ fn parse_summary(value: &Value) -> MessageSummary {
             .unwrap_or(false),
         mailbox_ids,
         label_keywords,
+        thread_count: 1,
+        thread_unread: u64::from(unread),
+        thread_message_ids: Vec::new(),
     }
+}
+
+async fn enrich_thread_summaries(
+    jmap: &UserJmap,
+    account_id: &str,
+    summaries: &mut [MessageSummary],
+) -> Result<(), ApiError> {
+    const MAX_THREAD_LIST_MESSAGES: usize = 100;
+    for summary in summaries.iter_mut() {
+        summary.thread_count = 1;
+        summary.thread_unread = u64::from(summary.unread);
+        summary.thread_message_ids = vec![summary.id.clone()];
+    }
+    let mut thread_ids = Vec::new();
+    let mut seen_threads = HashSet::new();
+    for summary in summaries.iter() {
+        if let Some(thread_id) = &summary.thread_id
+            && seen_threads.insert(thread_id.clone())
+        {
+            thread_ids.push(thread_id.clone());
+        }
+    }
+    if thread_ids.is_empty() {
+        return Ok(());
+    }
+    let result = jmap
+        .call(
+            "Thread/get",
+            json!({ "accountId": account_id, "ids": thread_ids }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    let mut thread_map: HashMap<String, Vec<String>> = HashMap::new();
+    for thread in result
+        .get("list")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(thread_id) = thread.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let email_ids = thread
+            .get("emailIds")
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !email_ids.is_empty() {
+            thread_map.insert(thread_id.to_owned(), email_ids);
+        }
+    }
+    let mut fetch_ids = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut per_thread: HashMap<String, Vec<String>> = HashMap::new();
+    for (thread_id, email_ids) in &thread_map {
+        let start = email_ids.len().saturating_sub(MAX_THREAD_LIST_MESSAGES);
+        let subset = email_ids[start..].to_vec();
+        for id in &subset {
+            if seen_ids.insert(id.clone()) {
+                fetch_ids.push(id.clone());
+            }
+        }
+        per_thread.insert(thread_id.clone(), subset);
+    }
+    let mut unread_by_id: HashMap<String, bool> = HashMap::new();
+    for chunk in fetch_ids.chunks(100) {
+        let get = jmap
+            .call(
+                "Email/get",
+                json!({
+                    "accountId": account_id,
+                    "ids": chunk,
+                    "properties": ["id", "keywords"]
+                }),
+            )
+            .await
+            .map_err(map_user_jmap_error)?;
+        for email in get
+            .get("list")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = email.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let seen = email
+                .get("keywords")
+                .and_then(Value::as_object)
+                .and_then(|keywords| keywords.get("$seen"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            unread_by_id.insert(id.to_owned(), !seen);
+        }
+    }
+    for summary in summaries.iter_mut() {
+        let Some(thread_id) = &summary.thread_id else {
+            continue;
+        };
+        let Some(all_ids) = thread_map.get(thread_id) else {
+            continue;
+        };
+        let mut subset = per_thread
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_else(|| vec![summary.id.clone()]);
+        if !subset.iter().any(|id| id == &summary.id) {
+            subset.push(summary.id.clone());
+        }
+        summary.thread_count = u64::try_from(all_ids.len()).unwrap_or(u64::MAX).max(1);
+        summary.thread_unread = subset
+            .iter()
+            .filter(|id| unread_by_id.get(*id).copied().unwrap_or(false))
+            .count() as u64;
+        if unread_by_id.is_empty() && summary.unread {
+            summary.thread_unread = 1;
+        }
+        summary.thread_message_ids = subset;
+    }
+    Ok(())
 }
 
 fn parse_addresses(value: Option<&Value>) -> Vec<EmailAddress> {
