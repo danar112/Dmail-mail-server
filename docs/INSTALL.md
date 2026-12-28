@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.4`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.5`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -15,10 +15,11 @@ This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre
 6. [First-run setup](#6-first-run-setup)
 7. [Connect a mail client](#7-connect-a-mail-client)
 8. [Backups](#8-backups)
-9. [Updates](#9-updates)
-10. [Verification](#10-verification)
-11. [Troubleshooting](#11-troubleshooting)
-12. [Upgrade, rollback, and uninstall](#12-upgrade-rollback-and-uninstall)
+9. [Failure notifications](#9-failure-notifications)
+10. [Updates](#10-updates)
+11. [Verification](#11-verification)
+12. [Troubleshooting](#12-troubleshooting)
+13. [Upgrade, rollback, and uninstall](#13-upgrade-rollback-and-uninstall)
 
 ## 1. Requirements
 
@@ -160,7 +161,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.4` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.5` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -184,16 +185,17 @@ Automatic update installation requires systemd on the host and is planned. Until
 4. Create a test mailbox. You can add single-destination aliases, set one catch-all address per domain, and create mailing lists/distribution groups for multiple recipients.
 5. In **Outbound mail** (superadmin only), choose direct MX delivery or an authenticated SMTP relay. Relay passwords are encrypted at rest and never displayed again; use **Test relay connection** to verify DNS, TLS, and AUTH before saving. Changes apply through Stalwart's `ReloadSettings` action. In **Security policy** (superadmin only), tune admin/mailbox session hours, idle timeouts, failed-login lockouts, and minimum password lengths; changes apply to new logins, lockout calculations, password changes/creation, and the next request's idle check. In **Antispam settings**, administrators can enable or disable Stalwart's spam filter, set spam/reject/discard thresholds (0 disables reject/discard), toggle trusted contacts/replies, and manage blocked/trusted domain lists (exact domains or `*.domain`, up to 100 each). Domain lists sync to Stalwart's `blocked-domains`/`trusted-domains` lookup namespaces and trigger `ReloadLookupStores`; no antivirus engine is included.
 6. In **Backup & restore** (superadmin only), keep the default local shared-volume target or select **S3-compatible storage** and fill endpoint, region, bucket, key prefix, access key ID, and secret key. Use **Test S3 connection** before saving, set the schedule interval and successful-run retention, save, then use **Backup now** and confirm the history shows a successful run with Stalwart and Dmail artifact sizes. See [Backups](#8-backups) for what is included and the restore runbook.
-7. Use **Mail queue** to inspect blocked messages, see recipient errors, retry delivery, or cancel a message, and **Server and delivery logs** to search recent Stalwart events by text or level.
-8. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients. **Open webmail** takes them to `/mail` to browse folders, read and search mail, compose/send in rich-text or plain-text mode with optional attachments (up to 10 files / 10 MB total), reply, reply all, forward, flag, move, delete, and download attachments. Compose drafts save automatically to Stalwart's Drafts folder, can be reopened with recipients, Bcc, body, and attachments intact, and are removed after sending or when discarded; rich messages include both text and sanitized HTML parts. Use message checkboxes or **Select all on page** to run bulk actions (mark read/unread, star/unstar, archive, move, mark spam/not spam, add/remove label, delete). **Archive** creates a role-`archive` folder named `Archive` in Stalwart on first use. **Mark spam** moves messages to Junk and sets `$junk`; **Not spam** moves them to Inbox and sets `$notjunk`; these feed Stalwart's native spam classifier when it is enabled. Under **Mail labels** on `/account`, users can create up to 30 labels and delete them with confirmation; `/mail` shows labels in the sidebar, lets the reader toggle them, adds/removes them in bulk, and filters messages by label across folders. Label definitions live in Dmail SQLite and message membership uses Stalwart keyword atoms (`dmail-label-*`); deleting a label also removes its keyword from matching messages. `/mail` refreshes automatically through an authenticated SSE stream backed by Stalwart JMAP change tracking, with a 15-second polling fallback if the stream is unavailable. **Enable notifications** in the webmail header asks the browser for permission and then shows sender/subject notifications when inbox unread mail increases; notifications are optional and never sent without permission. When reading a message that belongs to a multi-message conversation, the reader shows a **Conversation** panel listing the thread in chronological order; click another entry to switch the open message. Single-message threads do not show the panel. Use the **All / Unread / Starred / Attachments** quick-filter buttons above the message list, or keyboard shortcuts when enabled (`c` compose, `/` search, `j`/`k` next/previous, `r`/`a`/`f` reply/reply all/forward, `u` read/unread, `s` star, `e` archive, `Esc` close/clear). `/account` → **Preferences** lets each user choose **Comfortable** or **Compact** message-list density and enable/disable keyboard shortcuts. HTML is rendered in a sandboxed frame with remote images blocked until explicitly loaded; attachments are not scanned for malware. Theme, timezone, and email signature can be set under **Preferences** on `/account`. Under **Vacation auto-reply** they can enable an auto-reply, and under **Mail filters** they can create simple rules (From/To/Subject/Body contains → move to folder, mark read, star, or delete). Dmail compiles filters and vacation together into one active Sieve script named `dmail-filters` in Stalwart; avoid editing that script outside Dmail.
-9. Run **Dmail Doctor** from the admin console, or from the host:
+7. In **Failure notifications** (superadmin only), enable the background monitors and choose an administrator email address and/or a webhook URL. Enter an optional From address and webhook signing secret, tune the disk, TLS expiry, queue, and cooldown thresholds, save, then press **Send test notification** and confirm **Recent deliveries** shows Delivered. See [Failure notifications](#9-failure-notifications).
+8. Use **Mail queue** to inspect blocked messages, see recipient errors, retry delivery, or cancel a message, and **Server and delivery logs** to search recent Stalwart events by text or level.
+9. Tell mailbox users to sign in at `https://mail.example.com/account/login`. From `/account` they can change their display name and password, enable Dmail web TOTP with recovery codes, and create labeled app passwords with optional expiry for mail clients. **Open webmail** takes them to `/mail` to browse folders, read and search mail, compose/send in rich-text or plain-text mode with optional attachments (up to 10 files / 10 MB total), reply, reply all, forward, flag, move, delete, and download attachments. Compose drafts save automatically to Stalwart's Drafts folder, can be reopened with recipients, Bcc, body, and attachments intact, and are removed after sending or when discarded; rich messages include both text and sanitized HTML parts. Use message checkboxes or **Select all on page** to run bulk actions (mark read/unread, star/unstar, archive, move, mark spam/not spam, add/remove label, delete). **Archive** creates a role-`archive` folder named `Archive` in Stalwart on first use. **Mark spam** moves messages to Junk and sets `$junk`; **Not spam** moves them to Inbox and sets `$notjunk`; these feed Stalwart's native spam classifier when it is enabled. Under **Mail labels** on `/account`, users can create up to 30 labels and delete them with confirmation; `/mail` shows labels in the sidebar, lets the reader toggle them, adds/removes them in bulk, and filters messages by label across folders. Label definitions live in Dmail SQLite and message membership uses Stalwart keyword atoms (`dmail-label-*`); deleting a label also removes its keyword from matching messages. `/mail` refreshes automatically through an authenticated SSE stream backed by Stalwart JMAP change tracking, with a 15-second polling fallback if the stream is unavailable. **Enable notifications** in the webmail header asks the browser for permission and then shows sender/subject notifications when inbox unread mail increases; notifications are optional and never sent without permission. When reading a message that belongs to a multi-message conversation, the reader shows a **Conversation** panel listing the thread in chronological order; click another entry to switch the open message. Single-message threads do not show the panel. Use the **All / Unread / Starred / Attachments** quick-filter buttons above the message list, or keyboard shortcuts when enabled (`c` compose, `/` search, `j`/`k` next/previous, `r`/`a`/`f` reply/reply all/forward, `u` read/unread, `s` star, `e` archive, `Esc` close/clear). `/account` → **Preferences** lets each user choose **Comfortable** or **Compact** message-list density and enable/disable keyboard shortcuts. HTML is rendered in a sandboxed frame with remote images blocked until explicitly loaded; attachments are not scanned for malware. Theme, timezone, and email signature can be set under **Preferences** on `/account`. Under **Vacation auto-reply** they can enable an auto-reply, and under **Mail filters** they can create simple rules (From/To/Subject/Body contains → move to folder, mark read, star, or delete). Dmail compiles filters and vacation together into one active Sieve script named `dmail-filters` in Stalwart; avoid editing that script outside Dmail.
+10. Run **Dmail Doctor** from the admin console, or from the host:
    ```bash
    cd /opt/dmail
    sudo docker compose exec dmail dmail doctor
    sudo docker compose exec dmail dmail doctor --json
    ```
    Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed.
-10. Server failure notifications, anti-abuse limits, webmail polish (thread grouping in message lists), and verified automatic updates are planned for later pre-releases.
+11. Anti-abuse limits, webmail polish (thread grouping in message lists), and verified automatic updates are planned for later pre-releases.
 
 ### Break-glass administrator recovery
 
@@ -330,7 +332,38 @@ Restore into a clean VPS also means restoring `.env`, `secrets/stalwart-admin.js
 - Before upgrading Dmail, keep a copy of `.env`, `secrets/`, `config.json`, a Dmail snapshot, and a Stalwart backup outside the server.
 - Do not rotate or lose `DMAIL_MASTER_KEY` without re-entering encrypted secrets. The current pre-release does not encrypt the backup files themselves; if you need client-side backup encryption, encrypt the local volume/bucket objects or wait for the planned backup-encryption key support.
 
-## 9. Updates
+## 9. Failure notifications
+
+Dmail can alert the administrator by email and/or webhook when something needs attention. Configure it as a superadmin under **Admin → Failure notifications** (`/admin`), or through `GET`/`PUT /api/v1/admin/notifications` and `POST /api/v1/admin/notifications/test`.
+
+| Option | Default | Behaviour |
+|---|---|---|
+| Enable background monitors | off | Runs checks every 60 seconds while enabled; manual test works with saved channel settings even when monitors are off |
+| Email administrator | off | Sends plain-text alerts through Stalwart's local SMTP listener (`stalwart:25` in Compose; override with `DMAIL_NOTIFICATION_SMTP_HOST` / `DMAIL_NOTIFICATION_SMTP_PORT`) |
+| Administrator email | — | Required for the email channel |
+| From address | derived | Optional sender; defaults to `dmail-notifications@$DMAIL_MAIL_HOSTNAME` (`dmail-notifications@localhost` if unset) |
+| Webhook | off | HTTP POST JSON to an HTTP(S) URL; redirects are rejected, timeouts are 10 seconds, and URL credentials/control characters/link-local or unspecified literal hosts are rejected |
+| Webhook signing secret | — | Optional; encrypted at rest, never returned by the API/UI, and sent as `X-Dmail-Signature: sha256=<hex>` over the raw request body |
+| Low disk free-space (%) | 10 | Alerts when free space on `/data` (or `/` outside the container) is at or below the threshold |
+| Certificate expiry (days) | 14 | Checks the TLS certificate on `$DMAIL_MAIL_HOSTNAME:993` (requires DNS resolution and `openssl` in the Dmail image) |
+| Queue alert threshold | 100 | Alerts when Stalwart's outbound `QueuedMessage` total reaches the threshold |
+| Cooldown (minutes) | 60 | Minimum gap between deliveries for the same event type; prevents alert storms |
+
+Events monitored:
+
+- `backup.failed` — queued as soon as a backup run fails (includes run id, trigger, target, and sanitized error; no S3 or other secrets).
+- `disk.low` — free space threshold exceeded.
+- `certificate.expiring` — certificate expires within the configured number of days (or already expired).
+- `queue.high` — Stalwart queue total reaches the configured threshold.
+- `service.down` — Stalwart management API cannot be reached or rejects the request.
+- `test` — sent only by **Send test notification**; uses the last **saved** channel configuration.
+
+Each channel is attempted up to three times with bounded backoff (0.3 s, 0.9 s); redirects and permanent 4xx responses are not retried. Email uses a minimal SMTP submission to the local Stalwart listener, and webhook payloads contain only the event type, severity, title, message, timestamp, instance hostname, and small event metadata. They never include mailbox content, passwords, tokens, webhook secrets, or other credentials. **Recent deliveries** shows the last 25 attempts with status, attempt count, and error.
+
+> [!NOTE]
+> Dmail cannot send an alert while its own container is stopped or the host is down. Use an external uptime monitor/watchdog for that failure mode. Email notifications also depend on Stalwart's local SMTP listener accepting mail from the Dmail container; verify with **Send test notification** after changing network or SMTP settings.
+
+## 10. Updates
 
 > [!NOTE]
 > Planned for Dmail `1.0.0`. The update system is implemented by `dmail-updater`, a host-side service that is the only component allowed to talk to Docker Engine.
@@ -348,7 +381,7 @@ The following are never automated: pre-releases, major versions, releases marked
 
 To disable update checks or change the mode, open **Admin → Settings → Updates**.
 
-## 10. Verification
+## 11. Verification
 
 > [!NOTE]
 > `dmail doctor` is available in current pre-releases; the full end-to-end verification flow will be finalized for Dmail `1.0.0`.
@@ -364,7 +397,7 @@ Before handing the server to users:
 7. Confirm that only the intended ports are reachable from the public internet.
 8. Check RAM usage after 24 hours of operation and compare it with the published benchmark; investigate significant growth or OOM risk rather than targeting a fixed 500 MB/1 GB cap, and make sure all planned security and operational features remain enabled.
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 | Symptom | Likely cause | What to check |
 |---|---|---|
@@ -380,12 +413,13 @@ Before handing the server to users:
 | Docker ports are reachable despite UFW rules | Docker bypasses UFW | `DOCKER-USER` chain or provider firewall |
 | TOTP codes are rejected | Clock not synchronized | `timedatectl status`, start NTP |
 | Backup fails | Wrong credentials, bucket permissions, missing shared backup volume, or no disk space | Backup history error, connection test, S3 permissions, `df -h`, Compose mounts for `/backups` |
+| Notification test fails | Wrong SMTP host/port, recipient rejected, webhook URL unreachable or redirecting, or webhook returned 4xx/5xx | Recent deliveries error, `DMAIL_NOTIFICATION_SMTP_HOST`/`PORT`, webhook endpoint logs, `docker compose logs dmail` |
 | Outbound mail is stuck in the queue | Relay credentials/TLS, blocked outbound port, or remote rejection | Outbound mail test result, Mail queue error, relay/provider logs |
 | Outbound relay saves but mail still uses direct delivery | Stalwart settings reload failed | Check Dmail logs, Stalwart route/strategy, and `dmail doctor` relay check |
 | Log viewer says logs are unavailable | Stalwart has no readable `Log` tracer directory | Re-run `scripts/setup.sh` or configure a Log tracer path readable by Stalwart |
 | Filter or vacation reply does not apply | `dmail-filters` script was edited or another Sieve script is active | Re-save a filter/vacation setting in `/account` so Dmail recompiles and activates `dmail-filters` |
 
-## 12. Upgrade, rollback, and uninstall
+## 13. Upgrade, rollback, and uninstall
 
 > [!NOTE]
 > Detailed runbooks will be added before Dmail `1.0.0`. In the current pre-alpha, automatic updates are not available; treat every pre-release as an evaluation build and keep `.env`, `secrets/`, `config.json`, and the Docker volumes (or current backups) backed up before changing versions.

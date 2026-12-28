@@ -1312,6 +1312,13 @@ async fn finish_backup(
                 return;
             }
             tracing::warn!(run_id, trigger, target = settings.target.as_str(), error = %message, "backup failed");
+            crate::notifications::notify_backup_failed(
+                state,
+                run_id,
+                trigger,
+                settings.target.as_str(),
+                &message,
+            );
         }
     }
 }

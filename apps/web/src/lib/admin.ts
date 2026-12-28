@@ -131,6 +131,72 @@ export type SecurityPolicy = {
 	updated_at: string | null;
 };
 
+export type NotificationSettings = {
+	enabled: boolean;
+	email_enabled: boolean;
+	email_recipient: string | null;
+	email_sender: string | null;
+	webhook_enabled: boolean;
+	webhook_url: string | null;
+	webhook_secret_set: boolean;
+	disk_low_percent: number;
+	certificate_expiry_days: number;
+	queue_high_threshold: number;
+	cooldown_minutes: number;
+	updated_at: string | null;
+};
+
+export type NotificationDelivery = {
+	id: number;
+	event_type: string;
+	channel: 'email' | 'webhook';
+	status: 'success' | 'failed';
+	attempts: number;
+	error: string | null;
+	created_at: string;
+	finished_at: string;
+};
+
+export type NotificationState = {
+	event_type: string;
+	last_notified_at: string;
+	last_status: 'success' | 'failed';
+	last_error: string | null;
+};
+
+export type NotificationDashboard = {
+	settings: NotificationSettings;
+	deliveries: NotificationDelivery[];
+	states: NotificationState[];
+};
+
+export type UpdateNotificationsInput = {
+	enabled: boolean;
+	email_enabled: boolean;
+	email_recipient?: string;
+	email_sender?: string;
+	webhook_enabled: boolean;
+	webhook_url?: string;
+	webhook_secret?: string;
+	disk_low_percent: number;
+	certificate_expiry_days: number;
+	queue_high_threshold: number;
+	cooldown_minutes: number;
+};
+
+export type NotificationChannelResult = {
+	channel: string;
+	ok: boolean;
+	attempts: number;
+	error: string | null;
+};
+
+export type NotificationTestResult = {
+	ok: boolean;
+	message: string;
+	results: NotificationChannelResult[];
+};
+
 export type BackupTarget = 'local' | 's3';
 
 export type BackupSettings = {
@@ -425,6 +491,25 @@ export function updateSecurityPolicy(
 	return apiRequest<SecurityPolicy>('/api/v1/admin/security', {
 		method: 'PUT',
 		body: input
+	});
+}
+
+export function fetchNotifications(): Promise<NotificationDashboard> {
+	return apiRequest<NotificationDashboard>('/api/v1/admin/notifications');
+}
+
+export function updateNotificationSettings(
+	input: UpdateNotificationsInput
+): Promise<NotificationDashboard> {
+	return apiRequest<NotificationDashboard>('/api/v1/admin/notifications', {
+		method: 'PUT',
+		body: input
+	});
+}
+
+export function testNotifications(): Promise<NotificationTestResult> {
+	return apiRequest<NotificationTestResult>('/api/v1/admin/notifications/test', {
+		method: 'POST'
 	});
 }
 

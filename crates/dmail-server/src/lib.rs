@@ -12,6 +12,7 @@ mod logs;
 mod mail;
 mod mail_labels;
 mod mail_rules;
+mod notifications;
 mod outbound;
 mod password;
 mod queue;
@@ -43,6 +44,7 @@ pub use backup::{restore_sqlite_snapshot, spawn_backup_scheduler};
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
 use doctor::DoctorSettings;
+pub use notifications::{run_notification_monitor_tick, spawn_notification_monitor};
 use stalwart::StalwartClient;
 
 /// Short service name used in health and metadata responses.
@@ -72,6 +74,8 @@ pub struct AppState {
     pub(crate) backup_dir: Arc<PathBuf>,
     pub(crate) stalwart_backup_path: Arc<PathBuf>,
     pub(crate) backup_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) notification_smtp_host: Arc<str>,
+    pub(crate) notification_smtp_port: u16,
 }
 
 impl AppState {
@@ -87,6 +91,17 @@ impl AppState {
         let stalwart_backup_path = std::env::var_os("DMAIL_STALWART_BACKUP_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| backup_dir.join("stalwart"));
+        let notification_smtp_host: Arc<str> = std::env::var("DMAIL_NOTIFICATION_SMTP_HOST")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_owned())
+            .into();
+        let notification_smtp_port = std::env::var("DMAIL_NOTIFICATION_SMTP_PORT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(25);
         Self {
             db,
             setup_token: setup_token.map(Arc::from),
@@ -97,6 +112,8 @@ impl AppState {
             backup_dir: Arc::new(backup_dir),
             stalwart_backup_path: Arc::new(stalwart_backup_path),
             backup_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            notification_smtp_host,
+            notification_smtp_port,
         }
     }
 
@@ -121,6 +138,14 @@ impl AppState {
     pub fn with_backup_paths(mut self, backup_dir: PathBuf, stalwart_backup_path: PathBuf) -> Self {
         self.backup_dir = Arc::new(backup_dir);
         self.stalwart_backup_path = Arc::new(stalwart_backup_path);
+        self
+    }
+
+    /// Configure the local SMTP host used for notification emails.
+    #[must_use]
+    pub fn with_notification_smtp(mut self, host: String, port: u16) -> Self {
+        self.notification_smtp_host = host.into();
+        self.notification_smtp_port = port;
         self
     }
 }
@@ -247,6 +272,14 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         )
         .route("/admin/backups/test", post(backup::test_backup_connection))
         .route("/admin/backups/run", post(backup::run_backup_now))
+        .route(
+            "/admin/notifications",
+            get(notifications::get_notifications).put(notifications::update_notifications),
+        )
+        .route(
+            "/admin/notifications/test",
+            post(notifications::test_notifications),
+        )
         .route("/admin/logs", get(logs::list_logs))
         .route("/admin/queue", get(queue::list_queue))
         .route("/admin/queue/{id}/retry", post(queue::retry_queued_message))

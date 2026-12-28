@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.5] - 2026-12-28
+
+### Added
+
+- Add superadmin failure notification APIs backed by new `notification_settings`, `notification_states`, and `notification_deliveries` migrations:
+  - `GET`/`PUT /api/v1/admin/notifications` for channel settings, thresholds, cooldown, last-delivery history, and per-event cooldown state.
+  - `POST /api/v1/admin/notifications/test` to deliver a test notification through the saved email/webhook channels and record results.
+  - Audit actions `notification.settings_updated` and `notification.tested`; stored channel secret is encrypted with `DMAIL_MASTER_KEY` and never returned.
+- Add failure notification delivery:
+  - Email via a minimal local SMTP client using Stalwart's SMTP listener (`DMAIL_NOTIFICATION_SMTP_HOST`/`DMAIL_NOTIFICATION_SMTP_PORT`, Compose defaults to `stalwart:25`), with configurable recipient and optional sender (defaults to `dmail-notifications@$DMAIL_MAIL_HOSTNAME`).
+  - Webhook HTTP POST JSON payloads with event metadata only, optional HMAC-SHA256 signing (`X-Dmail-Signature: sha256=...`), strict URL validation (HTTP/HTTPS only, no URL credentials/fragments/control chars, rejects link-local/unspecified/broadcast/multicast literal hosts), 10-second timeout, no redirect following, and bounded retries (3 attempts with 0.3 s/0.9 s backoff; permanent 4xx/redirect errors are not retried).
+  - Per-event cooldown (default 60 minutes) to prevent alert storms, delivery attempt history (last 25), and per-event status tracking.
+- Add background monitor (runs every 60 seconds when enabled) for:
+  - `backup.failed` (queued from backup run failure handling, with sanitized error and run metadata),
+  - `disk.low` using free-space percentage on `/data` or `/`,
+  - `certificate.expiring` on the configured mail hostname port 993 (`DMAIL_MAIL_HOSTNAME`, using OpenSSL),
+  - `queue.high` when Stalwart `QueuedMessage` total reaches the threshold,
+  - `service.down` when the Stalwart management API stops responding,
+  - plus manual `test` events.
+- Add a **Failure notifications** card in `/admin` for superadmins with enable/channel toggles, administrator email and sender, webhook URL and encrypted signing secret, disk/TLS/queue/cooldown controls, client-side validation, saved-configuration test delivery results with per-channel attempts/errors, and recent delivery history. Explain that Dmail cannot alert while its own container is down.
+- Add Compose environment defaults `DMAIL_NOTIFICATION_SMTP_HOST=stalwart` and `DMAIL_NOTIFICATION_SMTP_PORT=25`, plus `docs/INSTALL.md` failure-notification settings, events, payload/security behavior, and troubleshooting guidance.
+- Add unit/integration coverage for webhook URL/email/range validation, HMAC payload signing, redirect rejection, bounded retries, email SMTP delivery, queue monitor with cooldown suppression, service-down detection, backup-failure hook, secret encryption/hiding, superadmin-only access, and audit records; verify the UI/API and background monitor live against Stalwart v1.3.2 in Docker and headless Chrome.
+
 ## [0.4.0-alpha.4] - 2026-12-28
 
 ### Added
@@ -290,7 +313,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.4...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.5...HEAD
+[0.4.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.5
 [0.4.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.4
 [0.4.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.3
 [0.4.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.2

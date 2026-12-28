@@ -22,6 +22,7 @@
 		fetchLogs,
 		fetchMailboxes,
 		fetchMailingLists,
+		fetchNotifications,
 		fetchOutbound,
 		fetchOverview,
 		fetchQueue,
@@ -31,11 +32,13 @@
 		runBackupNow,
 		setDomainCatchAll,
 		testBackupConnection,
+		testNotifications,
 		testOutbound,
 		updateAntispam,
 		updateBackupSettings,
 		updateMailbox,
 		updateMailingList,
+		updateNotificationSettings,
 		updateOutbound,
 		updateSecurityPolicy,
 		type AdminListItem,
@@ -50,6 +53,8 @@
 		type Mailbox,
 		type MailboxAlias,
 		type MailingList,
+		type NotificationDashboard,
+		type NotificationTestResult,
 		type OutboundSettings,
 		type OutboundTestResult,
 		type Overview,
@@ -157,6 +162,26 @@
 	let backupS3SecretKey = $state('');
 	let backupS3SecretSet = $state(false);
 	let backupPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+	let notifications = $state<NotificationDashboard | null>(null);
+	let notificationsError = $state('');
+	let notificationsFormError = $state('');
+	let notificationsFormSuccess = $state('');
+	let notificationsSaving = $state(false);
+	let notificationsTesting = $state(false);
+	let notificationsTestResult = $state<NotificationTestResult | null>(null);
+	let notificationsEnabled = $state(false);
+	let notificationsEmailEnabled = $state(false);
+	let notificationsEmailRecipient = $state('');
+	let notificationsEmailSender = $state('');
+	let notificationsWebhookEnabled = $state(false);
+	let notificationsWebhookUrl = $state('');
+	let notificationsWebhookSecret = $state('');
+	let notificationsWebhookSecretSet = $state(false);
+	let notificationsDiskPercent = $state('10');
+	let notificationsCertDays = $state('14');
+	let notificationsQueueThreshold = $state('100');
+	let notificationsCooldownMinutes = $state('60');
 
 	let antispam = $state<AntispamSettings | null>(null);
 	let antispamError = $state('');
@@ -279,9 +304,18 @@
 					securityPolicy = null;
 					securityError = messageFor(error);
 				}
+				try {
+					applyNotifications(await fetchNotifications());
+					notificationsError = '';
+				} catch (error) {
+					notifications = null;
+					notificationsError = messageFor(error);
+				}
 			} else {
 				securityPolicy = null;
 				securityError = '';
+				notifications = null;
+				notificationsError = '';
 			}
 
 			if (nextOverview.stalwart_configured) {
@@ -1021,6 +1055,136 @@
 		return `${minutes}m ${Math.round(seconds % 60)}s`;
 	}
 
+	function applyNotifications(data: NotificationDashboard) {
+		notifications = data;
+		notificationsEnabled = data.settings.enabled;
+		notificationsEmailEnabled = data.settings.email_enabled;
+		notificationsEmailRecipient = data.settings.email_recipient ?? '';
+		notificationsEmailSender = data.settings.email_sender ?? '';
+		notificationsWebhookEnabled = data.settings.webhook_enabled;
+		notificationsWebhookUrl = data.settings.webhook_url ?? '';
+		notificationsWebhookSecret = '';
+		notificationsWebhookSecretSet = data.settings.webhook_secret_set;
+		notificationsDiskPercent = String(data.settings.disk_low_percent);
+		notificationsCertDays = String(data.settings.certificate_expiry_days);
+		notificationsQueueThreshold = String(data.settings.queue_high_threshold);
+		notificationsCooldownMinutes = String(data.settings.cooldown_minutes);
+	}
+
+	function notificationEventLabel(eventType: string): string {
+		const labels: Record<string, string> = {
+			'backup.failed': 'Backup failed',
+			'disk.low': 'Low disk space',
+			'certificate.expiring': 'TLS certificate expiry',
+			'queue.high': 'Mail queue buildup',
+			'service.down': 'Stalwart unreachable',
+			test: 'Test notification'
+		};
+		return labels[eventType] ?? eventType;
+	}
+
+	async function handleSaveNotifications(event: SubmitEvent) {
+		event.preventDefault();
+		notificationsFormError = '';
+		notificationsFormSuccess = '';
+		notificationsTestResult = null;
+		try {
+			const disk_low_percent = parseBackupInteger(
+				'Low disk free-space threshold',
+				notificationsDiskPercent,
+				1,
+				99
+			);
+			const certificate_expiry_days = parseBackupInteger(
+				'Certificate expiry threshold',
+				notificationsCertDays,
+				1,
+				90
+			);
+			const queue_high_threshold = parseBackupInteger(
+				'Mail queue threshold',
+				notificationsQueueThreshold,
+				1,
+				100000
+			);
+			const cooldown_minutes = parseBackupInteger(
+				'Notification cooldown',
+				notificationsCooldownMinutes,
+				1,
+				1440
+			);
+			if (notificationsEnabled && !notificationsEmailEnabled && !notificationsWebhookEnabled) {
+				throw new Error('Enable at least one notification channel before enabling notifications.');
+			}
+			const recipient = notificationsEmailRecipient.trim();
+			const sender = notificationsEmailSender.trim();
+			if (notificationsEmailEnabled) {
+				if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+					throw new Error('Enter a valid administrator email address for email notifications.');
+				}
+				if (sender && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender)) {
+					throw new Error('Enter a valid sender email address, or leave it blank to derive one.');
+				}
+			}
+			const webhookUrl = notificationsWebhookUrl.trim();
+			if (notificationsWebhookEnabled) {
+				let parsed: URL;
+				try {
+					parsed = new URL(webhookUrl);
+				} catch {
+					throw new Error('Enter a valid webhook URL.');
+				}
+				if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+					throw new Error('Webhook URL must use http or https.');
+				}
+				if (parsed.username || parsed.password) {
+					throw new Error('Webhook URL must not contain credentials.');
+				}
+			}
+			const input: Parameters<typeof updateNotificationSettings>[0] = {
+				enabled: notificationsEnabled,
+				email_enabled: notificationsEmailEnabled,
+				email_recipient: recipient,
+				email_sender: sender,
+				webhook_enabled: notificationsWebhookEnabled,
+				webhook_url: webhookUrl,
+				disk_low_percent,
+				certificate_expiry_days,
+				queue_high_threshold,
+				cooldown_minutes
+			};
+			if (notificationsWebhookSecret) input.webhook_secret = notificationsWebhookSecret;
+			notificationsSaving = true;
+			const saved = await updateNotificationSettings(input);
+			applyNotifications(saved);
+			notificationsFormSuccess =
+				'Notification settings saved. The monitor checks Stalwart, queue depth, disk space, and TLS expiry in the background.';
+		} catch (error) {
+			notificationsFormError = messageFor(error);
+		} finally {
+			notificationsSaving = false;
+		}
+	}
+
+	async function handleTestNotifications() {
+		notificationsFormError = '';
+		notificationsFormSuccess = '';
+		notificationsTestResult = null;
+		notificationsTesting = true;
+		try {
+			notificationsTestResult = await testNotifications();
+			try {
+				notifications = await fetchNotifications();
+			} catch {
+				// Keep the test result visible even if refreshing history fails.
+			}
+		} catch (error) {
+			notificationsFormError = messageFor(error);
+		} finally {
+			notificationsTesting = false;
+		}
+	}
+
 	function applyAntispam(data: AntispamSettings) {
 		antispam = data;
 		antispamEnabled = data.enabled;
@@ -1430,6 +1594,8 @@
 		'backup.tested': 'Backup target tested',
 		'backup.completed': 'Backup completed',
 		'backup.failed': 'Backup failed',
+		'notification.settings_updated': 'Notification settings updated',
+		'notification.tested': 'Notification channel tested',
 		'admin.password_reset': 'Admin password reset (break-glass)',
 		'admin.totp_reset': 'Admin 2FA reset (break-glass)',
 		'admin.unlocked': 'Admin account unlocked (break-glass)',
@@ -3452,6 +3618,326 @@
 												<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
 													Snapshotting Dmail and waiting for the Stalwart backup task to finish…
 												</p>
+											{/if}
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						</div>
+					{/if}
+				</section>
+			{/if}
+
+			{#if isSuperadmin}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Failure notifications</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Send alerts to an administrator email address and/or a webhook when a backup fails,
+							free disk space is low, the TLS certificate is nearing expiry, the mail queue is
+							above its threshold, or Stalwart becomes unreachable. Delivery is retried up to three
+							times with a per-event cooldown; payloads contain event metadata only, never email
+							content, passwords, or tokens. Webhook redirects are not followed. Dmail cannot
+							notify while its own container is stopped, so use an external watchdog for that case.
+						</p>
+					</div>
+					{#if notificationsError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{notificationsError}
+						</div>
+					{:else if notifications}
+						{#if notificationsFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{notificationsFormError}
+							</div>
+						{/if}
+						{#if notificationsFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{notificationsFormSuccess}
+							</div>
+						{/if}
+						<form class="mt-4 space-y-5" onsubmit={handleSaveNotifications} novalidate>
+							<div class="grid gap-4 sm:grid-cols-2">
+								<label
+									for="notifications-enabled"
+									class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3.5 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-200"
+								>
+									<input
+										id="notifications-enabled"
+										type="checkbox"
+										bind:checked={notificationsEnabled}
+										class="mt-0.5"
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<span>
+										<span class="block font-medium">Enable background monitors</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+											Checks disk, Stalwart, queue, certificate, and backup failures
+										</span>
+									</span>
+								</label>
+								<label
+									for="notifications-email-enabled"
+									class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3.5 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-200"
+								>
+									<input
+										id="notifications-email-enabled"
+										type="checkbox"
+										bind:checked={notificationsEmailEnabled}
+										class="mt-0.5"
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<span>
+										<span class="block font-medium">Email administrator</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+											Sent through Stalwart's local SMTP listener inside the Compose network
+										</span>
+									</span>
+								</label>
+								<label
+									for="notifications-webhook-enabled"
+									class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 p-3.5 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-200"
+								>
+									<input
+										id="notifications-webhook-enabled"
+										type="checkbox"
+										bind:checked={notificationsWebhookEnabled}
+										class="mt-0.5"
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<span>
+										<span class="block font-medium">Webhook</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+											HTTP POST JSON with optional HMAC-SHA256 signature
+										</span>
+									</span>
+								</label>
+							</div>
+
+							<div class="grid gap-4 rounded-2xl border border-slate-200 p-4 dark:border-slate-700 sm:grid-cols-2">
+								<div>
+									<label for="notifications-email-recipient" class={labelClass}>Administrator email</label>
+									<input
+										id="notifications-email-recipient"
+										type="email"
+										autocomplete="off"
+										autocapitalize="none"
+										spellcheck="false"
+										placeholder="admin@example.com"
+										bind:value={notificationsEmailRecipient}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+								</div>
+								<div>
+									<label for="notifications-email-sender" class={labelClass}>From address (optional)</label>
+									<input
+										id="notifications-email-sender"
+										type="email"
+										autocomplete="off"
+										autocapitalize="none"
+										spellcheck="false"
+										placeholder="dmail-notifications@mail.example.com"
+										bind:value={notificationsEmailSender}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Leave blank to derive from DMAIL_MAIL_HOSTNAME.
+									</p>
+								</div>
+								<div class="sm:col-span-2">
+									<label for="notifications-webhook-url" class={labelClass}>Webhook URL</label>
+									<input
+										id="notifications-webhook-url"
+										type="url"
+										autocomplete="off"
+										autocapitalize="none"
+										spellcheck="false"
+										placeholder="https://hooks.example.com/dmail"
+										bind:value={notificationsWebhookUrl}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										HTTP or HTTPS only; credentials in the URL, link-local targets, and redirects are rejected.
+									</p>
+								</div>
+								<div class="sm:col-span-2">
+									<label for="notifications-webhook-secret" class={labelClass}>Webhook signing secret (optional)</label>
+									<input
+										id="notifications-webhook-secret"
+										type="password"
+										autocomplete="new-password"
+										placeholder={notificationsWebhookSecretSet
+											? 'Leave blank to keep the stored signing secret'
+											: 'Optional; sent as X-Dmail-Signature: sha256=...'}
+										bind:value={notificationsWebhookSecret}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									{#if notificationsWebhookSecretSet}
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+											A signing secret is stored encrypted and is never shown again.
+										</p>
+									{/if}
+								</div>
+							</div>
+
+							<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+								<div>
+									<label for="notifications-disk-percent" class={labelClass}>Low disk free-space (%)</label>
+									<input
+										id="notifications-disk-percent"
+										type="number"
+										min="1"
+										max="99"
+										step="1"
+										bind:value={notificationsDiskPercent}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Alert when free space is at or below this</p>
+								</div>
+								<div>
+									<label for="notifications-cert-days" class={labelClass}>Certificate expiry (days)</label>
+									<input
+										id="notifications-cert-days"
+										type="number"
+										min="1"
+										max="90"
+										step="1"
+										bind:value={notificationsCertDays}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Checks DMAIL_MAIL_HOSTNAME on port 993
+									</p>
+								</div>
+								<div>
+									<label for="notifications-queue-threshold" class={labelClass}>Queue alert threshold</label>
+									<input
+										id="notifications-queue-threshold"
+										type="number"
+										min="1"
+										max="100000"
+										step="1"
+										bind:value={notificationsQueueThreshold}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Queued message count</p>
+								</div>
+								<div>
+									<label for="notifications-cooldown-minutes" class={labelClass}>Cooldown (minutes)</label>
+									<input
+										id="notifications-cooldown-minutes"
+										type="number"
+										min="1"
+										max="1440"
+										step="1"
+										bind:value={notificationsCooldownMinutes}
+										class={inputClass}
+										disabled={notificationsSaving || notificationsTesting}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Minimum gap per event type</p>
+								</div>
+							</div>
+
+							{#if notificationsTestResult}
+								<div
+									role={notificationsTestResult.ok ? 'status' : 'alert'}
+									class={notificationsTestResult.ok
+										? 'rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200'
+										: 'rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'}
+								>
+									<p class="font-medium">{notificationsTestResult.message}</p>
+									<ul class="mt-1 space-y-1 text-xs">
+										{#each notificationsTestResult.results as result}
+											<li>
+												{result.channel}: {result.ok ? 'success' : 'failed'} after {result.attempts} attempt{result.attempts === 1 ? '' : 's'}{#if result.error} — {result.error}{/if}
+											</li>
+										{/each}
+									</ul>
+								</div>
+							{/if}
+
+							<div class="flex flex-wrap items-center gap-3">
+								<button
+									type="submit"
+									class={primaryButtonClass}
+									disabled={notificationsSaving || notificationsTesting}
+								>
+									{notificationsSaving ? 'Saving…' : 'Save notification settings'}
+								</button>
+								<button
+									type="button"
+									class={secondaryButtonClass}
+									disabled={notificationsSaving ||
+										notificationsTesting ||
+										(!notifications.settings.email_enabled &&
+											!notifications.settings.webhook_enabled)}
+									onclick={() => void handleTestNotifications()}
+								>
+									{notificationsTesting ? 'Sending test…' : 'Send test notification'}
+								</button>
+								<span class="text-xs text-slate-500 dark:text-slate-400">
+									Test uses the last saved configuration.
+								</span>
+								{#if notifications.settings.updated_at}
+									<span class="text-xs text-slate-500 dark:text-slate-400">
+										Updated {formatDate(notifications.settings.updated_at)}
+									</span>
+								{/if}
+							</div>
+						</form>
+
+						<div class="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Recent deliveries</h3>
+								<span class="text-xs text-slate-500 dark:text-slate-400">Newest first · last 25 attempts</span>
+							</div>
+							{#if notifications.deliveries.length === 0}
+								<p class="mt-3 text-sm text-slate-500 dark:text-slate-400">
+									No notifications have been sent yet. Configure a channel, save, and use
+									<strong>Send test notification</strong>.
+								</p>
+							{:else}
+								<ul class="mt-3 space-y-2">
+									{#each notifications.deliveries as delivery (delivery.id)}
+										<li class="rounded-xl border border-slate-200 px-3.5 py-3 text-xs dark:border-slate-700">
+											<div class="flex flex-wrap items-center justify-between gap-2">
+												<div class="flex flex-wrap items-center gap-2">
+													<span
+														class={delivery.status === 'success'
+															? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+															: 'rounded-full bg-red-100 px-2.5 py-0.5 font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'}
+													>
+														{delivery.status === 'success' ? 'Delivered' : 'Failed'}
+													</span>
+													<span class="font-medium text-slate-900 dark:text-slate-100">
+														{notificationEventLabel(delivery.event_type)}
+													</span>
+													<span class="text-slate-500 dark:text-slate-400">
+														via {delivery.channel} · {delivery.attempts} attempt{delivery.attempts === 1 ? '' : 's'}
+													</span>
+												</div>
+												<span class="text-slate-500 dark:text-slate-400">
+													{formatDate(delivery.finished_at)}
+												</span>
+											</div>
+											{#if delivery.error}
+												<p class="mt-1.5 leading-5 text-red-700 dark:text-red-300">{delivery.error}</p>
 											{/if}
 										</li>
 									{/each}

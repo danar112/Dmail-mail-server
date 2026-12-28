@@ -17,9 +17,11 @@ use dmail_server::{
     AppState, MasterKey, app, connect_database, connect_in_memory_database, doctor::DoctorSettings,
     stalwart::StalwartClient, totp,
 };
+use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 
 const SETUP_TOKEN: &str = "test-setup-token-0123456789abcdef";
@@ -37,6 +39,7 @@ struct TestResponse {
 struct TestApp {
     router: Router,
     db: SqlitePool,
+    state: AppState,
     cookies: HashMap<String, String>,
 }
 
@@ -70,8 +73,33 @@ impl TestApp {
             .with_stalwart(Some(client))
             .with_backup_paths(backup_dir.to_path_buf(), backup_dir.join("stalwart"));
         Self {
-            router: app(state, None),
+            router: app(state.clone(), None),
             db,
+            state,
+            cookies: HashMap::new(),
+        }
+    }
+
+    async fn with_stalwart_doctor_and_smtp(
+        base_url: &str,
+        settings: DoctorSettings,
+        smtp_host: String,
+        smtp_port: u16,
+    ) -> Self {
+        let client = StalwartClient::new(base_url, "stalwart-test-token")
+            .expect("Stalwart client should build");
+        let db = connect_in_memory_database()
+            .await
+            .expect("in-memory database should initialize");
+        let master_key = MasterKey::from_hex(MASTER_KEY_HEX).expect("test master key should parse");
+        let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true)
+            .with_stalwart(Some(client))
+            .with_doctor_settings(settings)
+            .with_notification_smtp(smtp_host, smtp_port);
+        Self {
+            router: app(state.clone(), None),
+            db,
+            state,
             cookies: HashMap::new(),
         }
     }
@@ -92,8 +120,9 @@ impl TestApp {
             .with_stalwart(stalwart)
             .with_doctor_settings(doctor_settings);
         Self {
-            router: app(state, None),
+            router: app(state.clone(), None),
             db,
+            state,
             cookies: HashMap::new(),
         }
     }
@@ -2564,6 +2593,187 @@ async fn spawn_fake_stalwart_with_state() -> (String, FakeStalwart) {
 
 async fn spawn_fake_stalwart() -> String {
     spawn_fake_stalwart_with_state().await.0
+}
+
+#[derive(Clone, Default)]
+struct FakeWebhook {
+    payloads: Arc<Mutex<Vec<Value>>>,
+    raw_bodies: Arc<Mutex<Vec<String>>>,
+    signatures: Arc<Mutex<Vec<Option<String>>>>,
+    events: Arc<Mutex<Vec<Option<String>>>>,
+    fail_remaining: Arc<std::sync::atomic::AtomicUsize>,
+    redirect: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn fake_webhook_handler(
+    AxumState(state): AxumState<FakeWebhook>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let payload: Value = serde_json::from_slice(&body).expect("webhook body should be JSON");
+    state
+        .raw_bodies
+        .lock()
+        .expect("fake webhook raw body lock")
+        .push(String::from_utf8_lossy(&body).into_owned());
+    state
+        .payloads
+        .lock()
+        .expect("fake webhook payload lock")
+        .push(payload);
+    state
+        .signatures
+        .lock()
+        .expect("fake webhook signature lock")
+        .push(
+            headers
+                .get("x-dmail-signature")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        );
+    state.events.lock().expect("fake webhook event lock").push(
+        headers
+            .get("x-dmail-event")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+    );
+    if state.redirect.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::FOUND,
+            [(header::LOCATION, "http://127.0.0.1:1/redirected")],
+            "redirect",
+        )
+            .into_response();
+    }
+    let remaining = state
+        .fail_remaining
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if remaining > 0
+        && state
+            .fail_remaining
+            .compare_exchange(
+                remaining,
+                remaining - 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "temporary failure").into_response();
+    }
+    (StatusCode::OK, "ok").into_response()
+}
+
+async fn spawn_fake_webhook() -> (String, FakeWebhook) {
+    let fake = FakeWebhook::default();
+    let router = Router::new()
+        .route("/hook", post(fake_webhook_handler))
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake webhook should bind");
+    let address = listener.local_addr().expect("fake webhook address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (
+        format!("http://{address}/hook"),
+        FakeWebhook {
+            payloads: fake.payloads,
+            raw_bodies: fake.raw_bodies,
+            signatures: fake.signatures,
+            events: fake.events,
+            fail_remaining: fake.fail_remaining,
+            redirect: fake.redirect,
+        },
+    )
+}
+
+#[derive(Clone, Default)]
+struct FakeSmtp {
+    messages: Arc<Mutex<Vec<String>>>,
+}
+
+async fn fake_smtp_write(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    line: &str,
+) -> std::io::Result<()> {
+    writer.write_all(format!("{line}\r\n").as_bytes()).await?;
+    writer.flush().await
+}
+
+async fn spawn_fake_smtp() -> (String, u16, FakeSmtp) {
+    let fake = FakeSmtp::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake SMTP should bind");
+    let address = listener.local_addr().expect("fake SMTP address");
+    let state = fake.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                if fake_smtp_write(&mut writer, "220 fake-smtp ESMTP ready")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(read) = reader.read_line(&mut line).await else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    let command = line.trim_end_matches(['\r', '\n']).to_owned();
+                    let upper = command.to_ascii_uppercase();
+                    if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                        let _ = fake_smtp_write(&mut writer, "250-fake-smtp").await;
+                        let _ = fake_smtp_write(&mut writer, "250 SIZE 20971520").await;
+                    } else if upper.starts_with("MAIL FROM") || upper.starts_with("RCPT TO") {
+                        let _ = fake_smtp_write(&mut writer, "250 OK").await;
+                    } else if upper == "DATA" {
+                        let _ = fake_smtp_write(&mut writer, "354 End data with <CR><LF>.<CR><LF>")
+                            .await;
+                        let mut message = String::new();
+                        loop {
+                            let mut data_line = String::new();
+                            let Ok(read) = reader.read_line(&mut data_line).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                return;
+                            }
+                            if data_line.trim_end_matches(['\r', '\n']) == "." {
+                                break;
+                            }
+                            message.push_str(&data_line);
+                        }
+                        state
+                            .messages
+                            .lock()
+                            .expect("fake SMTP messages lock")
+                            .push(message);
+                        let _ = fake_smtp_write(&mut writer, "250 OK queued").await;
+                    } else if upper == "QUIT" {
+                        let _ = fake_smtp_write(&mut writer, "221 Bye").await;
+                        break;
+                    } else {
+                        let _ = fake_smtp_write(&mut writer, "250 OK").await;
+                    }
+                }
+            });
+        }
+    });
+    (address.ip().to_string(), address.port(), fake)
 }
 
 #[derive(Clone, Default)]
@@ -7756,5 +7966,569 @@ async fn backup_s3_settings_test_connection_run_and_prune_artifacts() {
         .find(|auth| auth.contains("super-secret-s3-key"));
     assert!(stray_key.is_none());
 
+    let _ = std::fs::remove_dir_all(&backup_root);
+}
+
+async fn wait_for_webhook_event(fake: &FakeWebhook, event: &str) -> Value {
+    for _ in 0..80 {
+        if let Some(payload) = fake
+            .payloads
+            .lock()
+            .expect("fake webhook payload lock")
+            .iter()
+            .rev()
+            .find(|payload| payload["event"] == event)
+            .cloned()
+        {
+            return payload;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("webhook event {event} was not delivered");
+}
+
+#[tokio::test]
+async fn notification_settings_validate_secret_and_superadmin_access() {
+    let (stalwart_url, _fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let initial = app
+        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+        .await;
+    assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
+    assert_eq!(initial.json["settings"]["enabled"], false);
+    assert_eq!(initial.json["settings"]["email_enabled"], false);
+    assert_eq!(initial.json["settings"]["webhook_enabled"], false);
+    assert_eq!(initial.json["settings"]["webhook_secret_set"], false);
+    assert_eq!(initial.json["settings"]["disk_low_percent"], 10);
+    assert_eq!(initial.json["settings"]["certificate_expiry_days"], 14);
+    assert_eq!(initial.json["settings"]["queue_high_threshold"], 100);
+    assert_eq!(initial.json["settings"]["cooldown_minutes"], 60);
+    assert_eq!(initial.json["deliveries"].as_array().map(Vec::len), Some(0));
+
+    let base = json!({
+        "enabled": true,
+        "email_enabled": true,
+        "email_recipient": "admin@example.com",
+        "email_sender": "alerts@example.com",
+        "webhook_enabled": true,
+        "webhook_url": "https://hooks.example.test/dmail?channel=ops",
+        "webhook_secret": "super-secret-webhook-key",
+        "disk_low_percent": 15,
+        "certificate_expiry_days": 21,
+        "queue_high_threshold": 42,
+        "cooldown_minutes": 30
+    });
+    let mut no_channels = base.clone();
+    no_channels["email_enabled"] = json!(false);
+    no_channels["webhook_enabled"] = json!(false);
+    let response = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(no_channels),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let mut no_recipient = base.clone();
+    no_recipient["email_recipient"] = json!("");
+    let response = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(no_recipient),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let mut bad_webhook = base.clone();
+    bad_webhook["webhook_url"] = json!("http://169.254.169.254/latest/meta-data");
+    let response = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(bad_webhook),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    for (field, value) in [
+        ("disk_low_percent", json!(0)),
+        ("certificate_expiry_days", json!(91)),
+        ("queue_high_threshold", json!(0)),
+        ("cooldown_minutes", json!(1441)),
+    ] {
+        let mut payload = base.clone();
+        payload[field] = value;
+        let response = app
+            .send_csrf(Method::PUT, "/api/v1/admin/notifications", Some(payload))
+            .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{field}");
+    }
+    let no_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(base.clone()),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+
+    let saved = app
+        .send_csrf(Method::PUT, "/api/v1/admin/notifications", Some(base))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["settings"]["enabled"], true);
+    assert_eq!(
+        saved.json["settings"]["email_recipient"],
+        "admin@example.com"
+    );
+    assert_eq!(saved.json["settings"]["email_sender"], "alerts@example.com");
+    assert_eq!(saved.json["settings"]["webhook_secret_set"], true);
+    assert_eq!(saved.json["settings"]["disk_low_percent"], 15);
+    assert_eq!(saved.json["settings"]["queue_high_threshold"], 42);
+    assert!(!saved.json.to_string().contains("super-secret-webhook-key"));
+    let encrypted: Option<String> = sqlx::query_scalar(
+        "SELECT webhook_secret_encrypted FROM notification_settings WHERE id = 1",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let encrypted = encrypted.expect("webhook secret should be encrypted at rest");
+    assert!(encrypted.starts_with("v1:"));
+    assert!(!encrypted.contains("super-secret-webhook-key"));
+    let fetched = app
+        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+        .await;
+    assert_eq!(fetched.status, StatusCode::OK);
+    assert!(
+        !fetched
+            .json
+            .to_string()
+            .contains("super-secret-webhook-key")
+    );
+    assert!(!fetched.json.to_string().contains(&encrypted));
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"notification.settings_updated"));
+    assert!(!audit.json.to_string().contains("super-secret-webhook-key"));
+
+    let created_admin = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Notification Operator",
+                "email": "notify-operator@example.com",
+                "password": "another correct horse battery",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(created_admin.status, StatusCode::CREATED);
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let login = app
+        .login_as(
+            "notify-operator@example.com",
+            "another correct horse battery",
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    complete_totp_enrollment(&mut app).await;
+    let forbidden_get = app
+        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+        .await;
+    assert_eq!(forbidden_get.status, StatusCode::FORBIDDEN);
+    let forbidden_put = app
+        .send_csrf(Method::PUT, "/api/v1/admin/notifications", Some(json!({})))
+        .await;
+    assert_eq!(forbidden_put.status, StatusCode::FORBIDDEN);
+    let forbidden_test = app
+        .send_csrf(Method::POST, "/api/v1/admin/notifications/test", None)
+        .await;
+    assert_eq!(forbidden_test.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn notification_webhook_delivers_signed_payload_retries_and_rejects_redirects() {
+    let (stalwart_url, _fake) = spawn_fake_stalwart_with_state().await;
+    let (webhook_url, fake_webhook) = spawn_fake_webhook().await;
+    let settings = DoctorSettings {
+        mail_hostname: Some("mail.example.test".to_owned()),
+        dns_server: None,
+    };
+    let mut app = TestApp::with_stalwart_and_doctor(&stalwart_url, settings).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(json!({
+                "enabled": true,
+                "email_enabled": false,
+                "webhook_enabled": true,
+                "webhook_url": webhook_url,
+                "webhook_secret": "signing-secret",
+                "disk_low_percent": 10,
+                "certificate_expiry_days": 14,
+                "queue_high_threshold": 100,
+                "cooldown_minutes": 60
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+
+    let tested = app
+        .send_csrf(Method::POST, "/api/v1/admin/notifications/test", None)
+        .await;
+    assert_eq!(tested.status, StatusCode::OK, "{:?}", tested.json);
+    assert_eq!(tested.json["ok"], true);
+    assert_eq!(tested.json["results"][0]["channel"], "webhook");
+    assert_eq!(tested.json["results"][0]["attempts"], 1);
+    {
+        let payloads = fake_webhook.payloads.lock().expect("payload lock");
+        assert_eq!(payloads.len(), 1);
+        let payload = &payloads[0];
+        assert_eq!(payload["event"], "test");
+        assert_eq!(payload["severity"], "info");
+        assert_eq!(payload["instance"], "mail.example.test");
+        assert_eq!(payload["data"], json!({}));
+        assert!(!payload.to_string().contains("signing-secret"));
+        let keys: HashSet<&str> = payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for key in [
+            "event",
+            "severity",
+            "title",
+            "message",
+            "timestamp",
+            "instance",
+            "data",
+        ] {
+            assert!(keys.contains(key), "missing payload key {key}");
+        }
+    }
+    {
+        let signatures = fake_webhook.signatures.lock().expect("signature lock");
+        let signature = signatures[0].as_deref().expect("signature should be sent");
+        assert!(signature.starts_with("sha256="));
+        let events = fake_webhook.events.lock().expect("event header lock");
+        assert_eq!(events[0].as_deref(), Some("test"));
+        let raw_body = fake_webhook.raw_bodies.lock().unwrap()[0].clone();
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"signing-secret").unwrap();
+        mac.update(raw_body.as_bytes());
+        let expected = format!(
+            "sha256={}",
+            data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+        );
+        assert_eq!(signature, expected);
+    }
+
+    fake_webhook
+        .fail_remaining
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let retried = app
+        .send_csrf(Method::POST, "/api/v1/admin/notifications/test", None)
+        .await;
+    assert_eq!(retried.status, StatusCode::OK, "{:?}", retried.json);
+    assert_eq!(retried.json["ok"], true);
+    assert_eq!(retried.json["results"][0]["attempts"], 3);
+    assert_eq!(fake_webhook.payloads.lock().unwrap().len(), 4);
+
+    fake_webhook
+        .redirect
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let redirected = app
+        .send_csrf(Method::POST, "/api/v1/admin/notifications/test", None)
+        .await;
+    assert_eq!(redirected.status, StatusCode::OK, "{:?}", redirected.json);
+    assert_eq!(redirected.json["ok"], false);
+    assert_eq!(redirected.json["results"][0]["attempts"], 1);
+    let error = redirected.json["results"][0]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(error.contains("redirect"), "{error}");
+    assert_eq!(fake_webhook.payloads.lock().unwrap().len(), 5);
+
+    let dashboard = app
+        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+        .await;
+    assert_eq!(dashboard.status, StatusCode::OK);
+    let deliveries = dashboard.json["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 3);
+    assert_eq!(deliveries[0]["event_type"], "test");
+    assert_eq!(deliveries[0]["channel"], "webhook");
+    assert_eq!(deliveries[0]["status"], "failed");
+    assert_eq!(deliveries[0]["attempts"], 1);
+    assert_eq!(deliveries[1]["status"], "success");
+    assert_eq!(deliveries[1]["attempts"], 3);
+}
+
+#[tokio::test]
+async fn notification_email_test_monitor_queue_cooldown_and_service_down() {
+    let (stalwart_url, fake_stalwart) = spawn_fake_stalwart_with_state().await;
+    let (smtp_host, smtp_port, fake_smtp) = spawn_fake_smtp().await;
+    let doctor_settings = DoctorSettings {
+        mail_hostname: Some("mail.example.test".to_owned()),
+        dns_server: None,
+    };
+    let mut app = TestApp::with_stalwart_doctor_and_smtp(
+        &stalwart_url,
+        doctor_settings.clone(),
+        smtp_host.clone(),
+        smtp_port,
+    )
+    .await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(json!({
+                "enabled": true,
+                "email_enabled": true,
+                "email_recipient": "admin@example.test",
+                "email_sender": "alerts@example.test",
+                "webhook_enabled": false,
+                "disk_low_percent": 1,
+                "certificate_expiry_days": 14,
+                "queue_high_threshold": 2,
+                "cooldown_minutes": 60
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+
+    let tested = app
+        .send_csrf(Method::POST, "/api/v1/admin/notifications/test", None)
+        .await;
+    assert_eq!(tested.status, StatusCode::OK, "{:?}", tested.json);
+    assert_eq!(tested.json["ok"], true);
+    assert_eq!(tested.json["results"][0]["channel"], "email");
+    assert_eq!(tested.json["results"][0]["attempts"], 1);
+    {
+        let messages = fake_smtp.messages.lock().expect("smtp messages lock");
+        assert_eq!(messages.len(), 1);
+        let message = &messages[0];
+        assert!(message.contains("From: Dmail Notifications <alerts@example.test>"));
+        assert!(message.contains("To: <admin@example.test>"));
+        assert!(message.contains("Subject: [Dmail] Dmail test notification"));
+        assert!(message.contains("X-Dmail-Event: test"));
+        assert!(message.contains("Dmail notification (info)"));
+    }
+
+    {
+        let mut queued = fake_stalwart.queued.lock().expect("fake queue lock");
+        for id in ["q1", "q2"] {
+            queued.push(json!({
+                "id": id,
+                "createdAt": "2026-12-28T05:00:00Z",
+                "nextRetry": "2026-12-28T05:05:00Z",
+                "returnPath": "bounce@example.com",
+                "size": 4096,
+                "priority": 0,
+                "recipients": {
+                    "bob@example.net": {
+                        "retryCount": 1,
+                        "retryDue": "2026-12-28T05:05:00Z",
+                        "notifyDue": "2026-12-28T05:06:00Z",
+                        "queueName": "remote",
+                        "status": {
+                            "@type": "TemporaryFailure",
+                            "errorType": "connectionError",
+                            "errorMessage": "connection refused"
+                        }
+                    }
+                }
+            }));
+        }
+    }
+    dmail_server::run_notification_monitor_tick(app.state.clone())
+        .await
+        .expect("monitor tick should succeed");
+    let messages_after_queue = {
+        let messages = fake_smtp.messages.lock().expect("smtp messages lock");
+        assert!(messages.len() >= 2, "{messages:?}");
+        let queue_message = messages.last().unwrap().clone();
+        assert!(
+            queue_message.contains("X-Dmail-Event: queue.high"),
+            "{queue_message}"
+        );
+        assert!(queue_message.contains("Subject: [Dmail] Dmail mail queue is above threshold"));
+        assert!(
+            queue_message.contains("has 2 message(s)") || queue_message.contains("has 2 message")
+        );
+        messages.len()
+    };
+    dmail_server::run_notification_monitor_tick(app.state.clone())
+        .await
+        .expect("second monitor tick should succeed");
+    assert_eq!(
+        fake_smtp.messages.lock().expect("smtp messages lock").len(),
+        messages_after_queue,
+        "cooldown should suppress a duplicate queue alert"
+    );
+    let dashboard = app
+        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+        .await;
+    assert!(
+        dashboard.json["states"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|state| state["event_type"] == "queue.high" && state["last_status"] == "success")
+    );
+
+    let dead_stalwart = StalwartClient::new("http://127.0.0.1:1", "stalwart-test-token")
+        .expect("dead Stalwart client should build");
+    let dead_db = connect_in_memory_database().await.unwrap();
+    let master_key = MasterKey::from_hex(MASTER_KEY_HEX).unwrap();
+    let dead_state = AppState::new(
+        dead_db.clone(),
+        Some(SETUP_TOKEN.to_owned()),
+        master_key,
+        true,
+    )
+    .with_stalwart(Some(dead_stalwart))
+    .with_doctor_settings(doctor_settings)
+    .with_notification_smtp(smtp_host, smtp_port);
+    let mut dead_app = TestApp {
+        router: dmail_server::app(dead_state.clone(), None),
+        db: dead_db,
+        state: dead_state,
+        cookies: HashMap::new(),
+    };
+    dead_app.setup_admin().await;
+    dead_app.login_ok().await;
+    complete_totp_enrollment(&mut dead_app).await;
+    let dead_saved = dead_app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(json!({
+                "enabled": true,
+                "email_enabled": true,
+                "email_recipient": "admin@example.test",
+                "email_sender": "alerts@example.test",
+                "webhook_enabled": false,
+                "disk_low_percent": 1,
+                "certificate_expiry_days": 14,
+                "queue_high_threshold": 100,
+                "cooldown_minutes": 60
+            })),
+        )
+        .await;
+    assert_eq!(dead_saved.status, StatusCode::OK, "{:?}", dead_saved.json);
+    dmail_server::run_notification_monitor_tick(dead_app.state.clone())
+        .await
+        .expect("monitor tick should record service failure");
+    let messages = fake_smtp.messages.lock().expect("smtp messages lock");
+    let service_message = messages.last().unwrap();
+    assert!(service_message.contains("X-Dmail-Event: service.down"));
+    assert!(service_message.contains("Subject: [Dmail] Dmail could not reach Stalwart"));
+    let _ = app;
+}
+
+#[tokio::test]
+async fn backup_failure_triggers_webhook_notification_without_leaking_secrets() {
+    let (stalwart_url, fake_stalwart) = spawn_fake_stalwart_with_state().await;
+    let (webhook_url, fake_webhook) = spawn_fake_webhook().await;
+    let backup_root = temp_test_dir("backup-notify");
+    let mut app = TestApp::with_stalwart_and_backups(&stalwart_url, &backup_root).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(json!({
+                "enabled": true,
+                "email_enabled": false,
+                "webhook_enabled": true,
+                "webhook_url": webhook_url,
+                "webhook_secret": "backup-webhook-secret",
+                "disk_low_percent": 10,
+                "certificate_expiry_days": 14,
+                "queue_high_threshold": 100,
+                "cooldown_minutes": 60
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    let backup_settings = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "local",
+                "schedule_hours": 6,
+                "retention_count": 1
+            })),
+        )
+        .await;
+    assert_eq!(
+        backup_settings.status,
+        StatusCode::OK,
+        "{:?}",
+        backup_settings.json
+    );
+    *fake_stalwart
+        .backup_fail_reason
+        .lock()
+        .expect("failure lock") = Some("simulated backup outage".to_owned());
+    let started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED);
+    let run_id = started.json["id"].as_i64().unwrap();
+    let failed_run = wait_for_backup_run(&mut app, run_id).await;
+    assert_eq!(failed_run["status"], "failed");
+
+    let payload = wait_for_webhook_event(&fake_webhook, "backup.failed").await;
+    assert_eq!(payload["severity"], "critical");
+    assert_eq!(payload["data"]["run_id"], run_id);
+    assert_eq!(payload["data"]["trigger"], "manual");
+    assert_eq!(payload["data"]["target"], "local");
+    assert!(
+        payload["data"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("simulated backup outage")
+    );
+    assert!(!payload.to_string().contains("backup-webhook-secret"));
+    let dashboard = app
+        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+        .await;
+    assert!(dashboard.json["deliveries"].as_array().unwrap().iter().any(
+        |delivery| delivery["event_type"] == "backup.failed"
+            && delivery["channel"] == "webhook"
+            && delivery["status"] == "success"
+    ));
     let _ = std::fs::remove_dir_all(&backup_root);
 }

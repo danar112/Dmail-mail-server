@@ -68,6 +68,12 @@
 			icon: 'M3 4h18v5H3zM5 9v11h14V9M10 13h4'
 		},
 		{
+			title: 'Failure alerts that reach you',
+			description:
+				'Email and signed webhook notifications for backup failures, low disk, certificate expiry, queue buildup, and Stalwart outages.',
+			icon: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0'
+		},
+		{
 			title: 'Safe updates',
 			description:
 				'Automatic checks for stable GitHub releases. Eligible updates are signature-verified, backed up, health-checked, and rolled back if needed.',
@@ -316,8 +322,9 @@
 						browser notifications, conversation-thread panels, quick filters, keyboard
 						shortcuts, and compact density; admins can tune Stalwart's spam thresholds,
 						domain lists, and security policy, manage scheduled local/S3-compatible backups
-						with retention and restore CLI, and recover locked-out accounts with the local
-						break-glass CLI. Failure notifications and remaining hardening are next.
+						with retention and restore CLI, configure email/webhook failure notifications, and
+						recover locked-out accounts with the local break-glass CLI. Anti-abuse limits and
+						remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

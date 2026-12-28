@@ -1080,6 +1080,33 @@ async fn check_tls(host: &str, ips4: &[Ipv4Addr], ips6: &[Ipv6Addr]) -> DoctorCh
     )
 }
 
+/// Inspect the TLS certificate on port 993 for a hostname and return the whole
+/// days remaining until expiry (negative when already expired).
+pub(crate) async fn certificate_expiry_days(host: &str) -> Result<(i64, SystemTime), String> {
+    let addresses = timeout(
+        Duration::from_secs(4),
+        tokio::net::lookup_host((host, 993_u16)),
+    )
+    .await
+    .map_err(|_| "hostname resolution timed out".to_owned())?
+    .map_err(|error| format!("hostname resolution failed: {error}"))?;
+    let mut last_error = "hostname did not resolve".to_owned();
+    for address in addresses.take(2) {
+        match certificate_expiry(host, address.ip(), 993).await {
+            Ok(expiry) => {
+                let now = SystemTime::now();
+                let days = match expiry.duration_since(now) {
+                    Ok(duration) => (duration.as_secs() / 86_400) as i64,
+                    Err(error) => -((error.duration().as_secs() / 86_400) as i64),
+                };
+                return Ok((days, expiry));
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
 async fn certificate_expiry(host: &str, ip: IpAddr, port: u16) -> Result<SystemTime, String> {
     let connect = format!("{ip}:{port}");
     let child = Command::new("openssl")
