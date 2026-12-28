@@ -9,6 +9,7 @@
 		deleteMailDraft,
 		deleteMailMessage,
 		fetchMailFolders,
+		fetchMailLabels,
 		fetchMailMessage,
 		fetchMailMessages,
 		fetchMailPreferences,
@@ -21,6 +22,7 @@
 		type BulkMailAction,
 		type MailAddress,
 		type MailFolder,
+		type MailLabel,
 		type MailMessageDetail,
 		type MailMessageSummary,
 		type MailPreferences,
@@ -51,6 +53,10 @@
 	let folders = $state<MailFolder[]>([]);
 	let foldersError = $state('');
 	let selectedFolderId = $state('');
+	let labels = $state<MailLabel[]>([]);
+	let labelsError = $state('');
+	let selectedLabelId = $state<number | null>(null);
+	let bulkLabelId = $state('');
 
 	let messages = $state<MailMessageSummary[]>([]);
 	let total = $state(0);
@@ -102,12 +108,20 @@
 	let composeSession = 0;
 
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
-	const selectedFolderRole = $derived(selectedFolder?.role ?? null);
+	const selectedLabel = $derived(
+		selectedLabelId === null
+			? undefined
+			: labels.find((label) => label.id === selectedLabelId)
+	);
+	const activeFolder = $derived(selectedLabelId === null ? selectedFolder : undefined);
+	const selectedFolderRole = $derived(activeFolder?.role ?? null);
 	const allPageSelected = $derived(
 		messages.length > 0 && messages.every((message) => selectedIds.has(message.id))
 	);
 	const junkFolderId = $derived(folders.find((folder) => folder.role === 'junk')?.id ?? '');
+	const trashFolderId = $derived(folders.find((folder) => folder.role === 'trash')?.id ?? '');
 	const detailIsSpam = $derived(detail ? detail.mailbox_ids.includes(junkFolderId) : false);
+	const detailInTrash = $derived(detail ? detail.mailbox_ids.includes(trashFolderId) : false);
 	const htmlSrcDoc = $derived.by(() => {
 		if (!detail?.html_body) return '';
 		const csp = allowRemoteImages
@@ -150,6 +164,7 @@
 				preferences = null;
 			}
 			await loadFolders(true);
+			await loadLabels();
 		} catch (error) {
 			if (await handleAuthError(error)) return;
 			loadError = messageFor(error);
@@ -182,8 +197,25 @@
 		}
 	}
 
+	async function loadLabels() {
+		try {
+			const result = await fetchMailLabels();
+			labels = result.items;
+			labelsError = '';
+			if (
+				selectedLabelId !== null &&
+				!labels.some((label) => label.id === selectedLabelId)
+			) {
+				selectedLabelId = null;
+			}
+		} catch (error) {
+			if (await handleAuthError(error)) return;
+			labelsError = messageFor(error);
+		}
+	}
+
 	async function loadMessages() {
-		if (!selectedFolderId) {
+		if (selectedLabelId === null && !selectedFolderId) {
 			messages = [];
 			total = 0;
 			return;
@@ -192,7 +224,9 @@
 		listError = '';
 		try {
 			const result = await fetchMailMessages({
-				mailbox_id: selectedFolderId,
+				...(selectedLabelId !== null
+					? { label_id: selectedLabelId }
+					: { mailbox_id: selectedFolderId }),
 				search: search.trim() || undefined,
 				limit: PAGE_SIZE,
 				position
@@ -224,7 +258,8 @@
 	}
 
 	async function selectFolder(folder: MailFolder) {
-		if (selectedFolderId === folder.id) return;
+		if (selectedLabelId === null && selectedFolderId === folder.id) return;
+		selectedLabelId = null;
 		selectedFolderId = folder.id;
 		position = 0;
 		selectedMessageId = null;
@@ -236,6 +271,20 @@
 		clearSelection();
 		const nextTarget = folders.find((item) => item.id !== folder.id);
 		moveTarget = nextTarget?.id ?? '';
+		await loadMessages();
+	}
+
+	async function selectLabel(label: MailLabel) {
+		if (selectedLabelId === label.id) return;
+		selectedLabelId = label.id;
+		position = 0;
+		selectedMessageId = null;
+		detail = null;
+		actionError = '';
+		actionSuccess = '';
+		detailError = '';
+		confirmDelete = false;
+		clearSelection();
 		await loadMessages();
 	}
 
@@ -335,7 +384,11 @@
 		confirmBulkDelete = false;
 	}
 
-	function bulkActionDescription(action: BulkMailAction, folderName: string): string {
+	function bulkActionDescription(
+		action: BulkMailAction,
+		folderName: string,
+		labelName: string
+	): string {
 		switch (action) {
 			case 'mark_read':
 				return 'marked as read';
@@ -353,12 +406,20 @@
 				return 'marked as spam';
 			case 'not_spam':
 				return 'marked as not spam';
+			case 'add_label':
+				return `label “${labelName}” added`;
+			case 'remove_label':
+				return `label “${labelName}” removed`;
 			case 'delete':
 				return selectedFolderRole === 'trash' ? 'deleted permanently' : 'moved to Trash';
 		}
 	}
 
-	async function applyBulkAction(action: BulkMailAction, idsOverride?: string[]) {
+	async function applyBulkAction(
+		action: BulkMailAction,
+		idsOverride?: string[],
+		labelIdOverride?: number
+	) {
 		const ids = idsOverride ?? [...selectedIds];
 		if (ids.length === 0) {
 			actionError = 'Select at least one message.';
@@ -367,6 +428,17 @@
 		if (action === 'move' && !moveTarget) {
 			actionError = 'Choose a destination folder.';
 			return;
+		}
+		let labelId: number | undefined;
+		let labelName = '';
+		if (action === 'add_label' || action === 'remove_label') {
+			labelId = labelIdOverride ?? (bulkLabelId ? Number(bulkLabelId) : undefined);
+			const label = labels.find((item) => item.id === labelId);
+			if (!label) {
+				actionError = 'Choose a label.';
+				return;
+			}
+			labelName = label.name;
 		}
 		if (action === 'delete' && !idsOverride && !confirmBulkDelete) {
 			confirmBulkDelete = true;
@@ -382,12 +454,13 @@
 			const result = await bulkMailMessages({
 				ids,
 				action,
-				mailbox_id: action === 'move' ? moveTarget : undefined
+				mailbox_id: action === 'move' ? moveTarget : undefined,
+				label_id: labelId
 			});
 			if (selectedMessageId && ids.includes(selectedMessageId)) closeDetail();
 			selectedIds = new Set();
 			await loadFolders(false);
-			actionSuccess = `${result.updated} message${result.updated === 1 ? '' : 's'} ${bulkActionDescription(action, targetFolderName)}.`;
+			actionSuccess = `${result.updated} message${result.updated === 1 ? '' : 's'} ${bulkActionDescription(action, targetFolderName, labelName)}.`;
 		} catch (error) {
 			if (await handleAuthError(error)) return;
 			actionError = messageFor(error);
@@ -402,6 +475,49 @@
 
 	function toggleDetailSpam() {
 		if (detail) void applyBulkAction(detailIsSpam ? 'not_spam' : 'spam', [detail.id]);
+	}
+
+	function messageLabels(message: Pick<MailMessageSummary, 'label_keywords'>): MailLabel[] {
+		const keywords = message.label_keywords ?? [];
+		return labels.filter((label) => keywords.includes(label.keyword));
+	}
+
+	function detailHasLabel(label: MailLabel): boolean {
+		return detail?.label_keywords.includes(label.keyword) ?? false;
+	}
+
+	async function toggleDetailLabel(label: MailLabel) {
+		if (!detail) return;
+		const detailId = detail.id;
+		const hasLabel = detail.label_keywords.includes(label.keyword);
+		bulkBusy = true;
+		actionError = '';
+		actionSuccess = '';
+		try {
+			await bulkMailMessages({
+				ids: [detailId],
+				action: hasLabel ? 'remove_label' : 'add_label',
+				label_id: label.id
+			});
+			const nextKeywords = hasLabel
+				? detail.label_keywords.filter((keyword) => keyword !== label.keyword)
+				: [...detail.label_keywords, label.keyword];
+			detail = { ...detail, label_keywords: nextKeywords };
+			messages = messages.map((message) =>
+				message.id === detailId ? { ...message, label_keywords: nextKeywords } : message
+			);
+			actionSuccess = hasLabel
+				? `Label “${label.name}” removed.`
+				: `Label “${label.name}” added.`;
+			if (selectedLabelId === label.id && hasLabel) {
+				await loadFolders(false);
+			}
+		} catch (error) {
+			if (await handleAuthError(error)) return;
+			actionError = messageFor(error);
+		} finally {
+			bulkBusy = false;
+		}
 	}
 
 	async function toggleRead() {
@@ -475,7 +591,7 @@
 		actionBusy = true;
 		actionError = '';
 		actionSuccess = '';
-		const permanent = selectedFolderRole === 'trash';
+		const permanent = detailInTrash;
 		try {
 			await deleteMailMessage(detail.id);
 			actionSuccess = permanent ? 'Message deleted permanently.' : 'Message moved to Trash.';
@@ -1193,7 +1309,7 @@
 				<div>
 					<h1 class="text-2xl font-bold tracking-tight text-slate-950 dark:text-white">Mail</h1>
 					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-						{selectedFolder?.name ?? 'Mailbox'} · {total} message{total === 1 ? '' : 's'}
+						{selectedLabel?.name ?? selectedFolder?.name ?? 'Mailbox'} · {total} message{total === 1 ? '' : 's'}
 					</p>
 				</div>
 				<button type="button" class={primaryButtonClass} onclick={() => void openCompose()}>
@@ -1522,16 +1638,16 @@
 						{#each folders as folder (folder.id)}
 							<button
 								type="button"
-								class={folder.id === selectedFolderId
+								class={selectedLabelId === null && folder.id === selectedFolderId
 									? 'flex shrink-0 items-center justify-between gap-2 rounded-xl bg-blue-700 px-3 py-2 text-left text-sm font-semibold text-white'
 									: 'flex shrink-0 items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'}
-								aria-current={folder.id === selectedFolderId ? 'page' : undefined}
+								aria-current={selectedLabelId === null && folder.id === selectedFolderId ? 'page' : undefined}
 								onclick={() => void selectFolder(folder)}
 							>
 								<span class="whitespace-nowrap">{folder.name}</span>
 								{#if folder.unread_emails > 0}
 									<span
-										class={folder.id === selectedFolderId
+										class={selectedLabelId === null && folder.id === selectedFolderId
 											? 'rounded-full bg-white/20 px-2 py-0.5 text-xs font-semibold'
 											: 'rounded-full bg-blue-600/10 px-2 py-0.5 text-xs font-semibold text-blue-700 dark:bg-blue-400/10 dark:text-blue-200'}
 									>
@@ -1541,6 +1657,31 @@
 							</button>
 						{/each}
 					</div>
+					{#if labels.length > 0}
+						<h2 class="mt-4 hidden text-xs font-semibold uppercase tracking-wide text-slate-500 lg:block dark:text-slate-400">
+							Labels
+						</h2>
+						<div class="mt-3 flex flex-wrap gap-2 lg:flex-col" aria-label="Mail labels">
+							{#each labels as label (label.id)}
+								<button
+									type="button"
+									class={selectedLabelId === label.id
+										? 'flex shrink-0 items-center gap-2 rounded-xl bg-blue-700 px-3 py-2 text-left text-sm font-semibold text-white'
+										: 'flex shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'}
+									aria-current={selectedLabelId === label.id ? 'page' : undefined}
+									onclick={() => void selectLabel(label)}
+								>
+									<span class="truncate">{label.name}</span>
+								</button>
+							{/each}
+						</div>
+					{:else if labelsError}
+						<p class="mt-3 text-xs text-red-700 dark:text-red-300">{labelsError}</p>
+					{:else}
+						<p class="mt-4 hidden text-xs text-slate-500 lg:block dark:text-slate-400">
+							Create labels in <a href="/account" class="underline">Account</a>.
+						</p>
+					{/if}
 				</nav>
 
 				<section class="{cardClass} {selectedMessageId ? 'hidden md:block' : ''}">
@@ -1632,7 +1773,7 @@
 									class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100"
 									disabled={bulkBusy || folders.length < 2}
 								>
-									{#each folders.filter((folder) => folder.id !== selectedFolderId) as folder (folder.id)}
+									{#each folders.filter((folder) => selectedLabelId !== null || folder.id !== selectedFolderId) as folder (folder.id)}
 										<option value={folder.id}>{folder.name}</option>
 									{/each}
 								</select>
@@ -1653,6 +1794,36 @@
 								>
 									{selectedFolderRole === 'junk' ? 'Not spam' : 'Mark spam'}
 								</button>
+								{#if labels.length > 0}
+									<label for="bulk-label" class="sr-only">Bulk label</label>
+									<select
+										id="bulk-label"
+										bind:value={bulkLabelId}
+										class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100"
+										disabled={bulkBusy}
+									>
+										<option value="">Label…</option>
+										{#each labels as label (label.id)}
+											<option value={String(label.id)}>{label.name}</option>
+										{/each}
+									</select>
+									<button
+										type="button"
+										class={smallButtonClass}
+										disabled={bulkBusy || !bulkLabelId}
+										onclick={() => void applyBulkAction('add_label')}
+									>
+										Add label
+									</button>
+									<button
+										type="button"
+										class={smallButtonClass}
+										disabled={bulkBusy || !bulkLabelId}
+										onclick={() => void applyBulkAction('remove_label')}
+									>
+										Remove label
+									</button>
+								{/if}
 								{#if confirmBulkDelete}
 									<button
 										type="button"
@@ -1751,6 +1922,15 @@
 										<p class="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
 											{message.preview}
 										</p>
+										{#if messageLabels(message).length > 0}
+											<div class="mt-1 flex flex-wrap gap-1">
+												{#each messageLabels(message) as label (label.id)}
+													<span class="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:bg-blue-400/10 dark:text-blue-200">
+														{label.name}
+													</span>
+												{/each}
+											</div>
+										{/if}
 									</button>
 								</li>
 							{/each}
@@ -1812,6 +1992,30 @@
 								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
 									{formatDate(detail.received_at ?? detail.sent_at)}
 								</p>
+								<div class="mt-2 flex flex-wrap items-center gap-1.5">
+									<span class="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+										Labels
+									</span>
+									{#if labels.length === 0}
+										<span class="text-[11px] text-slate-500 dark:text-slate-400">
+											None defined in Account
+										</span>
+									{:else}
+										{#each labels as label (label.id)}
+											<button
+												type="button"
+												class={detailHasLabel(label)
+													? 'rounded-full bg-blue-700 px-2 py-0.5 text-[11px] font-semibold text-white disabled:opacity-60'
+													: 'rounded-full border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'}
+												aria-pressed={detailHasLabel(label)}
+												disabled={bulkBusy}
+												onclick={() => void toggleDetailLabel(label)}
+											>
+												{detailHasLabel(label) ? `✓ ${label.name}` : `+ ${label.name}`}
+											</button>
+										{/each}
+									{/if}
+								</div>
 							</div>
 						</div>
 
@@ -1856,7 +2060,7 @@
 									disabled={actionBusy}
 									onclick={() => void handleDelete()}
 								>
-									{selectedFolderRole === 'trash' ? 'Delete permanently' : 'Delete'}
+									{detailInTrash ? 'Delete permanently' : 'Delete'}
 								</button>
 							{/if}
 						</div>
@@ -1873,7 +2077,7 @@
 										class="mt-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100"
 										disabled={actionBusy}
 									>
-										{#each folders.filter((folder) => folder.id !== selectedFolderId) as folder (folder.id)}
+										{#each folders.filter((folder) => selectedLabelId !== null || folder.id !== selectedFolderId) as folder (folder.id)}
 											<option value={folder.id}>{folder.name}</option>
 										{/each}
 									</select>

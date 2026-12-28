@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.7] - 2026-12-28
+
+### Added
+
+- Add per-mailbox custom labels backed by `mailbox_labels` SQLite migration and Stalwart email keyword atoms (`dmail-label-<random hex>`): `GET`/`POST /api/v1/mail/labels` and `DELETE /api/v1/mail/labels/{id}` with CSRF enforcement, case-insensitive duplicate protection, 1–40 character names (no control characters or leading `$`), a 30-label limit, and audit entries (`mail.label_created`, `mail.label_deleted`).
+- Add label filtering to `GET /api/v1/mail/messages` via `label_id`: resolves the account's label keyword and queries Stalwart with the standard JMAP `hasKeyword` filter across folders, including search and pagination.
+- Add `label_keywords` to message summaries/details and support `add_label` / `remove_label` bulk actions with `label_id` in `POST /api/v1/mail/messages/bulk`.
+- Delete labels clean up their Stalwart keyword from matching messages through `Email/query` (`hasKeyword`) and chunked `Email/set` updates on a best-effort basis after removing the Dmail definition.
+- Add **Mail labels** management to `/account`: create labeled entries and delete them with two-step confirmation.
+- Add label controls to `/mail`: sidebar label filters, label chips on message rows, reader label toggles (apply/remove), and bulk label add/remove controls in the multi-select toolbar.
+- Add unit tests for label name validation and label keyword extraction; integration tests for label creation/listing/duplicate/validation, bulk add/remove, label-filtered listing, missing labels, CSRF, unauthenticated access, deletion cleanup of message keywords, and audit logging.
+- Validate labels end-to-end in headless Chrome against live Stalwart v1.3.2: create labels in `/account`, apply/remove them from the reader, bulk add/remove labels, filter by label across folders, delete a label and verify it disappears from webmail and is removed from message keywords with no stale `dmail-label-*` keywords left, and a clean browser console.
+
 ## [0.3.0-alpha.6] - 2026-12-28
 
 ### Added
@@ -177,7 +190,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.6...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.7...HEAD
+[0.3.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.7
 [0.3.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.6
 [0.3.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.5
 [0.3.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.4

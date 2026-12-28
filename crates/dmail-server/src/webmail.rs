@@ -26,6 +26,7 @@ use crate::{
     crypto::random_bytes,
     error::ApiError,
     mail::VerifiedMailbox,
+    mail_labels::{LABEL_KEYWORD_PREFIX, find_label_keyword, label_not_found},
     stalwart::{StalwartError, UserJmap, normalize_email_address},
 };
 
@@ -70,6 +71,7 @@ struct PreparedMessage {
 #[derive(Debug, Deserialize)]
 pub(crate) struct MessageQuery {
     mailbox_id: Option<String>,
+    label_id: Option<i64>,
     search: Option<String>,
     limit: Option<usize>,
     position: Option<usize>,
@@ -87,6 +89,7 @@ pub(crate) struct BulkMessageRequest {
     ids: Vec<String>,
     action: String,
     mailbox_id: Option<String>,
+    label_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,6 +199,7 @@ pub(crate) struct MessageSummary {
     is_draft: bool,
     has_attachment: bool,
     mailbox_ids: Vec<String>,
+    label_keywords: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -250,19 +254,28 @@ pub(crate) async fn list_messages(
         )));
     }
 
+    let label_keyword = match query.label_id {
+        Some(label_id) => Some(
+            find_label_keyword(&state.db, &mailbox.account_id, label_id)
+                .await?
+                .ok_or_else(label_not_found)?,
+        ),
+        None => None,
+    };
     let jmap = user_jmap(&state, &mailbox)?;
     let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
-    let mailbox_id = match query
+    let requested_mailbox = query
         .mailbox_id
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    {
+        .filter(|value| !value.is_empty());
+    let mailbox_id = match requested_mailbox {
         Some(id) => {
             if !folders.iter().any(|folder| folder.id == id) {
                 return Err(ApiError::bad_request("Mailbox folder not found."));
             }
             Some(id)
         }
+        None if label_keyword.is_some() => None,
         None => folders
             .iter()
             .find(|folder| folder.role.as_deref() == Some("inbox"))
@@ -272,6 +285,9 @@ pub(crate) async fn list_messages(
     let mut filter = Map::new();
     if let Some(mailbox_id) = &mailbox_id {
         filter.insert("inMailbox".to_owned(), json!(mailbox_id));
+    }
+    if let Some(keyword) = &label_keyword {
+        filter.insert("hasKeyword".to_owned(), json!(keyword));
     }
     if let Some(search) = &search {
         filter.insert("text".to_owned(), json!(search));
@@ -1437,10 +1453,12 @@ pub(crate) async fn bulk_update_messages(
             | "archive"
             | "spam"
             | "not_spam"
+            | "add_label"
+            | "remove_label"
             | "delete"
     ) {
         return Err(ApiError::bad_request(
-            "Bulk action must be mark_read, mark_unread, star, unstar, move, archive, spam, not_spam, or delete.",
+            "Bulk action must be mark_read, mark_unread, star, unstar, move, archive, spam, not_spam, add_label, remove_label, or delete.",
         ));
     }
     let ids = normalize_bulk_ids(&payload.ids)?;
@@ -1520,6 +1538,21 @@ pub(crate) async fn bulk_update_messages(
             patch.insert("keywords/$junk".to_owned(), Value::Null);
             patch.insert("keywords/$notjunk".to_owned(), json!(true));
             apply_message_patch(&jmap, &mailbox.account_id, &ids, patch).await?
+        }
+        "add_label" | "remove_label" => {
+            let label_id = payload
+                .label_id
+                .ok_or_else(|| ApiError::bad_request("Choose a label."))?;
+            let keyword = find_label_keyword(&state.db, &mailbox.account_id, label_id)
+                .await?
+                .ok_or_else(label_not_found)?;
+            apply_message_patch(
+                &jmap,
+                &mailbox.account_id,
+                &ids,
+                keyword_patch(&keyword, action == "add_label"),
+            )
+            .await?
         }
         "delete" => {
             bulk_delete_messages(&jmap, &mailbox.account_id, &folders, &mailboxes, &ids).await?
@@ -2020,6 +2053,18 @@ fn parse_summary(value: &Value) -> MessageSummary {
         .and_then(|keywords| keywords.get("$draft"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mut label_keywords: Vec<String> = keywords
+        .map(|keywords| {
+            keywords
+                .iter()
+                .filter(|(key, value)| {
+                    key.starts_with(LABEL_KEYWORD_PREFIX) && value.as_bool().unwrap_or(false)
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    label_keywords.sort();
     let mut mailbox_ids: Vec<String> = value
         .get("mailboxIds")
         .and_then(Value::as_object)
@@ -2073,6 +2118,7 @@ fn parse_summary(value: &Value) -> MessageSummary {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         mailbox_ids,
+        label_keywords,
     }
 }
 
@@ -2495,7 +2541,12 @@ mod tests {
             "preview": "Preview text",
             "receivedAt": "2026-12-27T00:00:00Z",
             "size": 100,
-            "keywords": { "$flagged": true, "$draft": true },
+            "keywords": {
+                "$flagged": true,
+                "$draft": true,
+                "dmail-label-abc123": true,
+                "customlabel": true
+            },
             "mailboxIds": { "b": true, "a": true },
             "hasAttachment": true,
             "htmlBody": [{ "partId": "1", "type": "text/html" }],
@@ -2510,6 +2561,7 @@ mod tests {
         assert!(summary.unread);
         assert!(summary.flagged);
         assert!(summary.is_draft);
+        assert_eq!(summary.label_keywords, vec!["dmail-label-abc123"]);
         assert_eq!(summary.mailbox_ids, vec!["a", "b"]);
         assert_eq!(summary.from[0].email, "alice@example.com");
         let values = value.get("bodyValues").and_then(Value::as_object);

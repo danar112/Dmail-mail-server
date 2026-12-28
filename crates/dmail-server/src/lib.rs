@@ -8,6 +8,7 @@ pub mod doctor;
 mod error;
 mod logs;
 mod mail;
+mod mail_labels;
 mod mail_rules;
 mod outbound;
 mod password;
@@ -236,6 +237,14 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/mail/vacation",
             get(mail_rules::get_vacation).patch(mail_rules::update_vacation),
+        )
+        .route(
+            "/mail/labels",
+            get(mail_labels::list_labels).post(mail_labels::create_label),
+        )
+        .route(
+            "/mail/labels/{id}",
+            axum::routing::delete(mail_labels::delete_label),
         )
         .route("/mail/totp/setup", post(mail::totp_setup))
         .route("/mail/totp/enable", post(mail::totp_enable))

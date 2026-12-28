@@ -1162,6 +1162,7 @@ async fn fake_jmap(
         "Email/query" => {
             let emails = state.mail_emails.lock().expect("fake emails lock");
             let mailbox_id = arguments["filter"]["inMailbox"].as_str();
+            let has_keyword = arguments["filter"]["hasKeyword"].as_str();
             let search = arguments["filter"]["text"]
                 .as_str()
                 .map(|value| value.to_ascii_lowercase());
@@ -1172,6 +1173,9 @@ async fn fake_jmap(
                 .filter(|email| {
                     let in_mailbox = mailbox_id.is_none_or(|id| {
                         email["mailboxIds"].get(id).and_then(Value::as_bool) == Some(true)
+                    });
+                    let matches_keyword = has_keyword.is_none_or(|keyword| {
+                        email["keywords"].get(keyword).and_then(Value::as_bool) == Some(true)
                     });
                     let matches_search = search.as_ref().is_none_or(|search| {
                         email["subject"]
@@ -1185,7 +1189,7 @@ async fn fake_jmap(
                                 .to_ascii_lowercase()
                                 .contains(search)
                     });
-                    in_mailbox && matches_search
+                    in_mailbox && matches_keyword && matches_search
                 })
                 .collect();
             matched.sort_by(|left, right| {
@@ -5330,6 +5334,277 @@ async fn webmail_bulk_actions_archive_spam_and_delete_work() {
             Some(json!({ "ids": ["m2"], "action": "mark_read" })),
             &[],
         )
+        .await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn mailbox_labels_create_filter_bulk_apply_and_delete_cleanup() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    {
+        *fake.mail_folders.lock().expect("fake folders lock") = vec![
+            json!({ "id": "f-inbox", "name": "Inbox", "role": "inbox" }),
+            json!({ "id": "f-junk", "name": "Junk Mail", "role": "junk" }),
+            json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
+            json!({ "id": "f-drafts", "name": "Drafts", "role": "drafts" }),
+            json!({ "id": "f-sent", "name": "Sent Items", "role": "sent" }),
+        ];
+        *fake.mail_emails.lock().expect("fake emails lock") = vec![
+            json!({
+                "id": "m1", "threadId": "t1", "subject": "Work mail",
+                "keywords": {}, "mailboxIds": { "f-inbox": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T01:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+            json!({
+                "id": "m2", "threadId": "t2", "subject": "Another mail",
+                "keywords": { "$seen": true }, "mailboxIds": { "f-inbox": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T02:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+            json!({
+                "id": "m3", "threadId": "t3", "subject": "Junk mail",
+                "keywords": {}, "mailboxIds": { "f-junk": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T03:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+        ];
+    }
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+
+    let labels = app
+        .send(Method::GET, "/api/v1/mail/labels", None, &[])
+        .await;
+    assert_eq!(labels.status, StatusCode::OK);
+    assert_eq!(labels.json["items"].as_array().map(Vec::len), Some(0));
+
+    let no_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/labels",
+            Some(json!({ "name": "Work" })),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    for invalid in [
+        json!({ "name": "   " }),
+        json!({ "name": "$junk" }),
+        json!({ "name": "bad\nlabel" }),
+        json!({ "name": "x".repeat(41) }),
+    ] {
+        let response = app
+            .send_mail_csrf(Method::POST, "/api/v1/mail/labels", Some(invalid))
+            .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    }
+    let work = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/labels",
+            Some(json!({ "name": "  Work  " })),
+        )
+        .await;
+    assert_eq!(work.status, StatusCode::CREATED, "{:?}", work.json);
+    let work_id = work.json["id"].as_i64().unwrap();
+    let work_keyword = work.json["keyword"].as_str().unwrap().to_owned();
+    assert_eq!(work.json["name"], "Work");
+    assert!(work_keyword.starts_with("dmail-label-"));
+    let duplicate = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/labels",
+            Some(json!({ "name": "work" })),
+        )
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.json["code"], "label_exists");
+    let receipts = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/labels",
+            Some(json!({ "name": "Receipts" })),
+        )
+        .await;
+    assert_eq!(receipts.status, StatusCode::CREATED, "{:?}", receipts.json);
+    let receipts_id = receipts.json["id"].as_i64().unwrap();
+    let labels = app
+        .send(Method::GET, "/api/v1/mail/labels", None, &[])
+        .await;
+    assert_eq!(labels.json["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(labels.json["items"][0]["name"], "Work");
+
+    let label_without_id = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "add_label" })),
+        )
+        .await;
+    assert_eq!(label_without_id.status, StatusCode::BAD_REQUEST);
+    let unknown_label = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "add_label", "label_id": 999 })),
+        )
+        .await;
+    assert_eq!(unknown_label.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown_label.json["code"], "label_not_found");
+
+    let applied = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1", "m2"], "action": "add_label", "label_id": work_id })),
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
+    assert_eq!(applied.json["updated"], 2);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        for id in ["m1", "m2"] {
+            let email = emails.iter().find(|email| email["id"] == id).unwrap();
+            assert_eq!(email["keywords"].get(&work_keyword), Some(&json!(true)));
+        }
+    }
+    let filtered = app
+        .send(
+            Method::GET,
+            &format!("/api/v1/mail/messages?label_id={work_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK, "{:?}", filtered.json);
+    assert_eq!(filtered.json["total"], 2);
+    let items = filtered.json["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|item| item["label_keywords"] == json!([work_keyword]))
+    );
+    let removed = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "remove_label", "label_id": work_id })),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::OK, "{:?}", removed.json);
+    let filtered = app
+        .send(
+            Method::GET,
+            &format!("/api/v1/mail/messages?label_id={work_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(filtered.json["total"], 1);
+    assert_eq!(filtered.json["items"][0]["id"], "m2");
+    let other_label = app
+        .send(Method::GET, "/api/v1/mail/messages?label_id=999", None, &[])
+        .await;
+    assert_eq!(other_label.status, StatusCode::NOT_FOUND);
+    assert_eq!(other_label.json["code"], "label_not_found");
+
+    let delete_without_csrf = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/mail/labels/{work_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(delete_without_csrf.status, StatusCode::FORBIDDEN);
+    let delete_missing = app
+        .send_mail_csrf(Method::DELETE, "/api/v1/mail/labels/999", None)
+        .await;
+    assert_eq!(delete_missing.status, StatusCode::NOT_FOUND);
+    let deleted = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/labels/{work_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        let m2 = emails.iter().find(|email| email["id"] == "m2").unwrap();
+        assert!(m2["keywords"].get(&work_keyword).is_none());
+    }
+    let labels = app
+        .send(Method::GET, "/api/v1/mail/labels", None, &[])
+        .await;
+    assert_eq!(labels.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(labels.json["items"][0]["name"], "Receipts");
+    assert_eq!(labels.json["items"][0]["id"], receipts_id);
+    let still_orphaned = app
+        .send(
+            Method::GET,
+            &format!("/api/v1/mail/messages?label_id={work_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(still_orphaned.status, StatusCode::NOT_FOUND);
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"mail.label_created"));
+    assert!(actions.contains(&"mail.label_deleted"));
+
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let unauthorized = app
+        .send(Method::GET, "/api/v1/mail/labels", None, &[])
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
 }

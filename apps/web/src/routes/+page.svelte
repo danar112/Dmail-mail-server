@@ -312,8 +312,8 @@
 						<code class="font-mono text-xs">/account</code> to manage security, preferences,
 						filters, and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
 						webmail MVP with rich-text compose, autosaved drafts, attachments, archive,
-						spam/not-spam feedback, and bulk actions. Labels, real-time updates, and backups
-						are next.
+						spam/not-spam feedback, bulk actions, and custom labels. Conversation view,
+						real-time updates, and backups are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

@@ -128,6 +128,21 @@ export type UpdateMailVacationInput = {
 	text_body?: string;
 };
 
+export type MailLabel = {
+	id: number;
+	name: string;
+	keyword: string;
+	created_at: string | null;
+};
+
+export type MailLabelListResponse = {
+	items: MailLabel[];
+};
+
+export type CreateMailLabelInput = {
+	name: string;
+};
+
 export const TIMEZONE_OPTIONS = [
 	'',
 	'UTC',
@@ -197,6 +212,7 @@ export type MailMessageSummary = {
 	is_draft: boolean;
 	has_attachment: boolean;
 	mailbox_ids: string[];
+	label_keywords: string[];
 };
 
 export type MailMessageDetail = MailMessageSummary & {
@@ -265,12 +281,15 @@ export type BulkMailAction =
 	| 'archive'
 	| 'spam'
 	| 'not_spam'
+	| 'add_label'
+	| 'remove_label'
 	| 'delete';
 
 export type BulkMailMessagesInput = {
 	ids: string[];
 	action: BulkMailAction;
 	mailbox_id?: string;
+	label_id?: number;
 };
 
 export type BulkMailMessagesResponse = {
@@ -419,6 +438,25 @@ export function deleteMailFilter(id: number): Promise<void> {
 	});
 }
 
+export function fetchMailLabels(): Promise<MailLabelListResponse> {
+	return apiRequest<MailLabelListResponse>('/api/v1/mail/labels');
+}
+
+export function createMailLabel(input: CreateMailLabelInput): Promise<MailLabel> {
+	return apiRequest<MailLabel>('/api/v1/mail/labels', {
+		method: 'POST',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function deleteMailLabel(id: number): Promise<void> {
+	return apiRequest<void>(`/api/v1/mail/labels/${id}`, {
+		method: 'DELETE',
+		...MAIL_CSRF
+	});
+}
+
 export function fetchMailVacation(): Promise<MailVacationSettings> {
 	return apiRequest<MailVacationSettings>('/api/v1/mail/vacation');
 }
@@ -433,12 +471,14 @@ export function updateMailVacation(input: UpdateMailVacationInput): Promise<Mail
 
 export function fetchMailMessages(options: {
 	mailbox_id?: string;
+	label_id?: number;
 	search?: string;
 	limit?: number;
 	position?: number;
 }): Promise<MailMessageListResponse> {
 	const params = new URLSearchParams();
 	if (options.mailbox_id) params.set('mailbox_id', options.mailbox_id);
+	if (options.label_id !== undefined) params.set('label_id', String(options.label_id));
 	if (options.search) params.set('search', options.search);
 	if (options.limit !== undefined) params.set('limit', String(options.limit));
 	if (options.position !== undefined) params.set('position', String(options.position));

@@ -9,14 +9,17 @@
 		changeMailPassword,
 		createMailAppPassword,
 		createMailFilter,
+		createMailLabel,
 		deleteMailAppPassword,
 		deleteMailFilter,
+		deleteMailLabel,
 		disableMailTotp,
 		enableMailTotp,
 		fetchMailAccount,
 		fetchMailAppPasswords,
 		fetchMailFilters,
 		fetchMailFolders,
+		fetchMailLabels,
 		fetchMailPreferences,
 		fetchMailSession,
 		fetchMailVacation,
@@ -33,6 +36,7 @@
 		type MailFilter,
 		type MailFilterAction,
 		type MailFolder,
+		type MailLabel,
 		type MailTheme,
 		type MailTotpSetupResponse
 	} from '../../lib/mail';
@@ -105,6 +109,15 @@
 	let vacationError = $state('');
 	let vacationSuccess = $state('');
 
+	let labels = $state<MailLabel[]>([]);
+	let labelName = $state('');
+	let labelCreating = $state(false);
+	let labelError = $state('');
+	let labelActionError = $state('');
+	let labelActionSuccess = $state('');
+	let labelBusyId = $state<number | null>(null);
+	let pendingDeleteLabelId = $state<number | null>(null);
+
 	const quotaPercent = $derived.by(() => {
 		if (!account || !account.max_disk_quota) return 0;
 		return Math.min(100, (account.used_disk_quota / account.max_disk_quota) * 100);
@@ -146,13 +159,15 @@
 			prefSignature = nextPreferences.signature ?? '';
 			applyTheme(nextPreferences.theme);
 			try {
-				const [nextFolders, nextFilters, nextVacation] = await Promise.all([
+				const [nextFolders, nextFilters, nextVacation, nextLabels] = await Promise.all([
 					fetchMailFolders(),
 					fetchMailFilters(),
-					fetchMailVacation()
+					fetchMailVacation(),
+					fetchMailLabels()
 				]);
 				folders = nextFolders.items;
 				filters = nextFilters.items;
+				labels = nextLabels.items;
 				filtersError = '';
 				if (!filterTarget || !folders.some((folder) => folder.name === filterTarget)) {
 					filterTarget =
@@ -208,6 +223,48 @@
 			profileError = messageFor(error);
 		} finally {
 			profileSaving = false;
+		}
+	}
+
+	async function handleCreateLabel(event: SubmitEvent) {
+		event.preventDefault();
+		labelError = '';
+		labelActionError = '';
+		labelActionSuccess = '';
+		if (!labelName.trim()) {
+			labelError = 'Enter a label name.';
+			return;
+		}
+		labelCreating = true;
+		try {
+			const created = await createMailLabel({ name: labelName.trim() });
+			labels = [...labels, created];
+			labelName = '';
+			labelActionSuccess = 'Label created and available in webmail.';
+		} catch (error) {
+			labelError = messageFor(error);
+		} finally {
+			labelCreating = false;
+		}
+	}
+
+	async function handleDeleteLabel(label: MailLabel) {
+		if (pendingDeleteLabelId !== label.id) {
+			pendingDeleteLabelId = label.id;
+			return;
+		}
+		labelActionError = '';
+		labelActionSuccess = '';
+		labelBusyId = label.id;
+		try {
+			await deleteMailLabel(label.id);
+			pendingDeleteLabelId = null;
+			labels = labels.filter((item) => item.id !== label.id);
+			labelActionSuccess = `Label “${label.name}” deleted.`;
+		} catch (error) {
+			labelActionError = messageFor(error);
+		} finally {
+			labelBusyId = null;
 		}
 	}
 
@@ -876,6 +933,79 @@
 							</button>
 						</form>
 					{/if}
+				</section>
+
+				<section class={cardClass}>
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Mail labels</h2>
+					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+						Labels are stored as Stalwart email keywords and can be applied to messages in
+						webmail. Names are case-insensitive; each mailbox can have up to 30 labels.
+					</p>
+					{#if labelActionError}
+						<div role="alert" class="{alertErrorClass} mt-3">{labelActionError}</div>
+					{/if}
+					{#if labelActionSuccess}
+						<div role="status" class="{alertSuccessClass} mt-3">{labelActionSuccess}</div>
+					{/if}
+					{#if labels.length === 0}
+						<p class="mt-3 text-sm text-slate-600 dark:text-slate-300">No labels yet.</p>
+					{:else}
+						<ul class="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+							{#each labels as label (label.id)}
+								<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-sm">
+									<span class="font-medium text-slate-900 dark:text-slate-100">{label.name}</span>
+									<div class="flex flex-wrap gap-2">
+										{#if pendingDeleteLabelId === label.id}
+											<button
+												type="button"
+												class="inline-flex items-center justify-center rounded-lg border border-red-600 bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-60"
+												disabled={labelBusyId !== null}
+												onclick={() => void handleDeleteLabel(label)}
+											>
+												{labelBusyId === label.id ? 'Deleting…' : 'Confirm delete'}
+											</button>
+											<button
+												type="button"
+												class="{secondaryButtonClass} px-2.5 py-1.5 text-xs"
+												disabled={labelBusyId !== null}
+												onclick={() => (pendingDeleteLabelId = null)}
+											>
+												Cancel
+											</button>
+										{:else}
+											<button
+												type="button"
+												class="inline-flex items-center justify-center rounded-lg border border-red-300 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+												disabled={labelBusyId !== null}
+												onclick={() => void handleDeleteLabel(label)}
+											>
+												Delete
+											</button>
+										{/if}
+									</div>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+					<form class="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950/40" onsubmit={handleCreateLabel} novalidate>
+						{#if labelError}
+							<div role="alert" class="{alertErrorClass} mb-3">{labelError}</div>
+						{/if}
+						<label for="label-name" class={labelClass}>New label name</label>
+						<input
+							id="label-name"
+							type="text"
+							autocomplete="off"
+							maxlength="40"
+							placeholder="Work"
+							bind:value={labelName}
+							class={inputClass}
+							disabled={labelCreating}
+						/>
+						<button type="submit" class="{primaryButtonClass} mt-3 px-4 py-2 text-xs" disabled={labelCreating}>
+							{labelCreating ? 'Creating…' : 'Create label'}
+						</button>
+					</form>
 				</section>
 
 				<section class={cardClass}>
