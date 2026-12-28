@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.6] - 2026-12-28
+
+### Added
+
+- Add webmail bulk message actions through `POST /api/v1/mail/messages/bulk` with up to 100 unique IDs per request and actions `mark_read`, `mark_unread`, `star`, `unstar`, `move`, `archive`, `spam`, `not_spam`, and `delete`, with CSRF enforcement, message-existence checks, validation, and a clear update count.
+- Add **Archive** support that reuses an archive-role or existing `Archive` folder in Stalwart and creates a role-`archive` mailbox via `Mailbox/set` on first use.
+- Add **Spam / Not spam** actions:
+  - **Mark spam** moves the message to Stalwart's Junk mailbox and sets `$junk` while clearing `$notjunk`.
+  - **Not spam** moves the message to Inbox and sets `$notjunk` while clearing `$junk`.
+  - These folder moves and keywords feed Stalwart's native spam/ham classification when its spam classifier is enabled; Dmail does not maintain a separate model.
+- Add webmail multi-select controls: per-message checkboxes, select-all on the current page, selected count, clear selection, and a bulk action toolbar for mark read/unread, star/unstar, archive, move, spam/not spam, and delete; permanent deletion is used automatically for messages already in Trash, with two-step confirmation for bulk delete.
+- Add reader actions for **Archive** and **Mark spam / Not spam** alongside Reply/Reply all/Forward.
+- Add unit tests for bulk ID normalization/keyword patches and integration tests for all bulk actions, CSRF, invalid/oversized/unknown IDs, move/archive target validation, Archive auto-creation without duplicates, spam/not-spam keywords and folders, mixed Trash/permanent delete, and unauthenticated rejection.
+- Validate bulk webmail actions end-to-end in headless Chrome against live Stalwart v1.3.2: select all/clear, mark read, star, archive (creating the Archive folder), reader Mark spam, bulk move, reader Not spam, bulk Mark spam, move to Trash, permanent delete from Trash, and bulk Not spam; verify final folder contents, read/star flags, `$junk`/`$notjunk` keywords, and clean browser console.
+
 ## [0.3.0-alpha.5] - 2026-12-28
 
 ### Added
@@ -162,7 +177,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.5...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.6...HEAD
+[0.3.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.6
 [0.3.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.5
 [0.3.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.4
 [0.3.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.3

@@ -5,6 +5,7 @@
 	import { ApiError } from '../../lib/api';
 	import {
 		applyTheme,
+		bulkMailMessages,
 		deleteMailDraft,
 		deleteMailMessage,
 		fetchMailFolders,
@@ -17,6 +18,7 @@
 		saveMailDraft,
 		sendMailMessage,
 		updateMailMessage,
+		type BulkMailAction,
 		type MailAddress,
 		type MailFolder,
 		type MailMessageDetail,
@@ -66,6 +68,9 @@
 	let actionError = $state('');
 	let actionSuccess = $state('');
 	let actionBusy = $state(false);
+	let bulkBusy = $state(false);
+	let selectedIds = $state<Set<string>>(new Set());
+	let confirmBulkDelete = $state(false);
 	let moveTarget = $state('');
 	let confirmDelete = $state(false);
 
@@ -98,6 +103,11 @@
 
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
 	const selectedFolderRole = $derived(selectedFolder?.role ?? null);
+	const allPageSelected = $derived(
+		messages.length > 0 && messages.every((message) => selectedIds.has(message.id))
+	);
+	const junkFolderId = $derived(folders.find((folder) => folder.role === 'junk')?.id ?? '');
+	const detailIsSpam = $derived(detail ? detail.mailbox_ids.includes(junkFolderId) : false);
 	const htmlSrcDoc = $derived.by(() => {
 		if (!detail?.html_body) return '';
 		const csp = allowRemoteImages
@@ -189,6 +199,11 @@
 			});
 			messages = result.items;
 			total = result.total;
+			if (selectedIds.size > 0) {
+				const visible = new Set(result.items.map((message) => message.id));
+				const pruned = new Set([...selectedIds].filter((id) => visible.has(id)));
+				if (pruned.size !== selectedIds.size) selectedIds = pruned;
+			}
 			if (
 				selectedMessageId &&
 				!result.items.some((message) => message.id === selectedMessageId)
@@ -218,6 +233,7 @@
 		actionSuccess = '';
 		detailError = '';
 		confirmDelete = false;
+		clearSelection();
 		const nextTarget = folders.find((item) => item.id !== folder.id);
 		moveTarget = nextTarget?.id ?? '';
 		await loadMessages();
@@ -230,6 +246,7 @@
 		selectedMessageId = null;
 		detail = null;
 		detailError = '';
+		clearSelection();
 		await loadMessages();
 	}
 
@@ -237,6 +254,7 @@
 		searchInput = '';
 		search = '';
 		position = 0;
+		clearSelection();
 		await loadMessages();
 	}
 
@@ -245,6 +263,7 @@
 		position = nextPosition;
 		selectedMessageId = null;
 		detail = null;
+		clearSelection();
 		await loadMessages();
 	}
 
@@ -293,6 +312,96 @@
 		detail = null;
 		detailError = '';
 		confirmDelete = false;
+	}
+
+	function clearSelection() {
+		selectedIds = new Set();
+		confirmBulkDelete = false;
+	}
+
+	function toggleMessageSelection(messageId: string, selected: boolean) {
+		const next = new Set(selectedIds);
+		if (selected) {
+			next.add(messageId);
+		} else {
+			next.delete(messageId);
+		}
+		selectedIds = next;
+		confirmBulkDelete = false;
+	}
+
+	function toggleSelectAll() {
+		selectedIds = allPageSelected ? new Set() : new Set(messages.map((message) => message.id));
+		confirmBulkDelete = false;
+	}
+
+	function bulkActionDescription(action: BulkMailAction, folderName: string): string {
+		switch (action) {
+			case 'mark_read':
+				return 'marked as read';
+			case 'mark_unread':
+				return 'marked as unread';
+			case 'star':
+				return 'starred';
+			case 'unstar':
+				return 'star removed';
+			case 'move':
+				return `moved to ${folderName}`;
+			case 'archive':
+				return 'archived';
+			case 'spam':
+				return 'marked as spam';
+			case 'not_spam':
+				return 'marked as not spam';
+			case 'delete':
+				return selectedFolderRole === 'trash' ? 'deleted permanently' : 'moved to Trash';
+		}
+	}
+
+	async function applyBulkAction(action: BulkMailAction, idsOverride?: string[]) {
+		const ids = idsOverride ?? [...selectedIds];
+		if (ids.length === 0) {
+			actionError = 'Select at least one message.';
+			return;
+		}
+		if (action === 'move' && !moveTarget) {
+			actionError = 'Choose a destination folder.';
+			return;
+		}
+		if (action === 'delete' && !idsOverride && !confirmBulkDelete) {
+			confirmBulkDelete = true;
+			return;
+		}
+		const targetFolderName =
+			folders.find((folder) => folder.id === moveTarget)?.name ?? 'folder';
+		bulkBusy = true;
+		actionError = '';
+		actionSuccess = '';
+		confirmBulkDelete = false;
+		try {
+			const result = await bulkMailMessages({
+				ids,
+				action,
+				mailbox_id: action === 'move' ? moveTarget : undefined
+			});
+			if (selectedMessageId && ids.includes(selectedMessageId)) closeDetail();
+			selectedIds = new Set();
+			await loadFolders(false);
+			actionSuccess = `${result.updated} message${result.updated === 1 ? '' : 's'} ${bulkActionDescription(action, targetFolderName)}.`;
+		} catch (error) {
+			if (await handleAuthError(error)) return;
+			actionError = messageFor(error);
+		} finally {
+			bulkBusy = false;
+		}
+	}
+
+	function archiveDetail() {
+		if (detail) void applyBulkAction('archive', [detail.id]);
+	}
+
+	function toggleDetailSpam() {
+		if (detail) void applyBulkAction(detailIsSpam ? 'not_spam' : 'spam', [detail.id]);
 	}
 
 	async function toggleRead() {
@@ -1456,6 +1565,125 @@
 						{/if}
 					</form>
 
+					{#if selectedIds.size > 0}
+						<div
+							class="mt-3 rounded-xl border border-blue-200 bg-blue-50/70 p-2 dark:border-blue-900/60 dark:bg-blue-950/30"
+							role="region"
+							aria-label="Bulk message actions"
+						>
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<span class="text-xs font-semibold text-blue-900 dark:text-blue-200">
+									{selectedIds.size} selected
+								</span>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={clearSelection}
+								>
+									Clear selection
+								</button>
+							</div>
+							<div class="mt-2 flex flex-wrap items-center gap-1.5">
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={() => void applyBulkAction('mark_read')}
+								>
+									Mark read
+								</button>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={() => void applyBulkAction('mark_unread')}
+								>
+									Mark unread
+								</button>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={() => void applyBulkAction('star')}
+								>
+									Star
+								</button>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={() => void applyBulkAction('unstar')}
+								>
+									Unstar
+								</button>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={() => void applyBulkAction('archive')}
+								>
+									Archive
+								</button>
+								<label for="bulk-move-target" class="sr-only">Bulk move destination</label>
+								<select
+									id="bulk-move-target"
+									bind:value={moveTarget}
+									class="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100"
+									disabled={bulkBusy || folders.length < 2}
+								>
+									{#each folders.filter((folder) => folder.id !== selectedFolderId) as folder (folder.id)}
+										<option value={folder.id}>{folder.name}</option>
+									{/each}
+								</select>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy || !moveTarget}
+									onclick={() => void applyBulkAction('move')}
+								>
+									Move
+								</button>
+								<button
+									type="button"
+									class={smallButtonClass}
+									disabled={bulkBusy}
+									onclick={() =>
+										void applyBulkAction(selectedFolderRole === 'junk' ? 'not_spam' : 'spam')}
+								>
+									{selectedFolderRole === 'junk' ? 'Not spam' : 'Mark spam'}
+								</button>
+								{#if confirmBulkDelete}
+									<button
+										type="button"
+										class="inline-flex items-center justify-center rounded-lg border border-red-600 bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 disabled:opacity-60"
+										disabled={bulkBusy}
+										onclick={() => void applyBulkAction('delete')}
+									>
+										{bulkBusy ? 'Deleting…' : 'Confirm delete'}
+									</button>
+									<button
+										type="button"
+										class={smallButtonClass}
+										disabled={bulkBusy}
+										onclick={() => (confirmBulkDelete = false)}
+									>
+										Cancel
+									</button>
+								{:else}
+									<button
+										type="button"
+										class="inline-flex items-center justify-center rounded-lg border border-red-300 px-2.5 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+										disabled={bulkBusy}
+										onclick={() => void applyBulkAction('delete')}
+									>
+										{selectedFolderRole === 'trash' ? 'Delete permanently' : 'Delete'}
+									</button>
+								{/if}
+							</div>
+						</div>
+					{/if}
+
 					{#if listError}
 						<div role="alert" class="{alertErrorClass} mt-3">{listError}</div>
 					{:else if listLoading}
@@ -1465,14 +1693,39 @@
 							{search ? 'No messages match this search.' : 'This folder is empty.'}
 						</p>
 					{:else}
-						<ul class="mt-3 divide-y divide-slate-100 dark:divide-slate-800">
+						<div class="mt-3 flex items-center justify-between gap-2">
+							<label class="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+								<input
+									type="checkbox"
+									class="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+									checked={allPageSelected}
+									onchange={toggleSelectAll}
+									disabled={bulkBusy || listLoading}
+									aria-label="Select all messages on this page"
+								/>
+								<span>Select all on page</span>
+							</label>
+						</div>
+						<ul class="mt-2 divide-y divide-slate-100 dark:divide-slate-800">
 							{#each messages as message (message.id)}
-								<li>
+								<li class="flex items-start gap-1">
+									<input
+										type="checkbox"
+										class="ml-1 mt-3 h-4 w-4 shrink-0 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+										checked={selectedIds.has(message.id)}
+										onchange={(event) =>
+											toggleMessageSelection(
+												message.id,
+												(event.currentTarget as HTMLInputElement).checked
+											)}
+										disabled={bulkBusy}
+										aria-label={`Select ${senderLabel(message)}: ${message.subject || '(no subject)'}`}
+									/>
 									<button
 										type="button"
 										class={message.id === selectedMessageId
-											? 'w-full rounded-xl bg-blue-50 px-3 py-2.5 text-left dark:bg-slate-800'
-											: 'w-full rounded-xl px-3 py-2.5 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/60'}
+											? 'min-w-0 flex-1 rounded-xl bg-blue-50 px-3 py-2.5 text-left dark:bg-slate-800'
+											: 'min-w-0 flex-1 rounded-xl px-3 py-2.5 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/60'}
 										aria-pressed={message.id === selectedMessageId}
 										onclick={() => void openMessage(message)}
 									>
@@ -1577,6 +1830,12 @@
 							</button>
 							<button type="button" class={smallButtonClass} disabled={actionBusy} onclick={() => void toggleFlag()}>
 								{detail.flagged ? 'Unstar' : 'Star'}
+							</button>
+							<button type="button" class={smallButtonClass} disabled={actionBusy || bulkBusy} onclick={archiveDetail}>
+								Archive
+							</button>
+							<button type="button" class={smallButtonClass} disabled={actionBusy || bulkBusy} onclick={toggleDetailSpam}>
+								{detailIsSpam ? 'Not spam' : 'Mark spam'}
 							</button>
 							{#if confirmDelete}
 								<button

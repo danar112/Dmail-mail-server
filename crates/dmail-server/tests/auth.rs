@@ -1138,6 +1138,27 @@ async fn fake_jmap(
             let identities = state.identities.lock().expect("fake identities lock");
             json!({ "accountId": arguments["accountId"], "state": "s1", "list": *identities, "notFound": [] })
         }
+        "Mailbox/set" => {
+            let mut folders = state.mail_folders.lock().expect("fake folders lock");
+            let mut created = serde_json::Map::new();
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                for (key, value) in create {
+                    let next = folders.len() + 1;
+                    let id = format!("f-created-{next}");
+                    let mut folder = value.clone();
+                    folder["id"] = json!(id);
+                    folder["name"] = value.get("name").cloned().unwrap_or_else(|| json!(""));
+                    folder["role"] = value.get("role").cloned().unwrap_or(Value::Null);
+                    folder["parentId"] = value.get("parentId").cloned().unwrap_or(Value::Null);
+                    folders.push(folder);
+                    created.insert(key.clone(), json!({ "id": id }));
+                }
+            }
+            json!({
+                "accountId": arguments["accountId"],
+                "created": created
+            })
+        }
         "Email/query" => {
             let emails = state.mail_emails.lock().expect("fake emails lock");
             let mailbox_id = arguments["filter"]["inMailbox"].as_str();
@@ -4980,6 +5001,333 @@ async fn webmail_rich_drafts_autosave_with_attachments_and_send_cleans_up() {
             Method::POST,
             "/api/v1/mail/drafts",
             Some(json!({ "subject": "No session", "text_body": "Body" })),
+            &[],
+        )
+        .await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn webmail_bulk_actions_archive_spam_and_delete_work() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    {
+        *fake.identities.lock().expect("fake identities lock") = vec![json!({
+            "id": "id1",
+            "name": "Alice",
+            "email": "alice@example.com"
+        })];
+        *fake.mail_folders.lock().expect("fake folders lock") = vec![
+            json!({ "id": "f-inbox", "name": "Inbox", "role": "inbox" }),
+            json!({ "id": "f-drafts", "name": "Drafts", "role": "drafts" }),
+            json!({ "id": "f-sent", "name": "Sent Items", "role": "sent" }),
+            json!({ "id": "f-junk", "name": "Junk Mail", "role": "junk" }),
+            json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
+        ];
+        *fake.mail_emails.lock().expect("fake emails lock") = vec![
+            json!({
+                "id": "m1", "threadId": "t1", "subject": "One",
+                "keywords": {}, "mailboxIds": { "f-inbox": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T01:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+            json!({
+                "id": "m2", "threadId": "t2", "subject": "Two",
+                "keywords": { "$seen": true }, "mailboxIds": { "f-inbox": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T02:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+            json!({
+                "id": "m3", "threadId": "t3", "subject": "Three",
+                "keywords": {}, "mailboxIds": { "f-junk": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T03:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+            json!({
+                "id": "m4", "threadId": "t4", "subject": "Four",
+                "keywords": { "$seen": true }, "mailboxIds": { "f-trash": true },
+                "from": [], "to": [], "preview": "", "receivedAt": "2026-12-28T04:00:00Z",
+                "size": 10, "hasAttachment": false, "attachments": []
+            }),
+        ];
+    }
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+
+    let no_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "mark_read" })),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    let empty_ids = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": [], "action": "mark_read" })),
+        )
+        .await;
+    assert_eq!(empty_ids.status, StatusCode::BAD_REQUEST);
+    let too_many = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({
+                "ids": (0..101).map(|index| format!("m{index}")).collect::<Vec<_>>(),
+                "action": "mark_read"
+            })),
+        )
+        .await;
+    assert_eq!(too_many.status, StatusCode::BAD_REQUEST);
+    let bad_action = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "forward" })),
+        )
+        .await;
+    assert_eq!(bad_action.status, StatusCode::BAD_REQUEST);
+    let missing_move_target = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "move" })),
+        )
+        .await;
+    assert_eq!(missing_move_target.status, StatusCode::BAD_REQUEST);
+    let unknown_move_target = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "move", "mailbox_id": "missing" })),
+        )
+        .await;
+    assert_eq!(unknown_move_target.status, StatusCode::BAD_REQUEST);
+    let missing_message = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1", "missing"], "action": "mark_read" })),
+        )
+        .await;
+    assert_eq!(missing_message.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_message.json["code"], "message_not_found");
+
+    let marked = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1", "m2", "m1"], "action": "mark_read" })),
+        )
+        .await;
+    assert_eq!(marked.status, StatusCode::OK, "{:?}", marked.json);
+    assert_eq!(marked.json["updated"], 2);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        for id in ["m1", "m2"] {
+            let email = emails.iter().find(|email| email["id"] == id).unwrap();
+            assert_eq!(email["keywords"]["$seen"], true);
+        }
+    }
+    let unread = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m2"], "action": "mark_unread" })),
+        )
+        .await;
+    assert_eq!(unread.status, StatusCode::OK);
+    let starred = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "star" })),
+        )
+        .await;
+    assert_eq!(starred.status, StatusCode::OK);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        let m1 = emails.iter().find(|email| email["id"] == "m1").unwrap();
+        let m2 = emails.iter().find(|email| email["id"] == "m2").unwrap();
+        let m3 = emails.iter().find(|email| email["id"] == "m3").unwrap();
+        assert_eq!(m1["keywords"]["$flagged"], true);
+        assert!(m2["keywords"].get("$seen").is_none());
+        let _ = m3;
+    }
+
+    let archived = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "archive" })),
+        )
+        .await;
+    assert_eq!(archived.status, StatusCode::OK, "{:?}", archived.json);
+    assert_eq!(archived.json["updated"], 1);
+    let archive_id = {
+        let folders = fake.mail_folders.lock().expect("fake folders lock");
+        let archives: Vec<&Value> = folders
+            .iter()
+            .filter(|folder| folder["name"] == "Archive")
+            .collect();
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0]["role"], "archive");
+        archives[0]["id"].as_str().unwrap().to_owned()
+    };
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        let m1 = emails.iter().find(|email| email["id"] == "m1").unwrap();
+        assert_eq!(m1["mailboxIds"].get(&archive_id), Some(&json!(true)));
+        assert!(m1["mailboxIds"].get("f-inbox").is_none());
+    }
+    let archived_again = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "archive" })),
+        )
+        .await;
+    assert_eq!(archived_again.status, StatusCode::OK);
+    {
+        let folders = fake.mail_folders.lock().expect("fake folders lock");
+        assert_eq!(
+            folders
+                .iter()
+                .filter(|folder| folder["name"] == "Archive")
+                .count(),
+            1
+        );
+    }
+    let folder_list = app
+        .send(Method::GET, "/api/v1/mail/folders", None, &[])
+        .await;
+    assert!(
+        folder_list.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder["role"] == "archive")
+    );
+
+    let moved = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m2"], "action": "move", "mailbox_id": "f-junk" })),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK);
+    let spam = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m2"], "action": "spam" })),
+        )
+        .await;
+    assert_eq!(spam.status, StatusCode::OK);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        let m2 = emails.iter().find(|email| email["id"] == "m2").unwrap();
+        assert_eq!(m2["mailboxIds"].get("f-junk"), Some(&json!(true)));
+        assert_eq!(m2["keywords"]["$junk"], true);
+        assert!(m2["keywords"].get("$notjunk").is_none());
+    }
+    let not_spam = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m2", "m3"], "action": "not_spam" })),
+        )
+        .await;
+    assert_eq!(not_spam.status, StatusCode::OK);
+    assert_eq!(not_spam.json["updated"], 2);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        for id in ["m2", "m3"] {
+            let email = emails.iter().find(|email| email["id"] == id).unwrap();
+            assert_eq!(email["mailboxIds"].get("f-inbox"), Some(&json!(true)));
+            assert!(email["mailboxIds"].get("f-junk").is_none());
+            assert!(email["keywords"].get("$junk").is_none());
+            assert_eq!(email["keywords"]["$notjunk"], true);
+        }
+    }
+
+    let deleted = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1", "m4"], "action": "delete" })),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:?}", deleted.json);
+    assert_eq!(deleted.json["updated"], 2);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        assert!(!emails.iter().any(|email| email["id"] == "m4"));
+        let m1 = emails.iter().find(|email| email["id"] == "m1").unwrap();
+        assert_eq!(m1["mailboxIds"].get("f-trash"), Some(&json!(true)));
+        assert!(m1["mailboxIds"].get(&archive_id).is_none());
+    }
+    let deleted_permanently = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m1"], "action": "delete" })),
+        )
+        .await;
+    assert_eq!(deleted_permanently.status, StatusCode::OK);
+    {
+        let emails = fake.mail_emails.lock().expect("fake emails lock");
+        assert!(!emails.iter().any(|email| email["id"] == "m1"));
+    }
+
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let unauthorized = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/messages/bulk",
+            Some(json!({ "ids": ["m2"], "action": "mark_read" })),
             &[],
         )
         .await;

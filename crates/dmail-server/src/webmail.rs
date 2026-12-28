@@ -1,7 +1,7 @@
 //! Webmail BFF endpoints backed by Stalwart JMAP using the mailbox's session app password.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +35,7 @@ const MAX_SEARCH_LENGTH: usize = 200;
 const MAX_SUBJECT_LENGTH: usize = 500;
 const MAX_BODY_LENGTH: usize = 250_000;
 const MAX_HTML_BODY_LENGTH: usize = 500_000;
+const MAX_BULK_MESSAGES: usize = 100;
 const MAX_RECIPIENTS: usize = 50;
 const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
 const MAX_ATTACHMENTS: usize = 10;
@@ -79,6 +80,18 @@ pub(crate) struct UpdateMessageRequest {
     read: Option<bool>,
     flagged: Option<bool>,
     mailbox_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BulkMessageRequest {
+    ids: Vec<String>,
+    action: String,
+    mailbox_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct BulkMessageResponse {
+    updated: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1404,6 +1417,370 @@ pub(crate) async fn update_message(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(crate) async fn bulk_update_messages(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    headers: HeaderMap,
+    payload: Result<Json<BulkMessageRequest>, JsonRejection>,
+) -> Result<Json<BulkMessageResponse>, ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let action = payload.action.trim().to_owned();
+    if !matches!(
+        action.as_str(),
+        "mark_read"
+            | "mark_unread"
+            | "star"
+            | "unstar"
+            | "move"
+            | "archive"
+            | "spam"
+            | "not_spam"
+            | "delete"
+    ) {
+        return Err(ApiError::bad_request(
+            "Bulk action must be mark_read, mark_unread, star, unstar, move, archive, spam, not_spam, or delete.",
+        ));
+    }
+    let ids = normalize_bulk_ids(&payload.ids)?;
+    let jmap = user_jmap(&state, &mailbox)?;
+    let folders = fetch_folders(&jmap, &mailbox.account_id).await?;
+    let mailboxes = fetch_message_mailboxes(&jmap, &mailbox.account_id, &ids).await?;
+
+    let updated = match action.as_str() {
+        "mark_read" => {
+            apply_message_patch(
+                &jmap,
+                &mailbox.account_id,
+                &ids,
+                keyword_patch("$seen", true),
+            )
+            .await?
+        }
+        "mark_unread" => {
+            apply_message_patch(
+                &jmap,
+                &mailbox.account_id,
+                &ids,
+                keyword_patch("$seen", false),
+            )
+            .await?
+        }
+        "star" => {
+            apply_message_patch(
+                &jmap,
+                &mailbox.account_id,
+                &ids,
+                keyword_patch("$flagged", true),
+            )
+            .await?
+        }
+        "unstar" => {
+            apply_message_patch(
+                &jmap,
+                &mailbox.account_id,
+                &ids,
+                keyword_patch("$flagged", false),
+            )
+            .await?
+        }
+        "move" => {
+            let target = payload.mailbox_id.as_deref().unwrap_or("").trim();
+            if target.is_empty() {
+                return Err(ApiError::bad_request("Choose a destination folder."));
+            }
+            if !folders.iter().any(|folder| folder.id == target) {
+                return Err(ApiError::bad_request("Mailbox folder not found."));
+            }
+            let mut patch = Map::new();
+            patch.insert("mailboxIds".to_owned(), json!({ target: true }));
+            apply_message_patch(&jmap, &mailbox.account_id, &ids, patch).await?
+        }
+        "archive" => {
+            let target = ensure_archive_folder(&jmap, &mailbox.account_id, &folders).await?;
+            let mut patch = Map::new();
+            patch.insert("mailboxIds".to_owned(), json!({ target: true }));
+            apply_message_patch(&jmap, &mailbox.account_id, &ids, patch).await?
+        }
+        "spam" => {
+            let junk =
+                folder_by_role(&folders, "junk").ok_or_else(|| mail_configuration_error("Junk"))?;
+            let mut patch = Map::new();
+            patch.insert("mailboxIds".to_owned(), json!({ junk.id.clone(): true }));
+            patch.insert("keywords/$junk".to_owned(), json!(true));
+            patch.insert("keywords/$notjunk".to_owned(), Value::Null);
+            apply_message_patch(&jmap, &mailbox.account_id, &ids, patch).await?
+        }
+        "not_spam" => {
+            let inbox = folder_by_role(&folders, "inbox")
+                .ok_or_else(|| mail_configuration_error("Inbox"))?;
+            let mut patch = Map::new();
+            patch.insert("mailboxIds".to_owned(), json!({ inbox.id.clone(): true }));
+            patch.insert("keywords/$junk".to_owned(), Value::Null);
+            patch.insert("keywords/$notjunk".to_owned(), json!(true));
+            apply_message_patch(&jmap, &mailbox.account_id, &ids, patch).await?
+        }
+        "delete" => {
+            bulk_delete_messages(&jmap, &mailbox.account_id, &folders, &mailboxes, &ids).await?
+        }
+        _ => unreachable!("bulk action was validated above"),
+    };
+    Ok(Json(BulkMessageResponse { updated }))
+}
+
+fn keyword_patch(keyword: &str, enabled: bool) -> Map<String, Value> {
+    let mut patch = Map::new();
+    patch.insert(
+        format!("keywords/{keyword}"),
+        if enabled { json!(true) } else { Value::Null },
+    );
+    patch
+}
+
+fn normalize_bulk_ids(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    if raw.is_empty() {
+        return Err(ApiError::bad_request("Select at least one message."));
+    }
+    if raw.len() > MAX_BULK_MESSAGES {
+        return Err(ApiError::bad_request(format!(
+            "At most {MAX_BULK_MESSAGES} messages can be changed at once."
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut ids = Vec::with_capacity(raw.len());
+    for raw_id in raw {
+        let id = raw_id.trim();
+        if id.is_empty() || id.len() > 255 || id.chars().any(char::is_control) {
+            return Err(ApiError::bad_request(
+                "Bulk request contains an invalid message id.",
+            ));
+        }
+        if seen.insert(id.to_owned()) {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+async fn fetch_message_mailboxes(
+    jmap: &UserJmap,
+    account_id: &str,
+    ids: &[String],
+) -> Result<HashMap<String, Vec<String>>, ApiError> {
+    let result = jmap
+        .call(
+            "Email/get",
+            json!({
+                "accountId": account_id,
+                "ids": ids,
+                "properties": ["id", "mailboxIds"]
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    let mut found = HashMap::new();
+    if let Some(list) = result.get("list").and_then(Value::as_array) {
+        for value in list {
+            let Some(id) = value.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let mailboxes = value
+                .get("mailboxIds")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter(|(_, present)| present.as_bool().unwrap_or(false))
+                        .map(|(mailbox_id, _)| mailbox_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            found.insert(id.to_owned(), mailboxes);
+        }
+    }
+    if ids.iter().any(|id| !found.contains_key(id)) {
+        return Err(message_not_found());
+    }
+    Ok(found)
+}
+
+async fn apply_message_patch(
+    jmap: &UserJmap,
+    account_id: &str,
+    ids: &[String],
+    patch: Map<String, Value>,
+) -> Result<usize, ApiError> {
+    let mut update = Map::new();
+    for id in ids {
+        update.insert(id.clone(), Value::Object(patch.clone()));
+    }
+    let result = jmap
+        .call(
+            "Email/set",
+            json!({
+                "accountId": account_id,
+                "update": Value::Object(update)
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = result
+        .get("notUpdated")
+        .and_then(Value::as_object)
+        .and_then(|errors| errors.values().next())
+    {
+        return Err(jmap_rejected_error(error));
+    }
+    let confirmed = result
+        .get("updated")
+        .and_then(Value::as_object)
+        .map_or(0, Map::len);
+    if confirmed != ids.len() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "bulk_update_failed",
+            "Stalwart did not confirm all message updates.",
+        ));
+    }
+    Ok(ids.len())
+}
+
+async fn bulk_delete_messages(
+    jmap: &UserJmap,
+    account_id: &str,
+    folders: &[FolderItem],
+    mailboxes: &HashMap<String, Vec<String>>,
+    ids: &[String],
+) -> Result<usize, ApiError> {
+    let trash =
+        folder_by_role(folders, "trash").ok_or_else(|| mail_configuration_error("Trash"))?;
+    let mut update = Map::new();
+    let mut destroy = Vec::new();
+    for id in ids {
+        let in_trash = mailboxes
+            .get(id)
+            .is_some_and(|folder_ids| folder_ids.iter().any(|folder_id| folder_id == &trash.id));
+        if in_trash {
+            destroy.push(json!(id));
+        } else {
+            update.insert(
+                id.clone(),
+                json!({ "mailboxIds": { trash.id.clone(): true } }),
+            );
+        }
+    }
+    if !update.is_empty() {
+        let result = jmap
+            .call(
+                "Email/set",
+                json!({
+                    "accountId": account_id,
+                    "update": Value::Object(update)
+                }),
+            )
+            .await
+            .map_err(map_user_jmap_error)?;
+        if let Some(error) = result
+            .get("notUpdated")
+            .and_then(Value::as_object)
+            .and_then(|errors| errors.values().next())
+        {
+            return Err(jmap_rejected_error(error));
+        }
+        let confirmed = result
+            .get("updated")
+            .and_then(Value::as_object)
+            .map_or(0, Map::len);
+        if confirmed != ids.len() - destroy.len() {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "bulk_update_failed",
+                "Stalwart did not confirm all messages moved to Trash.",
+            ));
+        }
+    }
+    if !destroy.is_empty() {
+        let result = jmap
+            .call(
+                "Email/set",
+                json!({
+                    "accountId": account_id,
+                    "destroy": destroy
+                }),
+            )
+            .await
+            .map_err(map_user_jmap_error)?;
+        if let Some(error) = result
+            .get("notDestroyed")
+            .and_then(Value::as_object)
+            .and_then(|errors| errors.values().next())
+        {
+            return Err(jmap_rejected_error(error));
+        }
+        let destroyed = result
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if destroyed != destroy.len() {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "bulk_update_failed",
+                "Stalwart did not confirm all permanent deletions.",
+            ));
+        }
+    }
+    Ok(ids.len())
+}
+
+async fn ensure_archive_folder(
+    jmap: &UserJmap,
+    account_id: &str,
+    folders: &[FolderItem],
+) -> Result<String, ApiError> {
+    if let Some(folder) = folder_by_role(folders, "archive") {
+        return Ok(folder.id.clone());
+    }
+    if let Some(folder) = folders
+        .iter()
+        .find(|folder| folder.name.eq_ignore_ascii_case("Archive"))
+    {
+        return Ok(folder.id.clone());
+    }
+    let result = jmap
+        .call(
+            "Mailbox/set",
+            json!({
+                "accountId": account_id,
+                "create": {
+                    "f1": {
+                        "name": "Archive",
+                        "parentId": null,
+                        "role": "archive"
+                    }
+                }
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if let Some(error) = result.get("notCreated").and_then(|value| value.get("f1")) {
+        return Err(jmap_rejected_error(error));
+    }
+    result
+        .get("created")
+        .and_then(|value| value.get("f1"))
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "archive_folder_failed",
+                "Stalwart did not create the Archive folder.",
+            )
+        })
+}
+
 pub(crate) async fn delete_message(
     State(state): State<AppState>,
     mailbox: VerifiedMailbox,
@@ -2086,6 +2463,25 @@ mod tests {
         );
         assert!(prepare_message("", "", "", "", "Body", None, Vec::new(), false, false,).is_ok());
         assert!(prepare_message("", "", "", "", "Body", None, Vec::new(), true, true,).is_err());
+    }
+
+    #[test]
+    fn normalizes_bulk_ids_and_builds_keyword_patches() {
+        let ids =
+            normalize_bulk_ids(&[" m1 ".to_owned(), "m2".to_owned(), "m1".to_owned()]).unwrap();
+        assert_eq!(ids, vec!["m1", "m2"]);
+        assert!(normalize_bulk_ids(&[]).is_err());
+        assert!(normalize_bulk_ids(&vec!["m1".to_owned(); 101]).is_err());
+        assert!(normalize_bulk_ids(&["bad\nid".to_owned()]).is_err());
+        assert!(normalize_bulk_ids(&["x".repeat(256)]).is_err());
+        assert_eq!(
+            keyword_patch("$junk", true).get("keywords/$junk"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            keyword_patch("$junk", false).get("keywords/$junk"),
+            Some(&Value::Null)
+        );
     }
 
     #[test]

@@ -256,6 +256,27 @@ export type UpdateMailMessageInput = {
 	mailbox_id?: string;
 };
 
+export type BulkMailAction =
+	| 'mark_read'
+	| 'mark_unread'
+	| 'star'
+	| 'unstar'
+	| 'move'
+	| 'archive'
+	| 'spam'
+	| 'not_spam'
+	| 'delete';
+
+export type BulkMailMessagesInput = {
+	ids: string[];
+	action: BulkMailAction;
+	mailbox_id?: string;
+};
+
+export type BulkMailMessagesResponse = {
+	updated: number;
+};
+
 const MAIL_CSRF = { csrfCookie: 'dmail_mail_csrf' };
 
 export function loginMailbox(email: string, password: string): Promise<MailLoginResponse> {
@@ -466,6 +487,14 @@ export function updateMailMessage(
 export function deleteMailMessage(id: string): Promise<void> {
 	return apiRequest<void>(`/api/v1/mail/messages/${encodeURIComponent(id)}`, {
 		method: 'DELETE',
+		...MAIL_CSRF
+	});
+}
+
+export function bulkMailMessages(input: BulkMailMessagesInput): Promise<BulkMailMessagesResponse> {
+	return apiRequest<BulkMailMessagesResponse>('/api/v1/mail/messages/bulk', {
+		method: 'POST',
+		body: input,
 		...MAIL_CSRF
 	});
 }
