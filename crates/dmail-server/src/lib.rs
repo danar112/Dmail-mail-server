@@ -265,6 +265,7 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
                 .layer(DefaultBodyLimit::max(MAIL_SEND_BODY_LIMIT_BYTES)),
         )
         .route("/mail/messages/bulk", post(webmail::bulk_update_messages))
+        .route("/mail/threads/{id}", get(webmail::get_thread))
         .route(
             "/mail/messages/{id}",
             get(webmail::get_message)

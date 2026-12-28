@@ -231,6 +231,11 @@ export type MailMessageListResponse = {
 	limit: number;
 };
 
+export type MailThreadResponse = {
+	id: string;
+	items: MailMessageSummary[];
+};
+
 export type MailAttachmentUpload = {
 	name: string;
 	content_type?: string;
@@ -488,6 +493,10 @@ export function fetchMailMessages(options: {
 
 export function fetchMailMessage(id: string): Promise<MailMessageDetail> {
 	return apiRequest<MailMessageDetail>(`/api/v1/mail/messages/${encodeURIComponent(id)}`);
+}
+
+export function fetchMailThread(threadId: string): Promise<MailThreadResponse> {
+	return apiRequest<MailThreadResponse>(`/api/v1/mail/threads/${encodeURIComponent(threadId)}`);
 }
 
 export function sendMailMessage(input: SendMailMessageInput): Promise<MessageResponse> {

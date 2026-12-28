@@ -42,6 +42,7 @@ const MAX_SUBJECT_LENGTH: usize = 500;
 const MAX_BODY_LENGTH: usize = 250_000;
 const MAX_HTML_BODY_LENGTH: usize = 500_000;
 const MAX_BULK_MESSAGES: usize = 100;
+const MAX_THREAD_MESSAGES: usize = 100;
 const MAX_RECIPIENTS: usize = 50;
 const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
 const MAX_ATTACHMENTS: usize = 10;
@@ -227,6 +228,12 @@ pub(crate) struct MessageDetail {
     attachments: Vec<AttachmentItem>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct ThreadResponse {
+    id: String,
+    items: Vec<MessageSummary>,
+}
+
 pub(crate) async fn list_folders(
     State(state): State<AppState>,
     mailbox: VerifiedMailbox,
@@ -407,6 +414,79 @@ pub(crate) async fn get_message(
         html_body,
         attachments,
     }))
+}
+
+pub(crate) async fn get_thread(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(thread_id): Path<String>,
+) -> Result<Json<ThreadResponse>, ApiError> {
+    if thread_id.trim().is_empty()
+        || thread_id.len() > 255
+        || thread_id.chars().any(char::is_control)
+    {
+        return Err(thread_not_found());
+    }
+    let thread_id = thread_id.trim().to_owned();
+    let jmap = user_jmap(&state, &mailbox)?;
+    let result = jmap
+        .call(
+            "Thread/get",
+            json!({
+                "accountId": mailbox.account_id,
+                "ids": [thread_id]
+            }),
+        )
+        .await
+        .map_err(map_user_jmap_error)?;
+    if result
+        .get("notFound")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|id| id.as_str() == Some(thread_id.as_str()))
+        })
+    {
+        return Err(thread_not_found());
+    }
+    let thread = result
+        .get("list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.first())
+        .ok_or_else(thread_not_found)?;
+    let mut ids: Vec<String> = thread
+        .get("emailIds")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.len() > MAX_THREAD_MESSAGES {
+        ids = ids.split_off(ids.len() - MAX_THREAD_MESSAGES);
+    }
+    if ids.is_empty() {
+        return Ok(Json(ThreadResponse {
+            id: thread_id,
+            items: Vec::new(),
+        }));
+    }
+    let mut items = fetch_summaries(&jmap, &mailbox.account_id, &ids).await?;
+    items.sort_by(|left, right| message_sort_key(left).cmp(message_sort_key(right)));
+    Ok(Json(ThreadResponse {
+        id: thread_id,
+        items,
+    }))
+}
+
+fn message_sort_key(summary: &MessageSummary) -> &str {
+    summary
+        .received_at
+        .as_deref()
+        .or(summary.sent_at.as_deref())
+        .unwrap_or("")
 }
 
 pub(crate) async fn send_message(
@@ -2366,6 +2446,14 @@ fn message_not_found() -> ApiError {
 
 fn draft_not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "draft_not_found", "Draft not found.")
+}
+
+fn thread_not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "thread_not_found",
+        "Conversation not found.",
+    )
 }
 
 fn mail_configuration_error(role: &str) -> ApiError {

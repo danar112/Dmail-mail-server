@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.9] - 2026-12-28
+
+### Added
+
+- Add conversation endpoint `GET /api/v1/mail/threads/{id}`: validates the thread ID, retrieves message IDs with Stalwart JMAP `Thread/get`, fetches summaries in one `Email/get`, sorts oldest-to-newest by `receivedAt`/`sentAt`, caps very large conversations to the latest 100 messages, and returns `404 thread_not_found` for unknown threads.
+- Add thread/conversation panel to the `/mail` reader: when a message belongs to a thread with more than one message, the reader shows a **Conversation (N messages)** list with sender/date/subject, highlights the currently open message, shows previews for other messages, and lets the user switch between thread messages by clicking them.
+- Add loading/error states for the thread panel and clear thread state when closing the reader or switching folders/labels/pages; single-message threads do not render the conversation panel.
+- Keep local thread rows in sync when opening unread messages or toggling read/star state in the reader.
+- Add integration coverage for thread sorting, single-message threads, missing threads, and unauthenticated access.
+- Validate conversation view end-to-end in headless Chrome against live Stalwart v1.3.2: seed a two-message thread with `Message-ID`/`In-Reply-To`/`References` plus a separate single message, open the thread root, verify the conversation panel lists both messages with the root highlighted, switch to the reply and verify the reader preview/body updates and the highlight moves, then open the separate message and verify no conversation panel appears; clean browser console.
+
 ## [0.3.0-alpha.8] - 2026-12-28
 
 ### Added
@@ -205,7 +216,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.8...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.9...HEAD
+[0.3.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.9
 [0.3.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.8
 [0.3.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.7
 [0.3.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.6

@@ -1159,6 +1159,33 @@ async fn fake_jmap(
                 "created": created
             })
         }
+        "Thread/get" => {
+            let emails = state.mail_emails.lock().expect("fake emails lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let mut list = Vec::new();
+            let mut not_found = Vec::new();
+            for thread_id in ids {
+                let Some(thread_id) = thread_id.as_str() else {
+                    continue;
+                };
+                let email_ids: Vec<Value> = emails
+                    .iter()
+                    .filter(|email| email["threadId"] == thread_id)
+                    .map(|email| email["id"].clone())
+                    .collect();
+                if email_ids.is_empty() {
+                    not_found.push(json!(thread_id));
+                } else {
+                    list.push(json!({ "id": thread_id, "emailIds": email_ids }));
+                }
+            }
+            json!({
+                "accountId": arguments["accountId"],
+                "state": "s1",
+                "list": list,
+                "notFound": not_found
+            })
+        }
         "Email/query" => {
             let emails = state.mail_emails.lock().expect("fake emails lock");
             let mailbox_id = arguments["filter"]["inMailbox"].as_str();
@@ -5338,6 +5365,115 @@ async fn webmail_bulk_actions_archive_spam_and_delete_work() {
             Some(json!({ "ids": ["m2"], "action": "mark_read" })),
             &[],
         )
+        .await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn webmail_threads_return_sorted_conversation_messages() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    {
+        let email = |id: &str, thread: &str, subject: &str, received: &str| {
+            json!({
+                "id": id,
+                "threadId": thread,
+                "subject": subject,
+                "from": [{ "name": "Bob", "email": "bob@example.net" }],
+                "to": [{ "email": "alice@example.com" }],
+                "preview": format!("Preview for {subject}"),
+                "receivedAt": received,
+                "sentAt": received,
+                "size": 42,
+                "keywords": {},
+                "mailboxIds": { "f-inbox": true },
+                "hasAttachment": false,
+                "attachments": []
+            })
+        };
+        *fake.mail_folders.lock().expect("fake folders lock") = vec![
+            json!({ "id": "f-inbox", "name": "Inbox", "role": "inbox" }),
+            json!({ "id": "f-drafts", "name": "Drafts", "role": "drafts" }),
+            json!({ "id": "f-sent", "name": "Sent Items", "role": "sent" }),
+            json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
+        ];
+        *fake.mail_emails.lock().expect("fake emails lock") = vec![
+            email("m1", "t1", "First reply", "2026-12-28T11:00:00Z"),
+            email("m2", "t1", "Thread root", "2026-12-28T09:00:00Z"),
+            email("m3", "t1", "Second reply", "2026-12-28T10:00:00Z"),
+            email("m4", "t2", "Separate", "2026-12-28T12:00:00Z"),
+        ];
+    }
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "mailbox password 123"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+
+    let thread = app
+        .send(Method::GET, "/api/v1/mail/threads/t1", None, &[])
+        .await;
+    assert_eq!(thread.status, StatusCode::OK, "{:?}", thread.json);
+    assert_eq!(thread.json["id"], "t1");
+    let items = thread.json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let ids: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["m2", "m3", "m1"]);
+    assert_eq!(items[0]["subject"], "Thread root");
+    assert_eq!(items[0]["thread_id"], "t1");
+    let single = app
+        .send(Method::GET, "/api/v1/mail/threads/t2", None, &[])
+        .await;
+    assert_eq!(single.status, StatusCode::OK);
+    assert_eq!(single.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(single.json["items"][0]["id"], "m4");
+    let missing = app
+        .send(Method::GET, "/api/v1/mail/threads/not-found", None, &[])
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.json["code"], "thread_not_found");
+
+    let logout = app
+        .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let unauthorized = app
+        .send(Method::GET, "/api/v1/mail/threads/t1", None, &[])
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
 }
