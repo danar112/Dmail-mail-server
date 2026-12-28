@@ -20,3 +20,12 @@ body {
 	background-color: #bfdbfe;
 	color: #1e3a8a;
 }
+
+.dmail-mail[data-density='compact'] .mail-list-row {
+	padding-top: 0.35rem;
+	padding-bottom: 0.35rem;
+}
+
+.dmail-mail[data-density='compact'] .mail-list-preview {
+	display: none;
+}

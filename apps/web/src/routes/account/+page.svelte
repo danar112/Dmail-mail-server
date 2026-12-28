@@ -33,6 +33,7 @@
 		type CreatedMailAppPassword,
 		type MailAccount,
 		type MailAppPassword,
+		type MailDensity,
 		type MailFilter,
 		type MailFilterAction,
 		type MailFolder,
@@ -83,6 +84,8 @@
 	let prefTheme = $state<MailTheme>('system');
 	let prefTimezone = $state('');
 	let prefSignature = $state('');
+	let prefDensity = $state<MailDensity>('comfortable');
+	let prefShortcuts = $state(true);
 	let prefSaving = $state(false);
 	let prefError = $state('');
 	let prefSuccess = $state('');
@@ -157,6 +160,8 @@
 			prefTheme = nextPreferences.theme;
 			prefTimezone = nextPreferences.timezone ?? '';
 			prefSignature = nextPreferences.signature ?? '';
+			prefDensity = nextPreferences.density;
+			prefShortcuts = nextPreferences.keyboard_shortcuts;
 			applyTheme(nextPreferences.theme);
 			try {
 				const [nextFolders, nextFilters, nextVacation, nextLabels] = await Promise.all([
@@ -397,11 +402,15 @@
 				theme: prefTheme,
 				language: 'en',
 				timezone: prefTimezone,
-				signature: prefSignature
+				signature: prefSignature,
+				density: prefDensity,
+				keyboard_shortcuts: prefShortcuts
 			});
 			prefTheme = updated.theme;
 			prefTimezone = updated.timezone ?? '';
 			prefSignature = updated.signature ?? '';
+			prefDensity = updated.density;
+			prefShortcuts = updated.keyboard_shortcuts;
 			applyTheme(updated.theme);
 			prefSuccess = 'Preferences saved.';
 		} catch (error) {
@@ -699,7 +708,8 @@
 					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Preferences</h2>
 					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
 						Theme applies to Dmail pages in this browser. The timezone is used for message dates
-						in webmail, and the signature is added to new messages and replies.
+						in webmail, and the signature is added to new messages and replies. Choose compact
+						message-list density and optionally disable webmail keyboard shortcuts.
 					</p>
 					<form class="mt-4" onsubmit={handleSavePreferences} novalidate>
 						{#if prefError}
@@ -725,7 +735,23 @@
 									{/each}
 								</select>
 							</div>
+							<div>
+								<label for="pref-density" class={labelClass}>Message list density</label>
+								<select id="pref-density" bind:value={prefDensity} class={inputClass} disabled={prefSaving}>
+									<option value="comfortable">Comfortable</option>
+									<option value="compact">Compact</option>
+								</select>
+							</div>
 						</div>
+						<label class="mt-3 flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
+							<input
+								type="checkbox"
+								bind:checked={prefShortcuts}
+								class="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+								disabled={prefSaving}
+							/>
+							<span>Enable keyboard shortcuts in webmail</span>
+						</label>
 						<label for="pref-signature" class="{labelClass} mt-3">Email signature</label>
 						<textarea
 							id="pref-signature"

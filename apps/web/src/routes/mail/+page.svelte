@@ -27,6 +27,7 @@
 		type MailMessageDetail,
 		type MailMessageSummary,
 		type MailPreferences,
+		type MailQuickFilter,
 		type SaveMailDraftInput
 	} from '../../lib/mail';
 
@@ -66,6 +67,8 @@
 	let listError = $state('');
 	let searchInput = $state('');
 	let search = $state('');
+	let quickFilter = $state<MailQuickFilter>('all');
+	let searchInputElement = $state<HTMLInputElement | null>(null);
 
 	let selectedMessageId = $state<string | null>(null);
 	let detail = $state<MailMessageDetail | null>(null);
@@ -117,6 +120,8 @@
 	let eventSource: EventSource | null = null;
 	let fallbackPollTimer: ReturnType<typeof setInterval> | undefined;
 	let realtimeRefreshBusy = false;
+	const density = $derived(preferences?.density ?? 'comfortable');
+	const shortcutsEnabled = $derived(preferences?.keyboard_shortcuts !== false);
 
 	const selectedFolder = $derived(folders.find((folder) => folder.id === selectedFolderId));
 	const selectedLabel = $derived(
@@ -143,10 +148,12 @@
 
 	onMount(() => {
 		updateNotificationPermission();
+		window.addEventListener('keydown', handleShortcutKeydown);
 		void initialise();
 	});
 
 	onDestroy(() => {
+		window.removeEventListener('keydown', handleShortcutKeydown);
 		stopRealtime();
 	});
 
@@ -354,6 +361,7 @@
 					? { label_id: selectedLabelId }
 					: { mailbox_id: selectedFolderId }),
 				search: search.trim() || undefined,
+				quick_filter: quickFilter,
 				limit: PAGE_SIZE,
 				position
 			});
@@ -382,6 +390,125 @@
 
 	async function refreshAll() {
 		await loadFolders(false);
+	}
+
+	async function setQuickFilter(filter: MailQuickFilter) {
+		if (quickFilter === filter) return;
+		quickFilter = filter;
+		position = 0;
+		selectedMessageId = null;
+		detail = null;
+		detailLoading = false;
+		detailError = '';
+		clearThreadState();
+		clearSelection();
+		await loadMessages();
+	}
+
+	function isEditableTarget(target: EventTarget | null): boolean {
+		if (!(target instanceof HTMLElement)) return false;
+		return (
+			target.isContentEditable ||
+			target.tagName === 'INPUT' ||
+			target.tagName === 'TEXTAREA' ||
+			target.tagName === 'SELECT'
+		);
+	}
+
+	async function moveMessageSelection(delta: number) {
+		if (messages.length === 0) return;
+		const currentIndex = messages.findIndex((message) => message.id === selectedMessageId);
+		let nextIndex: number;
+		if (currentIndex === -1) {
+			nextIndex = delta > 0 ? 0 : messages.length - 1;
+		} else {
+			nextIndex = Math.min(messages.length - 1, Math.max(0, currentIndex + delta));
+		}
+		if (nextIndex === currentIndex) return;
+		const target = messages[nextIndex];
+		if (target) await openMessage(target);
+	}
+
+	function handleShortcutKeydown(event: KeyboardEvent) {
+		if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+		if (event.key === 'Escape') {
+			if (composeOpen && !sending) {
+				event.preventDefault();
+				void closeCompose();
+				return;
+			}
+			if (selectedMessageId) {
+				event.preventDefault();
+				closeDetail();
+				return;
+			}
+			if (search) {
+				event.preventDefault();
+				void clearSearch();
+				return;
+			}
+			return;
+		}
+		if (!shortcutsEnabled || isEditableTarget(event.target)) return;
+		if (loading || loadError) return;
+		const key = event.key.toLowerCase();
+		if (key === 'c' && !composeOpen) {
+			event.preventDefault();
+			void openCompose();
+			return;
+		}
+		if (composeOpen) return;
+		if (key === '/' && !composeOpen) {
+			event.preventDefault();
+			searchInputElement?.focus();
+			return;
+		}
+		switch (key) {
+			case 'j':
+				event.preventDefault();
+				void moveMessageSelection(1);
+				break;
+			case 'k':
+				event.preventDefault();
+				void moveMessageSelection(-1);
+				break;
+			case 'r':
+				if (detail) {
+					event.preventDefault();
+					replyToMessage();
+				}
+				break;
+			case 'a':
+				if (detail) {
+					event.preventDefault();
+					replyAllToMessage();
+				}
+				break;
+			case 'f':
+				if (detail) {
+					event.preventDefault();
+					forwardMessage();
+				}
+				break;
+			case 'u':
+				if (detail) {
+					event.preventDefault();
+					void toggleRead();
+				}
+				break;
+			case 's':
+				if (detail) {
+					event.preventDefault();
+					void toggleFlag();
+				}
+				break;
+			case 'e':
+				if (detail) {
+					event.preventDefault();
+					archiveDetail();
+				}
+				break;
+		}
 	}
 
 	async function selectFolder(folder: MailFolder) {
@@ -1438,7 +1565,7 @@
 	<title>Mail — Dmail</title>
 </svelte:head>
 
-<div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+<div class="dmail-mail min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100" data-density={density}>
 	<header class="border-b border-slate-200 bg-white/80 backdrop-blur dark:border-slate-800 dark:bg-slate-900/70">
 		<div class="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
 			<div class="flex items-center gap-3">
@@ -1867,6 +1994,25 @@
 							Create labels in <a href="/account" class="underline">Account</a>.
 						</p>
 					{/if}
+					{#if shortcutsEnabled}
+						<details class="mt-4 text-xs text-slate-600 dark:text-slate-300">
+							<summary class="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
+								Keyboard shortcuts
+							</summary>
+							<dl class="mt-2 grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">c</kbd></dt><dd>Compose</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">/</kbd></dt><dd>Focus search</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">j</kbd>/<kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">k</kbd></dt><dd>Next / previous message</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">r</kbd></dt><dd>Reply</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">a</kbd></dt><dd>Reply all</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">f</kbd></dt><dd>Forward</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">u</kbd></dt><dd>Read / unread</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">s</kbd></dt><dd>Star / unstar</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">e</kbd></dt><dd>Archive</dd>
+								<dt><kbd class="rounded border border-slate-300 px-1 dark:border-slate-600">Esc</kbd></dt><dd>Close / clear</dd>
+							</dl>
+						</details>
+					{/if}
 				</nav>
 
 				<section class="{cardClass} {selectedMessageId ? 'hidden md:block' : ''}">
@@ -1875,6 +2021,7 @@
 							<label for="mail-search" class="sr-only">Search mail</label>
 							<input
 								id="mail-search"
+								bind:this={searchInputElement}
 								type="search"
 								autocomplete="off"
 								placeholder="Search mail"
@@ -1890,6 +2037,22 @@
 							</button>
 						{/if}
 					</form>
+
+					<div class="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick filters">
+						{#each [{ value: 'all', label: 'All' }, { value: 'unread', label: 'Unread' }, { value: 'flagged', label: 'Starred' }, { value: 'attachments', label: 'Attachments' }] as filter (filter.value)}
+							<button
+								type="button"
+								class={quickFilter === filter.value
+									? 'rounded-full bg-blue-700 px-2.5 py-1 text-xs font-semibold text-white'
+									: 'rounded-full border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'}
+								aria-pressed={quickFilter === filter.value}
+								disabled={listLoading || bulkBusy}
+								onclick={() => void setQuickFilter(filter.value as MailQuickFilter)}
+							>
+								{filter.label}
+							</button>
+						{/each}
+					</div>
 
 					{#if selectedIds.size > 0}
 						<div
@@ -2046,7 +2209,11 @@
 						<p class="mt-4 text-sm text-slate-600 dark:text-slate-300" role="status">Loading messages…</p>
 					{:else if messages.length === 0}
 						<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
-							{search ? 'No messages match this search.' : 'This folder is empty.'}
+							{search
+								? 'No messages match this search.'
+								: quickFilter !== 'all'
+									? 'No messages match this quick filter.'
+									: 'This folder is empty.'}
 						</p>
 					{:else}
 						<div class="mt-3 flex items-center justify-between gap-2">
@@ -2080,8 +2247,8 @@
 									<button
 										type="button"
 										class={message.id === selectedMessageId
-											? 'min-w-0 flex-1 rounded-xl bg-blue-50 px-3 py-2.5 text-left dark:bg-slate-800'
-											: 'min-w-0 flex-1 rounded-xl px-3 py-2.5 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/60'}
+											? 'mail-list-row min-w-0 flex-1 rounded-xl bg-blue-50 px-3 py-2.5 text-left dark:bg-slate-800'
+											: 'mail-list-row min-w-0 flex-1 rounded-xl px-3 py-2.5 text-left transition hover:bg-slate-50 dark:hover:bg-slate-800/60'}
 										aria-pressed={message.id === selectedMessageId}
 										onclick={() => void openMessage(message)}
 									>
@@ -2104,7 +2271,7 @@
 										>
 											{#if message.flagged}<span aria-label="Starred" title="Starred">★ </span>{/if}{#if message.is_draft}<span class="mr-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">Draft</span>{/if}{#if message.has_attachment}<span aria-label="Has attachment" title="Has attachment">📎 </span>{/if}{message.subject || '(no subject)'}
 										</p>
-										<p class="mt-0.5 line-clamp-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
+										<p class="mail-list-preview mt-0.5 line-clamp-2 text-xs leading-5 text-slate-500 dark:text-slate-400">
 											{message.preview}
 										</p>
 										{#if messageLabels(message).length > 0}

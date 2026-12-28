@@ -79,6 +79,7 @@ pub(crate) struct MessageQuery {
     mailbox_id: Option<String>,
     label_id: Option<i64>,
     search: Option<String>,
+    quick_filter: Option<String>,
     limit: Option<usize>,
     position: Option<usize>,
 }
@@ -265,6 +266,20 @@ pub(crate) async fn list_messages(
             "Search must be at most {MAX_SEARCH_LENGTH} characters."
         )));
     }
+    let quick_filter = query
+        .quick_filter
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(filter) = &quick_filter
+        && !matches!(
+            filter.as_str(),
+            "all" | "unread" | "flagged" | "attachments"
+        )
+    {
+        return Err(ApiError::bad_request(
+            "Quick filter must be all, unread, flagged, or attachments.",
+        ));
+    }
 
     let label_keyword = match query.label_id {
         Some(label_id) => Some(
@@ -294,16 +309,27 @@ pub(crate) async fn list_messages(
             .map(|folder| folder.id.clone()),
     };
 
-    let mut filter = Map::new();
+    let mut conditions = Vec::new();
     if let Some(mailbox_id) = &mailbox_id {
-        filter.insert("inMailbox".to_owned(), json!(mailbox_id));
+        conditions.push(json!({ "inMailbox": mailbox_id }));
     }
     if let Some(keyword) = &label_keyword {
-        filter.insert("hasKeyword".to_owned(), json!(keyword));
+        conditions.push(json!({ "hasKeyword": keyword }));
     }
     if let Some(search) = &search {
-        filter.insert("text".to_owned(), json!(search));
+        conditions.push(json!({ "text": search }));
     }
+    match quick_filter.as_deref() {
+        Some("unread") => conditions.push(json!({ "notKeyword": "$seen" })),
+        Some("flagged") => conditions.push(json!({ "hasKeyword": "$flagged" })),
+        Some("attachments") => conditions.push(json!({ "hasAttachment": true })),
+        _ => {}
+    }
+    let filter = match conditions.len() {
+        0 => None,
+        1 => conditions.pop(),
+        _ => Some(json!({ "operator": "AND", "conditions": conditions })),
+    };
     let mut arguments = Map::new();
     arguments.insert("accountId".to_owned(), json!(mailbox.account_id));
     arguments.insert(
@@ -313,8 +339,8 @@ pub(crate) async fn list_messages(
     arguments.insert("limit".to_owned(), json!(limit));
     arguments.insert("position".to_owned(), json!(position));
     arguments.insert("calculateTotal".to_owned(), json!(true));
-    if !filter.is_empty() {
-        arguments.insert("filter".to_owned(), Value::Object(filter));
+    if let Some(filter) = filter {
+        arguments.insert("filter".to_owned(), filter);
     }
     let result = jmap
         .call("Email/query", Value::Object(arguments))

@@ -104,6 +104,8 @@ pub(crate) struct UpdateMailPreferencesRequest {
     language: Option<String>,
     timezone: Option<String>,
     signature: Option<String>,
+    density: Option<String>,
+    keyboard_shortcuts: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,6 +114,8 @@ pub(crate) struct MailPreferencesResponse {
     language: String,
     timezone: Option<String>,
     signature: Option<String>,
+    density: String,
+    keyboard_shortcuts: bool,
     updated_at: Option<String>,
 }
 
@@ -713,6 +717,8 @@ pub(crate) async fn update_preferences(
         && payload.language.is_none()
         && payload.timezone.is_none()
         && payload.signature.is_none()
+        && payload.density.is_none()
+        && payload.keyboard_shortcuts.is_none()
     {
         return Err(ApiError::bad_request(
             "Choose at least one preference to update.",
@@ -787,15 +793,32 @@ pub(crate) async fn update_preferences(
         }
         None => current.signature,
     };
+    let density = match payload.density {
+        Some(density) => match density.as_str() {
+            "comfortable" | "compact" => density,
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Density must be comfortable or compact.",
+                ));
+            }
+        },
+        None => current.density,
+    };
+    let keyboard_shortcuts = payload
+        .keyboard_shortcuts
+        .unwrap_or(current.keyboard_shortcuts);
 
     sqlx::query(
-        "INSERT INTO mailbox_preferences (account_id, theme, language, timezone, signature)
-         VALUES (?, ?, ?, ?, ?)
+        "INSERT INTO mailbox_preferences
+         (account_id, theme, language, timezone, signature, density, keyboard_shortcuts)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(account_id) DO UPDATE SET
              theme = excluded.theme,
              language = excluded.language,
              timezone = excluded.timezone,
              signature = excluded.signature,
+             density = excluded.density,
+             keyboard_shortcuts = excluded.keyboard_shortcuts,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
     )
     .bind(&mailbox.account_id)
@@ -803,6 +826,8 @@ pub(crate) async fn update_preferences(
     .bind(&language)
     .bind(&timezone)
     .bind(&signature)
+    .bind(&density)
+    .bind(i64::from(keyboard_shortcuts))
     .execute(&state.db)
     .await?;
     audit_mail(
@@ -824,7 +849,7 @@ async fn load_preferences(
     account_id: &str,
 ) -> Result<MailPreferencesResponse, ApiError> {
     let row = sqlx::query(
-        "SELECT theme, language, timezone, signature, updated_at
+        "SELECT theme, language, timezone, signature, density, keyboard_shortcuts, updated_at
          FROM mailbox_preferences WHERE account_id = ?",
     )
     .bind(account_id)
@@ -836,6 +861,8 @@ async fn load_preferences(
             language: row.try_get("language")?,
             timezone: row.try_get("timezone")?,
             signature: row.try_get("signature")?,
+            density: row.try_get("density")?,
+            keyboard_shortcuts: row.try_get::<i64, _>("keyboard_shortcuts")? != 0,
             updated_at: row.try_get("updated_at")?,
         },
         None => MailPreferencesResponse {
@@ -843,6 +870,8 @@ async fn load_preferences(
             language: "en".to_owned(),
             timezone: None,
             signature: None,
+            density: "comfortable".to_owned(),
+            keyboard_shortcuts: true,
             updated_at: None,
         },
     })

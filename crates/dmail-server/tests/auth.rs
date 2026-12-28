@@ -911,6 +911,58 @@ fn default_outbound_strategy() -> Value {
     })
 }
 
+fn fake_email_matches_filter(email: &Value, filter: &Value) -> bool {
+    if filter.is_null() {
+        return true;
+    }
+    if let Some(operator) = filter.get("operator").and_then(Value::as_str) {
+        let conditions = filter
+            .get("conditions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        return match operator {
+            "AND" => conditions
+                .iter()
+                .all(|condition| fake_email_matches_filter(email, condition)),
+            "OR" => conditions
+                .iter()
+                .any(|condition| fake_email_matches_filter(email, condition)),
+            "NOT" => !conditions
+                .iter()
+                .all(|condition| fake_email_matches_filter(email, condition)),
+            _ => false,
+        };
+    }
+    let mut matched = true;
+    if let Some(mailbox_id) = filter.get("inMailbox").and_then(Value::as_str) {
+        matched &= email["mailboxIds"].get(mailbox_id).and_then(Value::as_bool) == Some(true);
+    }
+    if let Some(keyword) = filter.get("hasKeyword").and_then(Value::as_str) {
+        matched &= email["keywords"].get(keyword).and_then(Value::as_bool) == Some(true);
+    }
+    if let Some(keyword) = filter.get("notKeyword").and_then(Value::as_str) {
+        matched &= email["keywords"].get(keyword).and_then(Value::as_bool) != Some(true);
+    }
+    if let Some(has_attachment) = filter.get("hasAttachment").and_then(Value::as_bool) {
+        matched &= email["hasAttachment"].as_bool().unwrap_or(false) == has_attachment;
+    }
+    if let Some(search) = filter.get("text").and_then(Value::as_str) {
+        let search = search.to_ascii_lowercase();
+        matched &= email["subject"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(&search)
+            || email["preview"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains(&search);
+    }
+    matched
+}
+
 fn fake_mime_header(headers: &str, name: &str) -> Option<String> {
     let prefix = format!("{}:", name.to_ascii_lowercase());
     headers.lines().find_map(|line| {
@@ -1188,36 +1240,12 @@ async fn fake_jmap(
         }
         "Email/query" => {
             let emails = state.mail_emails.lock().expect("fake emails lock");
-            let mailbox_id = arguments["filter"]["inMailbox"].as_str();
-            let has_keyword = arguments["filter"]["hasKeyword"].as_str();
-            let search = arguments["filter"]["text"]
-                .as_str()
-                .map(|value| value.to_ascii_lowercase());
+            let filter = &arguments["filter"];
             let limit = arguments["limit"].as_u64().unwrap_or(50) as usize;
             let position = arguments["position"].as_u64().unwrap_or(0) as usize;
             let mut matched: Vec<&Value> = emails
                 .iter()
-                .filter(|email| {
-                    let in_mailbox = mailbox_id.is_none_or(|id| {
-                        email["mailboxIds"].get(id).and_then(Value::as_bool) == Some(true)
-                    });
-                    let matches_keyword = has_keyword.is_none_or(|keyword| {
-                        email["keywords"].get(keyword).and_then(Value::as_bool) == Some(true)
-                    });
-                    let matches_search = search.as_ref().is_none_or(|search| {
-                        email["subject"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase()
-                            .contains(search)
-                            || email["preview"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_ascii_lowercase()
-                                .contains(search)
-                    });
-                    in_mailbox && matches_keyword && matches_search
-                })
+                .filter(|email| fake_email_matches_filter(email, filter))
                 .collect();
             matched.sort_by(|left, right| {
                 right["receivedAt"]
@@ -3754,6 +3782,8 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     assert_eq!(preferences.json["language"], "en");
     assert_eq!(preferences.json["timezone"], Value::Null);
     assert_eq!(preferences.json["signature"], Value::Null);
+    assert_eq!(preferences.json["density"], "comfortable");
+    assert_eq!(preferences.json["keyboard_shortcuts"], true);
     let bad_theme = app
         .send_mail_csrf(
             Method::PATCH,
@@ -3770,6 +3800,14 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
         )
         .await;
     assert_eq!(bad_timezone.status, StatusCode::BAD_REQUEST);
+    let bad_density = app
+        .send_mail_csrf(
+            Method::PATCH,
+            "/api/v1/mail/preferences",
+            Some(json!({ "density": "tiny" })),
+        )
+        .await;
+    assert_eq!(bad_density.status, StatusCode::BAD_REQUEST);
     let long_signature = app
         .send_mail_csrf(
             Method::PATCH,
@@ -3799,7 +3837,9 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
                 "theme": "dark",
                 "language": "en",
                 "timezone": "Asia/Jakarta",
-                "signature": "—\nAlice"
+                "signature": "—\nAlice",
+                "density": "compact",
+                "keyboard_shortcuts": false
             })),
         )
         .await;
@@ -3812,11 +3852,15 @@ async fn mailbox_users_can_sign_in_manage_account_totp_and_app_passwords() {
     assert_eq!(saved_preferences.json["theme"], "dark");
     assert_eq!(saved_preferences.json["timezone"], "Asia/Jakarta");
     assert_eq!(saved_preferences.json["signature"], "—\nAlice");
+    assert_eq!(saved_preferences.json["density"], "compact");
+    assert_eq!(saved_preferences.json["keyboard_shortcuts"], false);
     let preferences = app
         .send(Method::GET, "/api/v1/mail/preferences", None, &[])
         .await;
     assert_eq!(preferences.json["theme"], "dark");
     assert_eq!(preferences.json["timezone"], "Asia/Jakarta");
+    assert_eq!(preferences.json["density"], "compact");
+    assert_eq!(preferences.json["keyboard_shortcuts"], false);
 
     let missing_csrf = app
         .send(
@@ -4418,6 +4462,69 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
     let long_search = format!("/api/v1/mail/messages?search={}", "x".repeat(201));
     let long_search = app.send(Method::GET, &long_search, None, &[]).await;
     assert_eq!(long_search.status, StatusCode::BAD_REQUEST);
+
+    let unread_only = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&quick_filter=unread",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(unread_only.status, StatusCode::OK, "{:?}", unread_only.json);
+    assert_eq!(unread_only.json["total"], 1);
+    assert_eq!(unread_only.json["items"][0]["id"], "m1");
+    let flagged_only = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&quick_filter=flagged",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(flagged_only.status, StatusCode::OK);
+    assert_eq!(flagged_only.json["total"], 1);
+    assert_eq!(flagged_only.json["items"][0]["id"], "m2");
+    let attachments_only = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&quick_filter=attachments",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(attachments_only.status, StatusCode::OK);
+    assert_eq!(attachments_only.json["total"], 1);
+    assert_eq!(attachments_only.json["items"][0]["id"], "m2");
+    let all_filter = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&quick_filter=all",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(all_filter.status, StatusCode::OK);
+    assert_eq!(all_filter.json["total"], 2);
+    let combined_filter = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?mailbox_id=f-inbox&quick_filter=flagged&search=HTML",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(combined_filter.status, StatusCode::OK);
+    assert_eq!(combined_filter.json["total"], 1);
+    let bad_filter = app
+        .send(
+            Method::GET,
+            "/api/v1/mail/messages?quick_filter=recent",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(bad_filter.status, StatusCode::BAD_REQUEST);
 
     let detail = app
         .send(Method::GET, "/api/v1/mail/messages/m1", None, &[])

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0-alpha.10] - 2026-12-28
+
+### Added
+
+- Extend mailbox preferences (`mailbox_preferences` migration + `GET`/`PATCH /api/v1/mail/preferences`) with `density` (`comfortable` default or `compact`) and `keyboard_shortcuts` (boolean, default true), with validation, persistence, and audit behavior.
+- Add `/account` preference controls for message-list density and enabling/disabling webmail keyboard shortcuts.
+- Add webmail **quick filters** (`quick_filter=all|unread|flagged|attachments`) to `GET /api/v1/mail/messages`, using standard JMAP filter conditions (`notKeyword: "$seen"`, `hasKeyword: "$flagged"`, `hasAttachment: true`) combined with mailbox/label/search filters through a JMAP `AND` filter operator; invalid quick filters return `400`.
+- Add All / Unread / Starred / Attachments quick-filter buttons in `/mail`, with active-state styling, empty-state text, and selection/detail cleanup on change.
+- Add webmail keyboard shortcuts when enabled: `c` compose, `/` focus search, `j`/`k` next/previous message, `r` reply, `a` reply all, `f` forward, `u` read/unread, `s` star/unstar, `e` archive, and `Escape` close compose/detail or clear search; shortcuts ignore editable targets and Ctrl/Meta/Alt modifiers, and a collapsible **Keyboard shortcuts** reference appears in the sidebar.
+- Add compact message-list density styling that reduces row padding and hides previews; density is applied through a `data-density` attribute on the webmail root and CSS in `layout.css`.
+- Add integration coverage for density/shortcut preference defaults, validation, persistence, and quick-filter behavior (`unread`, `flagged`, `attachments`, `all`, combined search+flag, invalid filter).
+- Validate keyboard shortcuts, quick filters, compact density, and disabled-shortcuts preferences end-to-end in headless Chrome against live Stalwart v1.3.2: filter each category and return to All, use `c`/Escape, `/` focus, `j`/`k` navigation, `s`/`u` actions, `r` reply prefill + Escape, `e` archive, save compact density + disabled shortcuts in `/account`, then verify hidden previews, `data-density=compact`, no shortcut help, and that `c`/`/` no longer trigger; clean browser console.
+
 ## [0.3.0-alpha.9] - 2026-12-28
 
 ### Added
@@ -216,7 +229,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.9...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.10...HEAD
+[0.3.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.10
 [0.3.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.9
 [0.3.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.8
 [0.3.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.7

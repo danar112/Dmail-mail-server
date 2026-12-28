@@ -59,12 +59,15 @@ export type MessageResponse = {
 };
 
 export type MailTheme = 'system' | 'light' | 'dark';
+export type MailDensity = 'comfortable' | 'compact';
 
 export type MailPreferences = {
 	theme: MailTheme;
 	language: string;
 	timezone: string | null;
 	signature: string | null;
+	density: MailDensity;
+	keyboard_shortcuts: boolean;
 	updated_at: string | null;
 };
 
@@ -73,6 +76,8 @@ export type UpdateMailPreferencesInput = {
 	language?: string;
 	timezone?: string;
 	signature?: string;
+	density?: MailDensity;
+	keyboard_shortcuts?: boolean;
 };
 
 export type MailFilterAction = 'move' | 'mark_read' | 'star' | 'delete';
@@ -301,6 +306,8 @@ export type BulkMailMessagesResponse = {
 	updated: number;
 };
 
+export type MailQuickFilter = 'all' | 'unread' | 'flagged' | 'attachments';
+
 const MAIL_CSRF = { csrfCookie: 'dmail_mail_csrf' };
 
 export function loginMailbox(email: string, password: string): Promise<MailLoginResponse> {
@@ -478,6 +485,7 @@ export function fetchMailMessages(options: {
 	mailbox_id?: string;
 	label_id?: number;
 	search?: string;
+	quick_filter?: MailQuickFilter;
 	limit?: number;
 	position?: number;
 }): Promise<MailMessageListResponse> {
@@ -485,6 +493,9 @@ export function fetchMailMessages(options: {
 	if (options.mailbox_id) params.set('mailbox_id', options.mailbox_id);
 	if (options.label_id !== undefined) params.set('label_id', String(options.label_id));
 	if (options.search) params.set('search', options.search);
+	if (options.quick_filter && options.quick_filter !== 'all') {
+		params.set('quick_filter', options.quick_filter);
+	}
 	if (options.limit !== undefined) params.set('limit', String(options.limit));
 	if (options.position !== undefined) params.set('position', String(options.position));
 	const query = params.toString();
