@@ -14,6 +14,7 @@
 		deleteMailboxAlias,
 		deleteMailingList,
 		fetchAdmins,
+		fetchAntiAbuse,
 		fetchAntispam,
 		fetchAuditLogs,
 		fetchBackups,
@@ -34,6 +35,7 @@
 		testBackupConnection,
 		testNotifications,
 		testOutbound,
+		updateAntiAbuse,
 		updateAntispam,
 		updateBackupSettings,
 		updateMailbox,
@@ -42,6 +44,7 @@
 		updateOutbound,
 		updateSecurityPolicy,
 		type AdminListItem,
+		type AntiAbuseSettings,
 		type AntispamSettings,
 		type AuditLogItem,
 		type BackupDashboard,
@@ -183,6 +186,18 @@
 	let notificationsQueueThreshold = $state('100');
 	let notificationsCooldownMinutes = $state('60');
 
+	let antiabuse = $state<AntiAbuseSettings | null>(null);
+	let antiabuseError = $state('');
+	let antiabuseFormError = $state('');
+	let antiabuseFormSuccess = $state('');
+	let antiabuseSaving = $state(false);
+	let antiabuseUserRate = $state('200');
+	let antiabuseDomainRate = $state('1000');
+	let antiabuseMaxRecipients = $state('50');
+	let antiabuseMessageSize = $state('50');
+	let antiabuseAttachmentSize = $state('10');
+	let antiabuseMaxAttachments = $state('10');
+
 	let antispam = $state<AntispamSettings | null>(null);
 	let antispamError = $state('');
 	let antispamEnabled = $state(true);
@@ -256,6 +271,12 @@
 
 	function messageFor(error: unknown): string {
 		if (error instanceof ApiError) return error.message;
+		return 'Something went wrong. Please try again.';
+	}
+
+	function formMessageFor(error: unknown): string {
+		if (error instanceof ApiError) return error.message;
+		if (error instanceof Error && error.message) return error.message;
 		return 'Something went wrong. Please try again.';
 	}
 
@@ -382,11 +403,20 @@
 						backup = null;
 						backupError = messageFor(error);
 					}
+					try {
+						applyAntiAbuse(await fetchAntiAbuse());
+						antiabuseError = '';
+					} catch (error) {
+						antiabuse = null;
+						antiabuseError = messageFor(error);
+					}
 				} else {
 					outbound = null;
 					outboundError = '';
 					backup = null;
 					backupError = '';
+					antiabuse = null;
+					antiabuseError = '';
 				}
 			} else {
 				domains = [];
@@ -406,6 +436,8 @@
 				outboundError = '';
 				backup = null;
 				backupError = '';
+				antiabuse = null;
+				antiabuseError = '';
 			}
 		} catch (error) {
 			actionError = messageFor(error);
@@ -994,7 +1026,7 @@
 			backupFormSuccess =
 				'Backup settings saved. The next scheduled or manual backup uses the new target, schedule, and retention.';
 		} catch (error) {
-			backupFormError = messageFor(error);
+			backupFormError = formMessageFor(error);
 		} finally {
 			backupSaving = false;
 		}
@@ -1022,7 +1054,7 @@
 			if (backupS3SecretKey) input.s3_secret_key = backupS3SecretKey;
 			backupTestResult = await testBackupConnection(input);
 		} catch (error) {
-			backupFormError = messageFor(error);
+			backupFormError = formMessageFor(error);
 		} finally {
 			backupTesting = false;
 		}
@@ -1040,7 +1072,7 @@
 			applyBackupDashboard(next);
 			backupRunError = '';
 		} catch (error) {
-			backupRunError = messageFor(error);
+			backupRunError = formMessageFor(error);
 		} finally {
 			backupStartingRun = false;
 		}
@@ -1053,6 +1085,74 @@
 		if (seconds < 60) return `${seconds.toFixed(1)} s`;
 		const minutes = Math.floor(seconds / 60);
 		return `${minutes}m ${Math.round(seconds % 60)}s`;
+	}
+
+	function applyAntiAbuse(data: AntiAbuseSettings) {
+		antiabuse = data;
+		antiabuseUserRate = String(data.max_sends_per_hour_per_user);
+		antiabuseDomainRate = String(data.max_sends_per_hour_per_domain);
+		antiabuseMaxRecipients = String(data.max_recipients);
+		antiabuseMessageSize = String(data.max_message_size_mb);
+		antiabuseAttachmentSize = String(data.max_attachment_size_mb);
+		antiabuseMaxAttachments = String(data.max_attachments);
+	}
+
+	async function handleSaveAntiAbuse(event: SubmitEvent) {
+		event.preventDefault();
+		antiabuseFormError = '';
+		antiabuseFormSuccess = '';
+		try {
+			const input: Parameters<typeof updateAntiAbuse>[0] = {
+				max_sends_per_hour_per_user: parseBackupInteger(
+					'Sends per hour per user',
+					antiabuseUserRate,
+					1,
+					100000
+				),
+				max_sends_per_hour_per_domain: parseBackupInteger(
+					'Sends per hour per domain',
+					antiabuseDomainRate,
+					1,
+					100000
+				),
+				max_recipients: parseBackupInteger(
+					'Maximum recipients per message',
+					antiabuseMaxRecipients,
+					1,
+					1000
+				),
+				max_message_size_mb: parseBackupInteger(
+					'Maximum message size (MB)',
+					antiabuseMessageSize,
+					1,
+					100
+				),
+				max_attachment_size_mb: parseBackupInteger(
+					'Maximum attachment size (MB)',
+					antiabuseAttachmentSize,
+					1,
+					20
+				),
+				max_attachments: parseBackupInteger(
+					'Maximum attachments per message',
+					antiabuseMaxAttachments,
+					1,
+					50
+				)
+			};
+			if (input.max_attachment_size_mb > input.max_message_size_mb) {
+				throw new Error('Maximum attachment size cannot exceed the maximum message size.');
+			}
+			antiabuseSaving = true;
+			const saved = await updateAntiAbuse(input);
+			applyAntiAbuse(saved);
+			antiabuseFormSuccess =
+				'Anti-abuse limits saved and applied in Stalwart. SMTP submission and webmail use them immediately.';
+		} catch (error) {
+			antiabuseFormError = formMessageFor(error);
+		} finally {
+			antiabuseSaving = false;
+		}
 	}
 
 	function applyNotifications(data: NotificationDashboard) {
@@ -1160,7 +1260,7 @@
 			notificationsFormSuccess =
 				'Notification settings saved. The monitor checks Stalwart, queue depth, disk space, and TLS expiry in the background.';
 		} catch (error) {
-			notificationsFormError = messageFor(error);
+			notificationsFormError = formMessageFor(error);
 		} finally {
 			notificationsSaving = false;
 		}
@@ -1179,7 +1279,7 @@
 				// Keep the test result visible even if refreshing history fails.
 			}
 		} catch (error) {
-			notificationsFormError = messageFor(error);
+			notificationsFormError = formMessageFor(error);
 		} finally {
 			notificationsTesting = false;
 		}
@@ -1596,6 +1696,7 @@
 		'backup.failed': 'Backup failed',
 		'notification.settings_updated': 'Notification settings updated',
 		'notification.tested': 'Notification channel tested',
+		'antiabuse.updated': 'Anti-abuse limits updated',
 		'admin.password_reset': 'Admin password reset (break-glass)',
 		'admin.totp_reset': 'Admin 2FA reset (break-glass)',
 		'admin.unlocked': 'Admin account unlocked (break-glass)',
@@ -3944,6 +4045,192 @@
 								</ul>
 							{/if}
 						</div>
+					{/if}
+				</section>
+			{/if}
+
+			{#if overview?.stalwart_configured && isSuperadmin}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Anti-abuse limits</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Limit outbound sending per authenticated mailbox user and sender domain, maximum
+							recipients, message size, attachment size, and attachment count. Limits are applied
+							to Stalwart's SMTP/Submission pipeline (inbound throttles, RCPT stage, DATA stage,
+							and stored-message limits) and to webmail before submission. Public self-registration
+							does not exist by design; accounts are created only by signed-in administrators.
+						</p>
+					</div>
+					{#if antiabuseError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{antiabuseError}
+						</div>
+					{:else if antiabuse}
+						{#if antiabuseFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{antiabuseFormError}
+							</div>
+						{/if}
+						{#if antiabuseFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{antiabuseFormSuccess}
+							</div>
+						{/if}
+						{#if antiabuse.queue_warning}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+							>
+								Queue spike warning: {antiabuse.queue_total ?? 0} queued message{antiabuse.queue_total === 1 ? '' : 's'}
+								{antiabuse.queue_warning_threshold !== null
+									? ` meets or exceeds the notification threshold of ${antiabuse.queue_warning_threshold}`
+									: ''}. Check the Mail queue and Failure notifications settings.
+							</div>
+						{/if}
+						<form class="mt-4 space-y-5" onsubmit={handleSaveAntiAbuse} novalidate>
+							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+									Sending rate (per authenticated user / sender domain)
+								</legend>
+								<div class="mt-2 grid gap-4 sm:grid-cols-2">
+									<div>
+										<label for="antiabuse-user-rate" class={labelClass}>Max sends per hour per user</label>
+										<input
+											id="antiabuse-user-rate"
+											type="number"
+											min="1"
+											max="100000"
+											step="1"
+											bind:value={antiabuseUserRate}
+											class={inputClass}
+											disabled={antiabuseSaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+											1–100000; enforced at MAIL FROM for authenticated SMTP/JMAP sessions (HTTP 452 / 429 rate-limit error)
+										</p>
+									</div>
+									<div>
+										<label for="antiabuse-domain-rate" class={labelClass}>Max sends per hour per sender domain</label>
+										<input
+											id="antiabuse-domain-rate"
+											type="number"
+											min="1"
+											max="100000"
+											step="1"
+											bind:value={antiabuseDomainRate}
+											class={inputClass}
+											disabled={antiabuseSaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+											1–100000; aggregated across authenticated senders in each domain
+										</p>
+									</div>
+								</div>
+							</fieldset>
+							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+									Message and attachment caps
+								</legend>
+								<div class="mt-2 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+									<div>
+										<label for="antiabuse-max-recipients" class={labelClass}>Max recipients per message</label>
+										<input
+											id="antiabuse-max-recipients"
+											type="number"
+											min="1"
+											max="1000"
+											step="1"
+											bind:value={antiabuseMaxRecipients}
+											class={inputClass}
+											disabled={antiabuseSaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–1000; SMTP RCPT + webmail</p>
+									</div>
+									<div>
+										<label for="antiabuse-message-size" class={labelClass}>Max message size (MB)</label>
+										<input
+											id="antiabuse-message-size"
+											type="number"
+											min="1"
+											max="100"
+											step="1"
+											bind:value={antiabuseMessageSize}
+											class={inputClass}
+											disabled={antiabuseSaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–100 MB; SMTP DATA + stored email + webmail</p>
+									</div>
+									<div>
+										<label for="antiabuse-attachment-size" class={labelClass}>Max attachment size (MB)</label>
+										<input
+											id="antiabuse-attachment-size"
+											type="number"
+											min="1"
+											max="20"
+											step="1"
+											bind:value={antiabuseAttachmentSize}
+											class={inputClass}
+											disabled={antiabuseSaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–20 MB; cannot exceed message size; webmail total limit too</p>
+									</div>
+									<div>
+										<label for="antiabuse-max-attachments" class={labelClass}>Max attachments</label>
+										<input
+											id="antiabuse-max-attachments"
+											type="number"
+											min="1"
+											max="50"
+											step="1"
+											bind:value={antiabuseMaxAttachments}
+											class={inputClass}
+											disabled={antiabuseSaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–50; enforced by webmail compose/drafts</p>
+									</div>
+								</div>
+							</fieldset>
+							<div class="grid gap-2 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-3">
+								<p>
+									<span class="font-medium text-slate-800 dark:text-slate-100">Queued messages:</span>
+									{antiabuse.queue_total === null ? 'Unavailable' : antiabuse.queue_total}
+								</p>
+								<p>
+									<span class="font-medium text-slate-800 dark:text-slate-100">Queue warning threshold:</span>
+									{antiabuse.queue_warning_threshold ?? 'Not configured'}
+								</p>
+								<p>
+									<span class="font-medium text-slate-800 dark:text-slate-100">Public registration:</span>
+									{antiabuse.public_registration ? 'Enabled' : 'Disabled by design'}
+								</p>
+							</div>
+							<p class="text-xs leading-5 text-slate-500 dark:text-slate-400">
+								Stalwart returns temporary 452 errors for throttles and queue limits, 455 for too many
+								recipients, and 552 for oversized messages; webmail surfaces rate-limit violations as
+								HTTP 429 and size/recipient limits as clear HTTP 400 validation errors. Queue spikes are
+								also sent to the failure notification channels when the queue reaches the threshold in
+								<strong>Failure notifications</strong>. Note: no antivirus/content scanning is added.
+							</p>
+							<div class="flex flex-wrap items-center gap-3">
+								<button type="submit" class={primaryButtonClass} disabled={antiabuseSaving}>
+									{antiabuseSaving ? 'Saving…' : 'Save anti-abuse limits'}
+								</button>
+								{#if antiabuse.updated_at}
+									<span class="text-xs text-slate-500 dark:text-slate-400">
+										Updated {formatDate(antiabuse.updated_at)}
+									</span>
+								{/if}
+							</div>
+						</form>
 					{/if}
 				</section>
 			{/if}

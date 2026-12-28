@@ -131,6 +131,29 @@ export type SecurityPolicy = {
 	updated_at: string | null;
 };
 
+export type AntiAbuseSettings = {
+	max_sends_per_hour_per_user: number;
+	max_sends_per_hour_per_domain: number;
+	max_recipients: number;
+	max_message_size_mb: number;
+	max_attachment_size_mb: number;
+	max_attachments: number;
+	updated_at: string | null;
+	queue_total: number | null;
+	queue_warning_threshold: number | null;
+	queue_warning: boolean;
+	public_registration: boolean;
+};
+
+export type UpdateAntiAbuseInput = {
+	max_sends_per_hour_per_user: number;
+	max_sends_per_hour_per_domain: number;
+	max_recipients: number;
+	max_message_size_mb: number;
+	max_attachment_size_mb: number;
+	max_attachments: number;
+};
+
 export type NotificationSettings = {
 	enabled: boolean;
 	email_enabled: boolean;
@@ -489,6 +512,17 @@ export function updateSecurityPolicy(
 	input: Omit<SecurityPolicy, 'updated_at'>
 ): Promise<SecurityPolicy> {
 	return apiRequest<SecurityPolicy>('/api/v1/admin/security', {
+		method: 'PUT',
+		body: input
+	});
+}
+
+export function fetchAntiAbuse(): Promise<AntiAbuseSettings> {
+	return apiRequest<AntiAbuseSettings>('/api/v1/admin/antiabuse');
+}
+
+export function updateAntiAbuse(input: UpdateAntiAbuseInput): Promise<AntiAbuseSettings> {
+	return apiRequest<AntiAbuseSettings>('/api/v1/admin/antiabuse', {
 		method: 'PUT',
 		body: input
 	});

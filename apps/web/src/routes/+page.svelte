@@ -74,6 +74,12 @@
 			icon: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0'
 		},
 		{
+			title: 'Abuse limits built in',
+			description:
+				'Per-user and per-domain send throttles, recipient/message/attachment caps, and queue-spike warnings across SMTP and webmail.',
+			icon: 'M12 3l7 4v5c0 5-3 8-7 9-4-1-7-4-7-9V7zM9 12l2 2 4-4'
+		},
+		{
 			title: 'Safe updates',
 			description:
 				'Automatic checks for stable GitHub releases. Eligible updates are signature-verified, backed up, health-checked, and rolled back if needed.',
@@ -322,9 +328,9 @@
 						browser notifications, conversation-thread panels, quick filters, keyboard
 						shortcuts, and compact density; admins can tune Stalwart's spam thresholds,
 						domain lists, and security policy, manage scheduled local/S3-compatible backups
-						with retention and restore CLI, configure email/webhook failure notifications, and
-						recover locked-out accounts with the local break-glass CLI. Anti-abuse limits and
-						remaining hardening are next.
+						with retention and restore CLI, configure email/webhook failure notifications, set
+						anti-abuse send/recipient/size limits, and recover locked-out accounts with the local
+						break-glass CLI. Verified updates and remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

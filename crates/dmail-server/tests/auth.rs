@@ -955,6 +955,12 @@ struct FakeStalwart {
     backup_tasks: Arc<Mutex<HashMap<String, Value>>>,
     backup_counter: Arc<std::sync::atomic::AtomicUsize>,
     backup_fail_reason: Arc<Mutex<Option<String>>>,
+    email_settings: Arc<Mutex<Value>>,
+    stage_rcpt: Arc<Mutex<Value>>,
+    stage_data: Arc<Mutex<Value>>,
+    inbound_throttles: Arc<Mutex<Vec<Value>>>,
+    throttle_counter: Arc<std::sync::atomic::AtomicUsize>,
+    submission_reject: Arc<Mutex<Option<String>>>,
 }
 
 fn fake_basic_matches(headers: &HeaderMap, state: &FakeStalwart) -> bool {
@@ -1502,20 +1508,34 @@ async fn fake_jmap(
             }
         }
         "EmailSubmission/set" => {
-            let emails = state.mail_emails.lock().expect("fake emails lock");
-            let email_id = arguments["create"]["s1"]["emailId"]
-                .as_str()
-                .unwrap_or_default();
-            if emails.iter().any(|email| email["id"] == email_id) {
-                drop(emails);
-                state
-                    .mail_submissions
-                    .lock()
-                    .expect("fake submissions lock")
-                    .push(arguments["create"]["s1"].clone());
-                json!({ "accountId": arguments["accountId"], "created": { "s1": { "id": "sub1" } } })
+            if let Some(description) = state
+                .submission_reject
+                .lock()
+                .expect("fake submission reject lock")
+                .clone()
+            {
+                json!({
+                    "accountId": arguments["accountId"],
+                    "notCreated": {
+                        "s1": { "type": "forbiddenToSend", "description": description }
+                    }
+                })
             } else {
-                json!({ "accountId": arguments["accountId"], "notCreated": { "s1": { "type": "notFound" } } })
+                let emails = state.mail_emails.lock().expect("fake emails lock");
+                let email_id = arguments["create"]["s1"]["emailId"]
+                    .as_str()
+                    .unwrap_or_default();
+                if emails.iter().any(|email| email["id"] == email_id) {
+                    drop(emails);
+                    state
+                        .mail_submissions
+                        .lock()
+                        .expect("fake submissions lock")
+                        .push(arguments["create"]["s1"].clone());
+                    json!({ "accountId": arguments["accountId"], "created": { "s1": { "id": "sub1" } } })
+                } else {
+                    json!({ "accountId": arguments["accountId"], "notCreated": { "s1": { "type": "notFound" } } })
+                }
             }
         }
         "x:AppPassword/query" => {
@@ -1663,6 +1683,175 @@ async fn fake_jmap(
                 }
             }
             json!({ "created": created, "notCreated": not_created })
+        }
+        "x:Email/get" => {
+            let mut settings = state
+                .email_settings
+                .lock()
+                .expect("fake email settings lock");
+            if settings.is_null() {
+                *settings = json!({
+                    "id": "singleton",
+                    "maxMessageSize": 75_000_000,
+                    "maxAttachmentSize": 50_000_000,
+                    "maxMessages": null
+                });
+            }
+            json!({ "accountId": "b", "list": [settings.clone()], "notFound": [] })
+        }
+        "x:Email/set" => {
+            let mut settings = state
+                .email_settings
+                .lock()
+                .expect("fake email settings lock");
+            if settings.is_null() {
+                *settings = json!({
+                    "id": "singleton",
+                    "maxMessageSize": 75_000_000,
+                    "maxAttachmentSize": 50_000_000,
+                    "maxMessages": null
+                });
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object() {
+                for (key, value) in patch {
+                    settings[key] = value.clone();
+                }
+            }
+            json!({ "accountId": "b", "updated": { "singleton": null } })
+        }
+        "x:MtaStageRcpt/get" => {
+            let mut value = state.stage_rcpt.lock().expect("fake stage rcpt lock");
+            if value.is_null() {
+                *value = json!({
+                    "id": "singleton",
+                    "maxRecipients": { "else": "100" }
+                });
+            }
+            json!({ "accountId": "b", "list": [value.clone()], "notFound": [] })
+        }
+        "x:MtaStageRcpt/set" => {
+            let mut value = state.stage_rcpt.lock().expect("fake stage rcpt lock");
+            if value.is_null() {
+                *value = json!({
+                    "id": "singleton",
+                    "maxRecipients": { "else": "100" }
+                });
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object() {
+                for (key, field) in patch {
+                    value[key] = field.clone();
+                }
+            }
+            json!({ "accountId": "b", "updated": { "singleton": null } })
+        }
+        "x:MtaStageData/get" => {
+            let mut value = state.stage_data.lock().expect("fake stage data lock");
+            if value.is_null() {
+                *value = json!({
+                    "id": "singleton",
+                    "maxMessageSize": { "else": "104857600" }
+                });
+            }
+            json!({ "accountId": "b", "list": [value.clone()], "notFound": [] })
+        }
+        "x:MtaStageData/set" => {
+            let mut value = state.stage_data.lock().expect("fake stage data lock");
+            if value.is_null() {
+                *value = json!({
+                    "id": "singleton",
+                    "maxMessageSize": { "else": "104857600" }
+                });
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object() {
+                for (key, field) in patch {
+                    value[key] = field.clone();
+                }
+            }
+            json!({ "accountId": "b", "updated": { "singleton": null } })
+        }
+        "x:MtaInboundThrottle/query" => {
+            let throttles = state
+                .inbound_throttles
+                .lock()
+                .expect("fake inbound throttles lock");
+            let ids: Vec<Value> = throttles.iter().map(|item| item["id"].clone()).collect();
+            json!({ "accountId": "b", "ids": ids })
+        }
+        "x:MtaInboundThrottle/get" => {
+            let throttles = state
+                .inbound_throttles
+                .lock()
+                .expect("fake inbound throttles lock");
+            let ids = arguments.get("ids").and_then(Value::as_array);
+            let list: Vec<Value> = throttles
+                .iter()
+                .filter(|item| ids.is_none_or(|ids| ids.contains(&item["id"])))
+                .cloned()
+                .collect();
+            json!({ "accountId": "b", "list": list, "notFound": [] })
+        }
+        "x:MtaInboundThrottle/set" => {
+            let mut throttles = state
+                .inbound_throttles
+                .lock()
+                .expect("fake inbound throttles lock");
+            let mut created = serde_json::Map::new();
+            let not_created = serde_json::Map::new();
+            let mut updated = serde_json::Map::new();
+            let mut not_updated = serde_json::Map::new();
+            let mut destroyed = Vec::new();
+            let mut not_destroyed = serde_json::Map::new();
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                for (key, value) in create {
+                    let next = state
+                        .throttle_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    let id = format!("th{next}");
+                    let mut entry = value.clone();
+                    entry["id"] = json!(id);
+                    throttles.push(entry);
+                    created.insert(key.clone(), json!({ "id": id }));
+                }
+            }
+            if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                for (id, patch) in update {
+                    if let Some(item) = throttles.iter_mut().find(|item| item["id"] == *id) {
+                        if let Some(patch) = patch.as_object() {
+                            for (field, value) in patch {
+                                if field != "id" {
+                                    item[field] = value.clone();
+                                }
+                            }
+                        }
+                        updated.insert(id.clone(), Value::Null);
+                    } else {
+                        not_updated.insert(id.clone(), json!({ "type": "notFound" }));
+                    }
+                }
+            }
+            if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                for id in destroy {
+                    let Some(id) = id.as_str() else {
+                        continue;
+                    };
+                    if let Some(position) = throttles.iter().position(|item| item["id"] == id) {
+                        throttles.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(id.to_owned(), json!({ "type": "notFound" }));
+                    }
+                }
+            }
+            json!({
+                "accountId": "b",
+                "created": created,
+                "notCreated": not_created,
+                "updated": updated,
+                "notUpdated": not_updated,
+                "destroyed": destroyed,
+                "notDestroyed": not_destroyed
+            })
         }
         "x:DataRetention/get" => {
             let mut retention = state
@@ -8531,4 +8720,505 @@ async fn backup_failure_triggers_webhook_notification_without_leaking_secrets() 
             && delivery["status"] == "success"
     ));
     let _ = std::fs::remove_dir_all(&backup_root);
+}
+
+#[tokio::test]
+async fn antiabuse_settings_apply_to_stalwart_and_warn_on_queue() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let defaults = app
+        .send(Method::GET, "/api/v1/admin/antiabuse", None, &[])
+        .await;
+    assert_eq!(defaults.status, StatusCode::OK, "{:?}", defaults.json);
+    assert_eq!(defaults.json["max_sends_per_hour_per_user"], 200);
+    assert_eq!(defaults.json["max_sends_per_hour_per_domain"], 1000);
+    assert_eq!(defaults.json["max_recipients"], 50);
+    assert_eq!(defaults.json["max_message_size_mb"], 50);
+    assert_eq!(defaults.json["max_attachment_size_mb"], 10);
+    assert_eq!(defaults.json["max_attachments"], 10);
+    assert_eq!(defaults.json["queue_total"], 0);
+    assert_eq!(defaults.json["queue_warning_threshold"], 100);
+    assert_eq!(defaults.json["queue_warning"], false);
+    assert_eq!(defaults.json["public_registration"], false);
+
+    let base = json!({
+        "max_sends_per_hour_per_user": 3,
+        "max_sends_per_hour_per_domain": 7,
+        "max_recipients": 2,
+        "max_message_size_mb": 5,
+        "max_attachment_size_mb": 2,
+        "max_attachments": 1
+    });
+    for (field, value) in [
+        ("max_sends_per_hour_per_user", json!(0)),
+        ("max_sends_per_hour_per_domain", json!(100001)),
+        ("max_recipients", json!(0)),
+        ("max_recipients", json!(1001)),
+        ("max_message_size_mb", json!(0)),
+        ("max_message_size_mb", json!(101)),
+        ("max_attachment_size_mb", json!(0)),
+        ("max_attachment_size_mb", json!(21)),
+        ("max_attachments", json!(0)),
+        ("max_attachments", json!(51)),
+    ] {
+        let mut payload = base.clone();
+        payload[field] = value;
+        let response = app
+            .send_csrf(Method::PUT, "/api/v1/admin/antiabuse", Some(payload))
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{field}: {:?}",
+            response.json
+        );
+    }
+    let mut relation_bad = base.clone();
+    relation_bad["max_message_size_mb"] = json!(1);
+    relation_bad["max_attachment_size_mb"] = json!(2);
+    let response = app
+        .send_csrf(Method::PUT, "/api/v1/admin/antiabuse", Some(relation_bad))
+        .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    let no_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/antiabuse",
+            Some(base.clone()),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+
+    let saved = app
+        .send_csrf(Method::PUT, "/api/v1/admin/antiabuse", Some(base))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["max_sends_per_hour_per_user"], 3);
+    assert_eq!(saved.json["max_sends_per_hour_per_domain"], 7);
+    assert_eq!(saved.json["max_recipients"], 2);
+    assert_eq!(saved.json["max_message_size_mb"], 5);
+    assert_eq!(saved.json["max_attachment_size_mb"], 2);
+    assert_eq!(saved.json["max_attachments"], 1);
+
+    {
+        let email_settings = fake.email_settings.lock().expect("email settings lock");
+        assert_eq!(email_settings["maxMessageSize"], 5 * 1024 * 1024);
+        assert_eq!(email_settings["maxAttachmentSize"], 2 * 1024 * 1024);
+        let stage_rcpt = fake.stage_rcpt.lock().expect("stage rcpt lock");
+        assert_eq!(stage_rcpt["maxRecipients"]["else"], "2");
+        let stage_data = fake.stage_data.lock().expect("stage data lock");
+        assert_eq!(
+            stage_data["maxMessageSize"]["else"],
+            (5 * 1024 * 1024).to_string()
+        );
+        let throttles = fake.inbound_throttles.lock().expect("throttles lock");
+        assert_eq!(throttles.len(), 2);
+        let user = throttles
+            .iter()
+            .find(|item| item["description"] == "Dmail: authenticated user send rate")
+            .expect("user throttle");
+        assert_eq!(user["key"]["authenticatedAs"], true);
+        assert_eq!(user["match"]["else"], "!is_empty(authenticated_as)");
+        assert_eq!(user["rate"]["count"], 3);
+        assert_eq!(user["rate"]["period"], 3_600_000);
+        let domain = throttles
+            .iter()
+            .find(|item| item["description"] == "Dmail: sender domain send rate")
+            .expect("domain throttle");
+        assert_eq!(domain["key"]["senderDomain"], true);
+        assert_eq!(domain["rate"]["count"], 7);
+    }
+    assert!(fake.reload_count.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    let throttle_ids: Vec<String> = fake
+        .inbound_throttles
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    let updated_payload = json!({
+        "max_sends_per_hour_per_user": 4,
+        "max_sends_per_hour_per_domain": 8,
+        "max_recipients": 3,
+        "max_message_size_mb": 6,
+        "max_attachment_size_mb": 3,
+        "max_attachments": 2
+    });
+    let updated = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/antiabuse",
+            Some(updated_payload),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    {
+        let throttles = fake.inbound_throttles.lock().expect("throttles lock");
+        assert_eq!(
+            throttles.len(),
+            2,
+            "update must not duplicate managed throttles"
+        );
+        let ids: Vec<String> = throttles
+            .iter()
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(ids, throttle_ids);
+        assert!(throttles.iter().any(|item| item["rate"]["count"] == 4));
+        assert!(throttles.iter().any(|item| item["rate"]["count"] == 8));
+    }
+
+    sqlx::query("UPDATE notification_settings SET queue_high_threshold = 1 WHERE id = 1")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    fake.queued.lock().expect("fake queue lock").push(json!({
+        "id": "q1",
+        "createdAt": "2026-12-28T05:00:00Z",
+        "nextRetry": "2026-12-28T05:05:00Z",
+        "returnPath": "bounce@example.com",
+        "size": 1024,
+        "priority": 0,
+        "recipients": {
+            "bob@example.net": {
+                "retryCount": 0,
+                "status": { "@type": "TemporaryFailure", "errorType": "connectionError", "errorMessage": "deferred" }
+            }
+        }
+    }));
+    let warning = app
+        .send(Method::GET, "/api/v1/admin/antiabuse", None, &[])
+        .await;
+    assert_eq!(warning.status, StatusCode::OK);
+    assert_eq!(warning.json["queue_total"], 1);
+    assert_eq!(warning.json["queue_warning_threshold"], 1);
+    assert_eq!(warning.json["queue_warning"], true);
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"antiabuse.updated"));
+
+    let created_admin = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Limit Operator",
+                "email": "limit-operator@example.com",
+                "password": "another correct horse battery",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(created_admin.status, StatusCode::CREATED);
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let login = app
+        .login_as(
+            "limit-operator@example.com",
+            "another correct horse battery",
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    complete_totp_enrollment(&mut app).await;
+    let forbidden_get = app
+        .send(Method::GET, "/api/v1/admin/antiabuse", None, &[])
+        .await;
+    assert_eq!(forbidden_get.status, StatusCode::FORBIDDEN);
+    let forbidden_put = app
+        .send_csrf(Method::PUT, "/api/v1/admin/antiabuse", Some(json!({})))
+        .await;
+    assert_eq!(forbidden_put.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn antiabuse_limits_apply_to_webmail_and_map_stalwart_rate_errors() {
+    use base64::Engine as _;
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "mailbox password 123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    *fake.identities.lock().expect("identities lock") = vec![json!({
+        "id": "id1",
+        "name": "Alice",
+        "email": "alice@example.com"
+    })];
+    *fake.mail_folders.lock().expect("folders lock") = vec![
+        json!({ "id": "f-inbox", "name": "Inbox", "role": "inbox" }),
+        json!({ "id": "f-drafts", "name": "Drafts", "role": "drafts" }),
+        json!({ "id": "f-sent", "name": "Sent Items", "role": "sent" }),
+        json!({ "id": "f-trash", "name": "Deleted Items", "role": "trash" }),
+    ];
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({ "email": "alice@example.com", "password": "mailbox password 123" })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+
+    let limits = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/antiabuse",
+            Some(json!({
+                "max_sends_per_hour_per_user": 200,
+                "max_sends_per_hour_per_domain": 1000,
+                "max_recipients": 1,
+                "max_message_size_mb": 2,
+                "max_attachment_size_mb": 2,
+                "max_attachments": 1
+            })),
+        )
+        .await;
+    assert_eq!(limits.status, StatusCode::OK, "{:?}", limits.json);
+
+    let too_many = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "to": "bob@example.net, carol@example.net",
+                "text_body": "Hello"
+            })),
+        )
+        .await;
+    assert_eq!(
+        too_many.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        too_many.json
+    );
+    assert!(
+        too_many.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("at most 1 recipients")
+    );
+    assert!(fake.mail_submissions.lock().unwrap().is_empty());
+
+    let draft_too_many = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/drafts",
+            Some(json!({
+                "to": "bob@example.net, carol@example.net",
+                "text_body": "Draft"
+            })),
+        )
+        .await;
+    assert_eq!(
+        draft_too_many.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        draft_too_many.json
+    );
+
+    let sent = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({ "to": "bob@example.net", "text_body": "Hello" })),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK, "{:?}", sent.json);
+    assert_eq!(fake.mail_submissions.lock().unwrap().len(), 1);
+
+    let small = base64::engine::general_purpose::STANDARD.encode(b"a");
+    let too_many_attachments = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "to": "bob@example.net",
+                "text_body": "Hello",
+                "attachments": [
+                    { "name": "a.txt", "content_type": "text/plain", "data_base64": small },
+                    { "name": "b.txt", "content_type": "text/plain", "data_base64": small }
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(
+        too_many_attachments.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        too_many_attachments.json
+    );
+    assert!(
+        too_many_attachments.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("at most 1 attachments")
+    );
+
+    let big_attachment =
+        base64::engine::general_purpose::STANDARD.encode(vec![b'a'; 2 * 1024 * 1024 + 16]);
+    let too_big_attachment = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "to": "bob@example.net",
+                "text_body": "Hello",
+                "attachments": [{
+                    "name": "large.txt",
+                    "content_type": "text/plain",
+                    "data_base64": big_attachment
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        too_big_attachment.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        too_big_attachment.json
+    );
+    assert!(
+        too_big_attachment.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("larger than 2 MB")
+    );
+
+    let message_limits = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/antiabuse",
+            Some(json!({
+                "max_sends_per_hour_per_user": 200,
+                "max_sends_per_hour_per_domain": 1000,
+                "max_recipients": 50,
+                "max_message_size_mb": 2,
+                "max_attachment_size_mb": 2,
+                "max_attachments": 2
+            })),
+        )
+        .await;
+    assert_eq!(
+        message_limits.status,
+        StatusCode::OK,
+        "{:?}",
+        message_limits.json
+    );
+    let attachment_for_message_limit =
+        base64::engine::general_purpose::STANDARD.encode(vec![b'a'; 1_900_000]);
+    let too_big_message = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({
+                "to": "bob@example.net",
+                "text_body": "Hello",
+                "attachments": [{
+                    "name": "large.txt",
+                    "content_type": "text/plain",
+                    "data_base64": attachment_for_message_limit
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(
+        too_big_message.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        too_big_message.json
+    );
+    assert!(
+        too_big_message.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Message size exceeds the 2 MB limit")
+    );
+
+    *fake
+        .submission_reject
+        .lock()
+        .expect("submission reject lock") =
+        Some("452 4.4.5 Rate limit exceeded, try again later.".to_owned());
+    let rate_limited = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({ "to": "bob@example.net", "text_body": "Hello" })),
+        )
+        .await;
+    assert_eq!(
+        rate_limited.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{:?}",
+        rate_limited.json
+    );
+    assert_eq!(rate_limited.json["code"], "send_rate_limited");
+    assert!(
+        rate_limited.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Sending rate limit reached")
+    );
+
+    *fake
+        .submission_reject
+        .lock()
+        .expect("submission reject lock") = Some("455 4.5.3 Too many recipients.".to_owned());
+    let recipient_error = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/messages",
+            Some(json!({ "to": "bob@example.net", "text_body": "Hello" })),
+        )
+        .await;
+    assert_eq!(
+        recipient_error.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        recipient_error.json
+    );
+    assert!(
+        recipient_error.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Too many recipients")
+    );
 }

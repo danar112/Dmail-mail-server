@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.6] - 2026-12-28
+
+### Added
+
+- Add superadmin anti-abuse settings API `GET`/`PUT /api/v1/admin/antiabuse` backed by a new `antiabuse_settings` migration (defaults: 200 sends/hour/user, 1000 sends/hour/sender-domain, 50 recipients, 50 MB message, 10 MB attachment, 10 attachments) with validation, queue total/warning status, `public_registration: false`, and audit action `antiabuse.updated`.
+- Apply limits to Stalwart through its management API on save:
+  - Two Dmail-managed `MtaInboundThrottle` objects (`authenticatedAs` and `senderDomain`, hourly period, authenticated-only match expression), created or updated by description without duplicating on repeat saves.
+  - `MtaStageRcpt.maxRecipients`, `MtaStageData.maxMessageSize`, and `Email.maxMessageSize`/`Email.maxAttachmentSize`, followed by `ReloadSettings`.
+- Enforce configured limits in webmail: dynamic recipient caps, attachment count, per-attachment/total attachment bytes, and final MIME/message size; drafts and sends use current settings. Enhanced JMAP error mapping returns HTTP `429 send_rate_limited` for Stalwart 452 rate-limit errors and clear 400 errors for too-many-recipients, oversized messages, or system-full conditions.
+- Raise the webmail send/draft JSON body limit to 32 MB to accommodate attachments up to the configurable 20 MB maximum.
+- Add an **Anti-abuse limits** card in `/admin` for superadmins with all six numeric controls, client-side range/relation validation, queue warning display, public-registration status note, and explanatory notes mapping SMTP/JMAP/Webmail enforcement and Stalwart's temporary 452 deferral behaviour.
+- Add Stalwart capability mapping and gap notes in `docs/INSTALL.md`: Stalwart throttles defer authenticated senders with temporary `452 4.4.5` instead of permanent rejection, attachment-count limits are enforced by webmail only, no public self-registration exists by design, and queue/send-volume warnings use the existing `queue.high` notification threshold.
+- Add unit/integration coverage for anti-abuse validation, Stalwart throttle upsert/no-duplication, stage/email limits, queue warning, superadmin-only access, webmail recipient/attachment/message limits, and 429/400 error mapping; verify the UI/API, real Stalwart objects, webmail enforcement, JMAP rate-limit mapping, and SMTP `452 4.4.5` reply live against Stalwart v1.3.2 in Docker and headless Chrome.
+
 ## [0.4.0-alpha.5] - 2026-12-28
 
 ### Added
@@ -313,7 +327,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.5...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.6...HEAD
+[0.4.0-alpha.6]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.6
 [0.4.0-alpha.5]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.5
 [0.4.0-alpha.4]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.4
 [0.4.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.3

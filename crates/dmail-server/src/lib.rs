@@ -1,6 +1,7 @@
 //! HTTP application for Dmail Mail Server.
 
 mod admin;
+mod antiabuse;
 mod antispam;
 mod auth;
 mod backup;
@@ -60,7 +61,8 @@ pub const BUILD_COMMIT: &str = match option_env!("DMAIL_BUILD_COMMIT") {
 };
 
 const API_BODY_LIMIT_BYTES: usize = 16 * 1024;
-const MAIL_SEND_BODY_LIMIT_BYTES: usize = 20 * 1024 * 1024;
+// Base64 overhead plus JSON framing must fit the maximum configurable 20 MB attachment.
+const MAIL_SEND_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Shared application state.
 #[derive(Clone)]
@@ -261,6 +263,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/admin/antispam",
             get(antispam::get_antispam).put(antispam::update_antispam),
+        )
+        .route(
+            "/admin/antiabuse",
+            get(antiabuse::get_antiabuse).put(antiabuse::update_antiabuse),
         )
         .route(
             "/admin/security",

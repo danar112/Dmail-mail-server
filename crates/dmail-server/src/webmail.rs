@@ -28,6 +28,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::{
     AppState,
     admin::map_stalwart_error,
+    antiabuse::AntiAbuseLimits,
     crypto::random_bytes,
     error::ApiError,
     mail::VerifiedMailbox,
@@ -43,11 +44,8 @@ const MAX_BODY_LENGTH: usize = 250_000;
 const MAX_HTML_BODY_LENGTH: usize = 500_000;
 const MAX_BULK_MESSAGES: usize = 100;
 const MAX_THREAD_MESSAGES: usize = 100;
-const MAX_RECIPIENTS: usize = 50;
+const MAX_RECIPIENTS_HARD: usize = 1000;
 const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
-const MAX_ATTACHMENTS: usize = 10;
-const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-const MAX_ATTACHMENTS_TOTAL_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct AttachmentUpload {
@@ -525,6 +523,7 @@ pub(crate) async fn send_message(
     let Json(payload) =
         payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
     let draft_id = optional_draft_id(payload.draft_id.as_deref())?;
+    let limits = crate::antiabuse::load_limits(&state.db).await?;
     let mut prepared = prepare_message(
         &payload.subject,
         &payload.to,
@@ -535,10 +534,11 @@ pub(crate) async fn send_message(
         Vec::new(),
         true,
         true,
+        limits,
     )?;
     let jmap = user_jmap(&state, &mailbox)?;
     prepared.attachments =
-        prepare_attachments(&payload.attachments, &jmap, &mailbox.account_id).await?;
+        prepare_attachments(&payload.attachments, &jmap, &mailbox.account_id, limits).await?;
     let PreparedMessage {
         subject,
         to,
@@ -626,6 +626,7 @@ pub(crate) async fn send_message(
             attachments: &attachments,
             include_bcc: false,
         })?;
+        enforce_message_size(raw.len(), limits)?;
         let blob_id = jmap
             .upload_blob(&mailbox.account_id, raw.into_bytes(), "message/rfc822")
             .await
@@ -748,6 +749,7 @@ pub(crate) async fn save_draft(
     let Json(payload) =
         payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
     let draft_id = optional_draft_id(payload.draft_id.as_deref())?;
+    let limits = crate::antiabuse::load_limits(&state.db).await?;
     let mut prepared = prepare_message(
         &payload.subject,
         &payload.to,
@@ -758,6 +760,7 @@ pub(crate) async fn save_draft(
         Vec::new(),
         false,
         false,
+        limits,
     )?;
     let has_content = !prepared.to.is_empty()
         || !prepared.cc.is_empty()
@@ -767,7 +770,7 @@ pub(crate) async fn save_draft(
         || prepared.html_body.is_some();
     let jmap = user_jmap(&state, &mailbox)?;
     prepared.attachments =
-        prepare_attachments(&payload.attachments, &jmap, &mailbox.account_id).await?;
+        prepare_attachments(&payload.attachments, &jmap, &mailbox.account_id, limits).await?;
     if !has_content && prepared.attachments.is_empty() {
         return Err(ApiError::bad_request(
             "Add a recipient, subject, message, or attachment before saving a draft.",
@@ -802,6 +805,7 @@ pub(crate) async fn save_draft(
         attachments: &attachments,
         include_bcc: true,
     })?;
+    enforce_message_size(raw.len(), limits)?;
     let blob_id = jmap
         .upload_blob(&mailbox.account_id, raw.into_bytes(), "message/rfc822")
         .await
@@ -874,12 +878,15 @@ async fn prepare_attachments(
     uploads: &[AttachmentUpload],
     jmap: &UserJmap,
     account_id: &str,
+    limits: AntiAbuseLimits,
 ) -> Result<Vec<PreparedAttachment>, ApiError> {
-    if uploads.len() > MAX_ATTACHMENTS {
+    if uploads.len() > limits.max_attachments {
         return Err(ApiError::bad_request(format!(
-            "A message can have at most {MAX_ATTACHMENTS} attachments."
+            "A message can have at most {} attachments.",
+            limits.max_attachments
         )));
     }
+    let max_attachment_mb = limits.max_attachment_size_bytes / (1024 * 1024);
     let mut attachments = Vec::with_capacity(uploads.len());
     let mut total = 0usize;
     for upload in uploads {
@@ -929,14 +936,16 @@ async fn prepare_attachments(
                 }
             }
         };
-        if bytes.len() > MAX_ATTACHMENT_BYTES {
+        if bytes.len() as u64 > limits.max_attachment_size_bytes {
             return Err(ApiError::bad_request(format!(
-                "Attachment `{name}` is larger than 10 MB."
+                "Attachment `{name}` is larger than {max_attachment_mb} MB."
             )));
         }
         total = total.saturating_add(bytes.len());
-        if total > MAX_ATTACHMENTS_TOTAL_BYTES {
-            return Err(ApiError::bad_request("Attachments total more than 10 MB."));
+        if total as u64 > limits.max_attachment_size_bytes {
+            return Err(ApiError::bad_request(format!(
+                "Attachments total more than {max_attachment_mb} MB."
+            )));
         }
         attachments.push(PreparedAttachment {
             name,
@@ -972,6 +981,7 @@ fn prepare_message(
     attachments: Vec<PreparedAttachment>,
     require_recipients: bool,
     require_body: bool,
+    limits: AntiAbuseLimits,
 ) -> Result<PreparedMessage, ApiError> {
     let subject: String = subject_raw
         .chars()
@@ -1015,9 +1025,10 @@ fn prepare_message(
     if require_recipients && total == 0 {
         return Err(ApiError::bad_request("Add at least one recipient."));
     }
-    if total > MAX_RECIPIENTS {
+    if total > limits.max_recipients {
         return Err(ApiError::bad_request(format!(
-            "A message can have at most {MAX_RECIPIENTS} recipients."
+            "A message can have at most {} recipients.",
+            limits.max_recipients
         )));
     }
     Ok(PreparedMessage {
@@ -2407,10 +2418,8 @@ fn parse_recipient_field(label: &str, raw: &str) -> Result<Vec<Value>, ApiError>
         if !seen.insert(normalized.clone()) {
             continue;
         }
-        if recipients.len() >= MAX_RECIPIENTS {
-            return Err(ApiError::bad_request(format!(
-                "A message can have at most {MAX_RECIPIENTS} recipients."
-            )));
+        if recipients.len() >= MAX_RECIPIENTS_HARD {
+            return Err(ApiError::bad_request("Too many recipients in the message."));
         }
         let mut address_value = Map::new();
         address_value.insert("email".to_owned(), json!(normalized));
@@ -2489,6 +2498,16 @@ fn mail_configuration_error(role: &str) -> ApiError {
     )
 }
 
+fn enforce_message_size(size: usize, limits: AntiAbuseLimits) -> Result<(), ApiError> {
+    if size as u64 > limits.max_message_size_bytes {
+        let max_mb = limits.max_message_size_bytes / (1024 * 1024);
+        return Err(ApiError::bad_request(format!(
+            "Message size exceeds the {max_mb} MB limit."
+        )));
+    }
+    Ok(())
+}
+
 fn jmap_rejected_error(error: &Value) -> ApiError {
     let kind = error
         .get("type")
@@ -2500,6 +2519,25 @@ fn jmap_rejected_error(error: &Value) -> ApiError {
         .map(|value| value.chars().take(300).collect::<String>());
     if kind == "notFound" {
         return message_not_found();
+    }
+    if let Some(description) = description.as_deref() {
+        let lowercase = description.to_ascii_lowercase();
+        if lowercase.contains("rate limit") || lowercase.contains("4.4.5") {
+            return ApiError::too_many_requests(
+                "send_rate_limited",
+                format!("Sending rate limit reached: {description}"),
+            );
+        }
+        if lowercase.contains("too many recipients") || lowercase.contains("4.5.3") {
+            return ApiError::bad_request(format!("Too many recipients: {description}"));
+        }
+        if lowercase.contains("too big")
+            || lowercase.contains("5.3.4")
+            || lowercase.contains("mail system full")
+            || lowercase.contains("4.3.1")
+        {
+            return ApiError::bad_request(format!("Message limit reached: {description}"));
+        }
     }
     let message = match description {
         Some(description) if !description.is_empty() => {
@@ -2689,6 +2727,7 @@ mod tests {
             Vec::new(),
             true,
             true,
+            AntiAbuseLimits::default(),
         )
         .unwrap();
         assert_eq!(message.subject, "Subject");
@@ -2709,11 +2748,58 @@ mod tests {
                 Vec::new(),
                 true,
                 true,
+                AntiAbuseLimits::default(),
             )
             .is_err()
         );
-        assert!(prepare_message("", "", "", "", "Body", None, Vec::new(), false, false,).is_ok());
-        assert!(prepare_message("", "", "", "", "Body", None, Vec::new(), true, true,).is_err());
+        assert!(
+            prepare_message(
+                "",
+                "",
+                "",
+                "",
+                "Body",
+                None,
+                Vec::new(),
+                false,
+                false,
+                AntiAbuseLimits::default(),
+            )
+            .is_ok()
+        );
+        assert!(
+            prepare_message(
+                "",
+                "",
+                "",
+                "",
+                "Body",
+                None,
+                Vec::new(),
+                true,
+                true,
+                AntiAbuseLimits::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_message(
+                "",
+                "a@example.com, b@example.net",
+                "",
+                "",
+                "Body",
+                None,
+                Vec::new(),
+                true,
+                true,
+                AntiAbuseLimits {
+                    max_recipients: 1,
+                    ..AntiAbuseLimits::default()
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]

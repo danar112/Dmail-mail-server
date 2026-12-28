@@ -728,6 +728,136 @@ impl StalwartClient {
         Ok(())
     }
 
+    /// Update stored-email message and attachment size limits.
+    pub async fn set_email_limits(
+        &self,
+        max_message_size: u64,
+        max_attachment_size: u64,
+    ) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:Email/set",
+                json!({
+                    "update": {
+                        "singleton": {
+                            "maxMessageSize": max_message_size,
+                            "maxAttachmentSize": max_attachment_size
+                        }
+                    }
+                }),
+            )
+            .await?;
+        check_update_result(&payload, "singleton", "Email/set")
+    }
+
+    /// Set the SMTP/Submission RCPT TO maximum recipients expression.
+    pub async fn set_mta_max_recipients(&self, max_recipients: u64) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:MtaStageRcpt/set",
+                json!({
+                    "update": {
+                        "singleton": {
+                            "maxRecipients": { "else": max_recipients.to_string() }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        check_update_result(&payload, "singleton", "MtaStageRcpt/set")
+    }
+
+    /// Set the SMTP/Submission DATA stage maximum message size expression.
+    pub async fn set_mta_max_message_size(
+        &self,
+        max_message_size: u64,
+    ) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:MtaStageData/set",
+                json!({
+                    "update": {
+                        "singleton": {
+                            "maxMessageSize": { "else": max_message_size.to_string() }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        check_update_result(&payload, "singleton", "MtaStageData/set")
+    }
+
+    /// Create or update a Dmail-managed Stalwart inbound throttle by description.
+    pub async fn upsert_inbound_throttle(
+        &self,
+        description: &str,
+        key: Value,
+        match_expression: Value,
+        count: u64,
+        period_ms: u64,
+    ) -> Result<String, StalwartError> {
+        let query = self.call("x:MtaInboundThrottle/query", json!({})).await?;
+        let ids = query
+            .get("ids")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let existing_id = if ids.is_empty() {
+            None
+        } else {
+            let get = self
+                .call("x:MtaInboundThrottle/get", json!({ "ids": ids }))
+                .await?;
+            get.get("list")
+                .and_then(Value::as_array)
+                .and_then(|list| {
+                    list.iter().find(|item| {
+                        item.get("description").and_then(Value::as_str) == Some(description)
+                    })
+                })
+                .and_then(|item| item.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+        };
+        let fields = json!({
+            "description": description,
+            "enable": true,
+            "key": key,
+            "match": match_expression,
+            "rate": { "count": count, "period": period_ms }
+        });
+        if let Some(id) = existing_id {
+            let mut update = serde_json::Map::new();
+            update.insert(id.clone(), fields);
+            let payload = self
+                .call("x:MtaInboundThrottle/set", json!({ "update": update }))
+                .await?;
+            if let Some(error) = payload.get("notUpdated").and_then(|value| value.get(&id)) {
+                return Err(rejected_error(error));
+            }
+            if payload
+                .get("updated")
+                .and_then(|value| value.get(&id))
+                .is_none()
+            {
+                return Err(StalwartError::InvalidResponse(
+                    "MtaInboundThrottle/set returned no updated entry".to_owned(),
+                ));
+            }
+            Ok(id)
+        } else {
+            let payload = self
+                .call(
+                    "x:MtaInboundThrottle/set",
+                    json!({ "create": { "t1": fields } }),
+                )
+                .await?;
+            if let Some(error) = set_error(&payload, "t1") {
+                return Err(error);
+            }
+            created_id(&payload, "t1", "MtaInboundThrottle/set")
+        }
+    }
+
     /// Switch Stalwart's outbound route expression between direct MX delivery and a relay.
     pub async fn set_outbound_route_relay(
         &self,
