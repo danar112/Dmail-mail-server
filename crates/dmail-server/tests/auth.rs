@@ -860,7 +860,10 @@ struct FakeStalwart {
     blobs: Arc<Mutex<Vec<(String, String)>>>,
     sieve_scripts: Arc<Mutex<Vec<Value>>>,
     vacation: Arc<Mutex<Value>>,
+    spam_settings: Arc<Mutex<Value>>,
+    lookup_keys: Arc<Mutex<Vec<Value>>>,
     reload_count: Arc<std::sync::atomic::AtomicUsize>,
+    lookup_reload_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn fake_basic_matches(headers: &HeaderMap, state: &FakeStalwart) -> bool {
@@ -1542,21 +1545,110 @@ async fn fake_jmap(
             json!({ "list": list, "notFound": [] })
         }
         "x:Action/set" => {
-            let action = arguments["create"]["r"]["@type"]
-                .as_str()
-                .unwrap_or_default();
-            if action == "ReloadSettings" {
-                state
-                    .reload_count
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                json!({ "created": { "r": { "id": "a1", "warnings": {} } } })
-            } else {
-                json!({
-                    "notCreated": {
-                        "r": { "type": "invalidPatch", "description": "Unknown action." }
+            let mut created = serde_json::Map::new();
+            let mut not_created = serde_json::Map::new();
+            if let Some(actions) = arguments.get("create").and_then(Value::as_object) {
+                for (key, value) in actions {
+                    match value.get("@type").and_then(Value::as_str) {
+                        Some("ReloadSettings") => {
+                            state
+                                .reload_count
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            created.insert(key.clone(), json!({ "id": "a1", "warnings": {} }));
+                        }
+                        Some("ReloadLookupStores") => {
+                            state
+                                .lookup_reload_count
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            created.insert(key.clone(), json!({ "id": "a2", "warnings": {} }));
+                        }
+                        _ => {
+                            not_created.insert(
+                                key.clone(),
+                                json!({ "type": "invalidPatch", "description": "Unknown action." }),
+                            );
+                        }
                     }
-                })
+                }
             }
+            json!({ "created": created, "notCreated": not_created })
+        }
+        "x:SpamSettings/get" => {
+            let settings = state.spam_settings.lock().expect("fake spam settings lock");
+            let value = if settings.is_null() {
+                json!({
+                    "id": "singleton",
+                    "enable": true,
+                    "scoreSpam": 5.0,
+                    "scoreReject": 0.0,
+                    "scoreDiscard": 0.0,
+                    "trustContacts": true,
+                    "trustReplies": true
+                })
+            } else {
+                settings.clone()
+            };
+            json!({ "accountId": "b", "list": [value], "notFound": [] })
+        }
+        "x:SpamSettings/set" => {
+            let mut settings = state.spam_settings.lock().expect("fake spam settings lock");
+            if settings.is_null() {
+                *settings = json!({
+                    "id": "singleton",
+                    "enable": true,
+                    "scoreSpam": 5.0,
+                    "scoreReject": 0.0,
+                    "scoreDiscard": 0.0,
+                    "trustContacts": true,
+                    "trustReplies": true
+                });
+            }
+            if let Some(patch) = arguments["update"]["singleton"].as_object() {
+                for (field, value) in patch {
+                    settings[field] = value.clone();
+                }
+            }
+            json!({ "accountId": "b", "updated": { "singleton": null } })
+        }
+        "x:MemoryLookupKey/set" => {
+            let mut keys = state.lookup_keys.lock().expect("fake lookup keys lock");
+            let mut created = serde_json::Map::new();
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                for (key, value) in create {
+                    let mut next = keys.len() + 1;
+                    while keys.iter().any(|entry| entry["id"] == format!("lk{next}")) {
+                        next += 1;
+                    }
+                    let id = format!("lk{next}");
+                    let mut entry = value.clone();
+                    entry["id"] = json!(id);
+                    entry["namespace"] =
+                        value.get("namespace").cloned().unwrap_or_else(|| json!(""));
+                    entry["key"] = value.get("key").cloned().unwrap_or_else(|| json!(""));
+                    entry["isGlobPattern"] =
+                        value.get("isGlobPattern").cloned().unwrap_or(json!(false));
+                    keys.push(entry);
+                    created.insert(key.clone(), json!({ "id": id }));
+                }
+            }
+            let mut destroyed = Vec::new();
+            let mut not_destroyed = serde_json::Map::new();
+            if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                for id in destroy {
+                    let Some(id) = id.as_str() else { continue };
+                    if let Some(position) = keys.iter().position(|entry| entry["id"] == id) {
+                        keys.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(id.to_owned(), json!({ "type": "notFound" }));
+                    }
+                }
+            }
+            json!({
+                "created": created,
+                "destroyed": destroyed,
+                "notDestroyed": not_destroyed
+            })
         }
         "x:MtaRoute/query" => {
             let routes = state.routes.lock().expect("fake routes lock");
@@ -5852,6 +5944,267 @@ async fn mailbox_labels_create_filter_bulk_apply_and_delete_cleanup() {
     assert_eq!(logout.status, StatusCode::NO_CONTENT);
     let unauthorized = app
         .send(Method::GET, "/api/v1/mail/labels", None, &[])
+        .await;
+    assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn antispam_settings_and_domain_lists_sync_to_stalwart() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let initial = app
+        .send(Method::GET, "/api/v1/admin/antispam", None, &[])
+        .await;
+    assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
+    assert_eq!(initial.json["enabled"], true);
+    assert_eq!(initial.json["score_spam"], 5.0);
+    assert_eq!(initial.json["score_reject"], 0.0);
+    assert_eq!(initial.json["score_discard"], 0.0);
+    assert_eq!(initial.json["trust_contacts"], true);
+    assert_eq!(initial.json["trust_replies"], true);
+    assert_eq!(
+        initial.json["blocked_domains"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        initial.json["trusted_domains"].as_array().map(Vec::len),
+        Some(0)
+    );
+
+    let no_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/antispam",
+            Some(json!({
+                "enabled": true, "score_spam": 5, "score_reject": 0, "score_discard": 0,
+                "trust_contacts": true, "trust_replies": true,
+                "blocked_domains": [], "trusted_domains": []
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+
+    let base = json!({
+        "enabled": true,
+        "score_spam": 5.0,
+        "score_reject": 15.0,
+        "score_discard": 0.0,
+        "trust_contacts": true,
+        "trust_replies": true,
+        "blocked_domains": [],
+        "trusted_domains": []
+    });
+    for (field, value) in [
+        ("score_spam", json!(0)),
+        ("score_spam", json!(101)),
+        ("score_reject", json!(3)),
+        ("score_discard", json!(2)),
+        ("blocked_domains", json!(["not a domain"])),
+        (
+            "blocked_domains",
+            json!(
+                (0..101)
+                    .map(|i| format!("bad{i}.example"))
+                    .collect::<Vec<_>>()
+            ),
+        ),
+    ] {
+        let mut payload = base.clone();
+        payload[field] = value;
+        let response = app
+            .send_csrf(Method::PUT, "/api/v1/admin/antispam", Some(payload))
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{field}: {:?}",
+            response.json
+        );
+    }
+    let mut conflict = base.clone();
+    conflict["blocked_domains"] = json!(["example.test"]);
+    conflict["trusted_domains"] = json!(["example.test"]);
+    let conflict_response = app
+        .send_csrf(Method::PUT, "/api/v1/admin/antispam", Some(conflict))
+        .await;
+    assert_eq!(conflict_response.status, StatusCode::BAD_REQUEST);
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/antispam",
+            Some(json!({
+                "enabled": true,
+                "score_spam": 6.5,
+                "score_reject": 15.0,
+                "score_discard": 0.0,
+                "trust_contacts": false,
+                "trust_replies": true,
+                "blocked_domains": [" Spam.Example ", "*.bad.example", "spam.example"],
+                "trusted_domains": ["trusted.example", "*.Good.Example"]
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["score_spam"], 6.5);
+    assert_eq!(saved.json["trust_contacts"], false);
+    assert_eq!(
+        saved.json["blocked_domains"],
+        json!(["spam.example", "*.bad.example"])
+    );
+    assert_eq!(
+        saved.json["trusted_domains"],
+        json!(["trusted.example", "*.good.example"])
+    );
+    {
+        let settings = fake.spam_settings.lock().expect("fake spam settings lock");
+        assert_eq!(settings["enable"], true);
+        assert_eq!(settings["scoreSpam"], 6.5);
+        assert_eq!(settings["scoreReject"], 15.0);
+        assert_eq!(settings["scoreDiscard"], 0.0);
+        assert_eq!(settings["trustContacts"], false);
+        assert_eq!(settings["trustReplies"], true);
+    }
+    {
+        let keys = fake.lookup_keys.lock().expect("fake lookup keys lock");
+        assert_eq!(keys.len(), 4);
+        let blocked: Vec<&Value> = keys
+            .iter()
+            .filter(|key| key["namespace"] == "blocked-domains")
+            .collect();
+        assert_eq!(blocked.len(), 2);
+        assert!(
+            blocked
+                .iter()
+                .any(|key| key["key"] == "spam.example" && key["isGlobPattern"] == false)
+        );
+        assert!(
+            blocked
+                .iter()
+                .any(|key| key["key"] == "*.bad.example" && key["isGlobPattern"] == true)
+        );
+        let trusted: Vec<&Value> = keys
+            .iter()
+            .filter(|key| key["namespace"] == "trusted-domains")
+            .collect();
+        assert_eq!(trusted.len(), 2);
+        assert!(
+            trusted
+                .iter()
+                .any(|key| key["key"] == "*.good.example" && key["isGlobPattern"] == true)
+        );
+    }
+    assert_eq!(
+        fake.reload_count.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        fake.lookup_reload_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    let updated = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/antispam",
+            Some(json!({
+                "enabled": false,
+                "score_spam": 7.0,
+                "score_reject": 0.0,
+                "score_discard": 20.0,
+                "trust_contacts": true,
+                "trust_replies": false,
+                "blocked_domains": ["spam.example"],
+                "trusted_domains": ["trusted.example", "*.good.example", "new.example"]
+            })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    assert_eq!(updated.json["enabled"], false);
+    assert_eq!(updated.json["score_discard"], 20.0);
+    assert_eq!(updated.json["blocked_domains"], json!(["spam.example"]));
+    assert_eq!(
+        updated.json["trusted_domains"].as_array().map(Vec::len),
+        Some(3)
+    );
+    {
+        let keys = fake.lookup_keys.lock().expect("fake lookup keys lock");
+        assert_eq!(keys.len(), 4);
+        assert!(!keys.iter().any(|key| key["key"] == "*.bad.example"));
+        assert!(
+            keys.iter()
+                .any(|key| key["key"] == "new.example" && key["namespace"] == "trusted-domains")
+        );
+    }
+    assert_eq!(
+        fake.reload_count.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(
+        fake.lookup_reload_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    let unchanged_domains = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/antispam",
+            Some(json!({
+                "enabled": true,
+                "score_spam": 5.0,
+                "score_reject": 15.0,
+                "score_discard": 0.0,
+                "trust_contacts": true,
+                "trust_replies": true,
+                "blocked_domains": ["spam.example"],
+                "trusted_domains": ["trusted.example", "*.good.example", "new.example"]
+            })),
+        )
+        .await;
+    assert_eq!(unchanged_domains.status, StatusCode::OK);
+    assert_eq!(
+        fake.reload_count.load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+    assert_eq!(
+        fake.lookup_reload_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    let loaded = app
+        .send(Method::GET, "/api/v1/admin/antispam", None, &[])
+        .await;
+    assert_eq!(loaded.status, StatusCode::OK);
+    assert_eq!(loaded.json["score_spam"], 5.0);
+    assert_eq!(loaded.json["blocked_domains"], json!(["spam.example"]));
+    assert_eq!(
+        loaded.json["trusted_domains"],
+        json!(["trusted.example", "*.good.example", "new.example"])
+    );
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"antispam.updated"));
+
+    app.send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    let unauthorized = app
+        .send(Method::GET, "/api/v1/admin/antispam", None, &[])
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
 }

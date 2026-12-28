@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.1] - 2026-12-28
+
+### Added
+
+- Add admin Antispam API `GET`/`PUT /api/v1/admin/antispam` for Stalwart's native global spam settings (`enabled`, `score_spam`, `score_reject`, `score_discard`, `trust_contacts`, `trust_replies`) and Dmail-managed blocked/trusted domain lists, with CSRF protection, validation, audit logging (`antispam.updated`), and Stalwart `ReloadSettings`/`ReloadLookupStores` application.
+- Add `antispam_domains` migration storing Dmail-managed domain entries together with their Stalwart `MemoryLookupKey` IDs for reconciliation and cleanup.
+- Add Stalwart client support for `x:SpamSettings/get`/`set`, `x:MemoryLookupKey/create`/delete, and the `ReloadLookupStores` action; blocked and trusted domains sync to the `blocked-domains` and `trusted-domains` namespaces (with glob support for `*.domain` entries).
+- Add an **Antispam settings** card in `/admin` for all signed-in administrators: enable/disable the spam filter, spam/reject/discard score thresholds, trust contacts/replies toggles, and blocked/trusted domain textareas, with client/server validation and plain-language guidance that no antivirus is included.
+- Add unit tests for threshold/domain validation and integration tests for defaults, invalid thresholds/domains/conflicts, Stalwart setting and lookup-key synchronization, lookup reload behavior on changes, duplicate-free unchanged lists, persistence, audit logging, and unauthenticated rejection.
+- Validate antispam settings end-to-end in headless Chrome against live Stalwart v1.3.2: load defaults, reject an invalid reject threshold client-side, save thresholds/trust toggles/domain lists, verify Stalwart's `SpamSettings` and `MemoryLookupKey` entries directly, reload the admin page and confirm persisted values, add/remove domain entries, and verify conflicting domain validation.
+
 ## [0.3.0-alpha.10] - 2026-12-28
 
 ### Added
@@ -229,7 +240,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.3.0-alpha.10...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.1...HEAD
+[0.4.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.1
 [0.3.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.10
 [0.3.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.9
 [0.3.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.8

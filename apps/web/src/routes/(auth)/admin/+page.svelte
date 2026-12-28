@@ -14,6 +14,7 @@
 		deleteMailboxAlias,
 		deleteMailingList,
 		fetchAdmins,
+		fetchAntispam,
 		fetchAuditLogs,
 		fetchDoctor,
 		fetchDomains,
@@ -27,10 +28,12 @@
 		retryQueuedMessage,
 		setDomainCatchAll,
 		testOutbound,
+		updateAntispam,
 		updateMailbox,
 		updateMailingList,
 		updateOutbound,
 		type AdminListItem,
+		type AntispamSettings,
 		type AuditLogItem,
 		type DoctorCheck,
 		type DoctorReport,
@@ -105,6 +108,20 @@
 	let doctorLoading = $state(false);
 	let doctorError = $state('');
 	let doctorCopied = $state(false);
+
+	let antispam = $state<AntispamSettings | null>(null);
+	let antispamError = $state('');
+	let antispamEnabled = $state(true);
+	let antispamScoreSpam = $state('5');
+	let antispamScoreReject = $state('0');
+	let antispamScoreDiscard = $state('0');
+	let antispamTrustContacts = $state(true);
+	let antispamTrustReplies = $state(true);
+	let antispamBlockedDomains = $state('');
+	let antispamTrustedDomains = $state('');
+	let antispamSaving = $state(false);
+	let antispamFormError = $state('');
+	let antispamFormSuccess = $state('');
 
 	let outbound = $state<OutboundSettings | null>(null);
 	let outboundError = $state('');
@@ -242,6 +259,14 @@
 				await loadQueue();
 				await loadLogs();
 
+				try {
+					applyAntispam(await fetchAntispam());
+					antispamError = '';
+				} catch (error) {
+					antispam = null;
+					antispamError = messageFor(error);
+				}
+
 				if (isSuperadmin) {
 					try {
 						applyOutbound(await fetchOutbound());
@@ -266,6 +291,8 @@
 				queueError = '';
 				logEntries = [];
 				logsError = '';
+				antispam = null;
+				antispamError = '';
 				outbound = null;
 				outboundError = '';
 			}
@@ -654,6 +681,73 @@
 		}
 	}
 
+	function applyAntispam(data: AntispamSettings) {
+		antispam = data;
+		antispamEnabled = data.enabled;
+		antispamScoreSpam = String(data.score_spam);
+		antispamScoreReject = String(data.score_reject);
+		antispamScoreDiscard = String(data.score_discard);
+		antispamTrustContacts = data.trust_contacts;
+		antispamTrustReplies = data.trust_replies;
+		antispamBlockedDomains = data.blocked_domains.join('\n');
+		antispamTrustedDomains = data.trusted_domains.join('\n');
+	}
+
+	function parseDomainList(raw: string): string[] {
+		return raw
+			.split(/[\n,;]+/)
+			.map((entry) => entry.trim())
+			.filter((entry) => entry.length > 0);
+	}
+
+	async function handleSaveAntispam(event: SubmitEvent) {
+		event.preventDefault();
+		antispamFormError = '';
+		antispamFormSuccess = '';
+		const spam = Number(antispamScoreSpam);
+		const reject = Number(antispamScoreReject);
+		const discard = Number(antispamScoreDiscard);
+		if (!Number.isFinite(spam) || spam <= 0 || spam > 100) {
+			antispamFormError = 'Spam threshold must be between 0 and 100 (greater than 0).';
+			return;
+		}
+		if (!Number.isFinite(reject) || reject < 0 || reject > 100) {
+			antispamFormError = 'Reject threshold must be between 0 and 100 (0 disables).';
+			return;
+		}
+		if (!Number.isFinite(discard) || discard < 0 || discard > 100) {
+			antispamFormError = 'Discard threshold must be between 0 and 100 (0 disables).';
+			return;
+		}
+		if (reject > 0 && reject < spam) {
+			antispamFormError = 'Reject threshold must be 0 or at least the spam threshold.';
+			return;
+		}
+		if (discard > 0 && discard < spam) {
+			antispamFormError = 'Discard threshold must be 0 or at least the spam threshold.';
+			return;
+		}
+		antispamSaving = true;
+		try {
+			const saved = await updateAntispam({
+				enabled: antispamEnabled,
+				score_spam: spam,
+				score_reject: reject,
+				score_discard: discard,
+				trust_contacts: antispamTrustContacts,
+				trust_replies: antispamTrustReplies,
+				blocked_domains: parseDomainList(antispamBlockedDomains),
+				trusted_domains: parseDomainList(antispamTrustedDomains)
+			});
+			applyAntispam(saved);
+			antispamFormSuccess = 'Antispam settings saved and applied in Stalwart.';
+		} catch (error) {
+			antispamFormError = messageFor(error);
+		} finally {
+			antispamSaving = false;
+		}
+	}
+
 	function applyOutbound(data: OutboundSettings) {
 		outbound = data;
 		outboundMode = data.mode;
@@ -990,6 +1084,7 @@
 		'mailing_list.updated': 'Mailing list updated',
 		'mailing_list.deleted': 'Mailing list deleted',
 		'outbound.updated': 'Outbound delivery updated',
+		'antispam.updated': 'Antispam settings updated',
 		'queue.message_retried': 'Queued message retried',
 		'queue.message_deleted': 'Queued message deleted',
 		'mail.login_succeeded': 'Mailbox sign-in',
@@ -2080,6 +2175,180 @@
 								{/each}
 							</ul>
 						{/if}
+					{/if}
+				</section>
+			{/if}
+
+			{#if overview?.stalwart_configured}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Antispam settings</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Configure Stalwart's native spam filter thresholds, trusted-sender rules, and
+							Dmail-managed blocked/trusted domain lists. Messages at or above the spam
+							threshold go to Junk; reject and discard thresholds are disabled at 0. Dmail
+							does not include an antivirus scanner.
+						</p>
+					</div>
+					{#if antispamError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{antispamError}
+						</div>
+					{:else if antispam}
+						{#if antispamFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{antispamFormError}
+							</div>
+						{/if}
+						{#if antispamFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{antispamFormSuccess}
+							</div>
+						{/if}
+						<form class="mt-4" onsubmit={handleSaveAntispam} novalidate>
+							<label class="flex items-start gap-3 text-sm text-slate-700 dark:text-slate-200">
+								<input
+									id="antispam-enabled"
+									type="checkbox"
+									bind:checked={antispamEnabled}
+									class="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+									disabled={antispamSaving}
+								/>
+								<span>
+									<span class="block font-medium text-slate-900 dark:text-slate-100">Enable spam filter</span>
+									<span class="mt-0.5 block text-xs leading-5 text-slate-600 dark:text-slate-300">
+										Stalwart evaluates unauthenticated incoming mail with its native rules and
+										classifier; per-user Mark spam / Not spam feedback trains the classifier.
+									</span>
+								</span>
+							</label>
+							<div class="mt-4 grid gap-4 sm:grid-cols-3">
+								<div>
+									<label for="antispam-score-spam" class={labelClass}>Spam threshold</label>
+									<input
+										id="antispam-score-spam"
+										type="number"
+										min="0.1"
+										max="100"
+										step="0.1"
+										bind:value={antispamScoreSpam}
+										class={inputClass}
+										disabled={antispamSaving}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Default 5. At or above this score, mail goes to Junk.
+									</p>
+								</div>
+								<div>
+									<label for="antispam-score-reject" class={labelClass}>Reject threshold</label>
+									<input
+										id="antispam-score-reject"
+										type="number"
+										min="0"
+										max="100"
+										step="0.1"
+										bind:value={antispamScoreReject}
+										class={inputClass}
+										disabled={antispamSaving}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										0 disables. At or above this score, mail is rejected at SMTP time.
+									</p>
+								</div>
+								<div>
+									<label for="antispam-score-discard" class={labelClass}>Discard threshold</label>
+									<input
+										id="antispam-score-discard"
+										type="number"
+										min="0"
+										max="100"
+										step="0.1"
+										bind:value={antispamScoreDiscard}
+										class={inputClass}
+										disabled={antispamSaving}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										0 disables. Rejection takes precedence when both are set.
+									</p>
+								</div>
+							</div>
+							<div class="mt-4 grid gap-3 sm:grid-cols-2">
+								<label class="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-200">
+									<input
+										id="antispam-trust-contacts"
+										type="checkbox"
+										bind:checked={antispamTrustContacts}
+										class="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+										disabled={antispamSaving}
+									/>
+									<span>Trust messages from address-book contacts</span>
+								</label>
+								<label class="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-200">
+									<input
+										id="antispam-trust-replies"
+										type="checkbox"
+										bind:checked={antispamTrustReplies}
+										class="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+										disabled={antispamSaving}
+									/>
+									<span>Trust replies in conversations the user has sent to</span>
+								</label>
+							</div>
+							<div class="mt-4 grid gap-4 sm:grid-cols-2">
+								<div>
+									<label for="antispam-blocked-domains" class={labelClass}>
+										Blocked domains (one domain or *.domain per line)
+									</label>
+									<textarea
+										id="antispam-blocked-domains"
+										rows="5"
+										autocomplete="off"
+										autocapitalize="none"
+										spellcheck="false"
+										placeholder={'spam.example\n*.bad.example'}
+										bind:value={antispamBlockedDomains}
+										class={inputClass}
+										disabled={antispamSaving}
+									></textarea>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Messages whose sender domain matches are rejected by Stalwart's
+										blocked-domains list (up to 100 entries).
+									</p>
+								</div>
+								<div>
+									<label for="antispam-trusted-domains" class={labelClass}>
+										Trusted domains (one domain or *.domain per line)
+									</label>
+									<textarea
+										id="antispam-trusted-domains"
+										rows="5"
+										autocomplete="off"
+										autocapitalize="none"
+										spellcheck="false"
+										placeholder={'partner.example\n*.trusted.example'}
+										bind:value={antispamTrustedDomains}
+										class={inputClass}
+										disabled={antispamSaving}
+									></textarea>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Adds domains to trusted-domains; authenticated mail from them scores lower and
+										skips DNS blocklist checks (up to 100 entries). Max 100 entries per list.
+									</p>
+								</div>
+							</div>
+							<button type="submit" class="{primaryButtonClass} mt-4" disabled={antispamSaving}>
+								{antispamSaving ? 'Saving…' : 'Save antispam settings'}
+							</button>
+						</form>
 					{/if}
 				</section>
 			{/if}

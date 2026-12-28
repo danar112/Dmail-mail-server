@@ -138,6 +138,16 @@ pub struct RelayRouteConfig<'a> {
     pub password: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpamSettingsConfig {
+    pub enabled: bool,
+    pub score_spam: f64,
+    pub score_reject: f64,
+    pub score_discard: f64,
+    pub trust_contacts: bool,
+    pub trust_replies: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LogEntry {
     pub id: String,
@@ -414,6 +424,144 @@ impl StalwartClient {
         if !destroyed {
             return Err(StalwartError::InvalidResponse(
                 "MtaRoute/set did not confirm relay deletion".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read global spam filter settings from Stalwart.
+    pub async fn get_spam_settings(&self) -> Result<SpamSettingsConfig, StalwartError> {
+        let payload = self
+            .call("x:SpamSettings/get", json!({ "ids": ["singleton"] }))
+            .await?;
+        let settings = payload
+            .get("list")
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .ok_or_else(|| {
+                StalwartError::InvalidResponse("SpamSettings/get has no singleton".to_owned())
+            })?;
+        Ok(SpamSettingsConfig {
+            enabled: settings
+                .get("enable")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            score_spam: settings
+                .get("scoreSpam")
+                .and_then(Value::as_f64)
+                .unwrap_or(5.0),
+            score_reject: settings
+                .get("scoreReject")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            score_discard: settings
+                .get("scoreDiscard")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            trust_contacts: settings
+                .get("trustContacts")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            trust_replies: settings
+                .get("trustReplies")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })
+    }
+
+    /// Update global spam filter settings in Stalwart.
+    pub async fn update_spam_settings(
+        &self,
+        settings: &SpamSettingsConfig,
+    ) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:SpamSettings/set",
+                json!({
+                    "update": {
+                        "singleton": {
+                            "enable": settings.enabled,
+                            "scoreSpam": settings.score_spam,
+                            "scoreReject": settings.score_reject,
+                            "scoreDiscard": settings.score_discard,
+                            "trustContacts": settings.trust_contacts,
+                            "trustReplies": settings.trust_replies
+                        }
+                    }
+                }),
+            )
+            .await?;
+        check_update_result(&payload, "singleton", "SpamSettings/set")
+    }
+
+    /// Create an in-memory lookup key entry and return its Stalwart id.
+    pub async fn create_lookup_key(
+        &self,
+        namespace: &str,
+        key: &str,
+        is_glob_pattern: bool,
+    ) -> Result<String, StalwartError> {
+        let payload = self
+            .call(
+                "x:MemoryLookupKey/set",
+                json!({
+                    "create": {
+                        "k1": {
+                            "namespace": namespace,
+                            "key": key,
+                            "isGlobPattern": is_glob_pattern
+                        }
+                    }
+                }),
+            )
+            .await?;
+        if let Some(error) = set_error(&payload, "k1") {
+            return Err(error);
+        }
+        created_id(&payload, "k1", "MemoryLookupKey/set")
+    }
+
+    /// Delete an in-memory lookup key entry by its Stalwart id.
+    pub async fn delete_lookup_key(&self, id: &str) -> Result<(), StalwartError> {
+        let payload = self
+            .call("x:MemoryLookupKey/set", json!({ "destroy": [id] }))
+            .await?;
+        if let Some(error) = payload.get("notDestroyed").and_then(|value| value.get(id)) {
+            if error.get("type").and_then(Value::as_str) == Some("notFound") {
+                return Ok(());
+            }
+            return Err(rejected_error(error));
+        }
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(|value| value.as_str() == Some(id)));
+        if !destroyed {
+            return Err(StalwartError::InvalidResponse(
+                "MemoryLookupKey/set did not confirm key deletion".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ask Stalwart to rebuild its in-memory lookup lists.
+    pub async fn reload_lookup_stores(&self) -> Result<(), StalwartError> {
+        let payload = self
+            .call(
+                "x:Action/set",
+                json!({ "create": { "r": { "@type": "ReloadLookupStores" } } }),
+            )
+            .await?;
+        if let Some(error) = set_error(&payload, "r") {
+            return Err(error);
+        }
+        if payload
+            .get("created")
+            .and_then(|value| value.get("r"))
+            .is_none()
+        {
+            return Err(StalwartError::InvalidResponse(
+                "Action/set did not confirm ReloadLookupStores".to_owned(),
             ));
         }
         Ok(())

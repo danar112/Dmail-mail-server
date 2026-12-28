@@ -1,6 +1,7 @@
 //! HTTP application for Dmail Mail Server.
 
 mod admin;
+mod antispam;
 mod auth;
 pub mod crypto;
 mod db;
@@ -205,6 +206,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             get(outbound::get_outbound).put(outbound::update_outbound),
         )
         .route("/admin/outbound/test", post(outbound::test_outbound))
+        .route(
+            "/admin/antispam",
+            get(antispam::get_antispam).put(antispam::update_antispam),
+        )
         .route("/admin/logs", get(logs::list_logs))
         .route("/admin/queue", get(queue::list_queue))
         .route("/admin/queue/{id}/retry", post(queue::retry_queued_message))

@@ -117,6 +117,17 @@ export type AuditLogResponse = {
 	offset: number;
 };
 
+export type AntispamSettings = {
+	enabled: boolean;
+	score_spam: number;
+	score_reject: number;
+	score_discard: number;
+	trust_contacts: boolean;
+	trust_replies: boolean;
+	blocked_domains: string[];
+	trusted_domains: string[];
+};
+
 export type OutboundSettings = {
 	mode: 'direct' | 'relay';
 	relay_host: string | null;
@@ -322,6 +333,17 @@ export function deleteMailingList(id: string): Promise<void> {
 
 export function fetchDoctor(): Promise<DoctorReport> {
 	return apiRequest<DoctorReport>('/api/v1/admin/doctor');
+}
+
+export function fetchAntispam(): Promise<AntispamSettings> {
+	return apiRequest<AntispamSettings>('/api/v1/admin/antispam');
+}
+
+export function updateAntispam(input: AntispamSettings): Promise<AntispamSettings> {
+	return apiRequest<AntispamSettings>('/api/v1/admin/antispam', {
+		method: 'PUT',
+		body: input
+	});
 }
 
 export function fetchOutbound(): Promise<OutboundSettings> {
