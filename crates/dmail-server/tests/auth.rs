@@ -9,13 +9,16 @@ use axum::{
     Json as AxumJson, Router,
     body::{Body, Bytes},
     extract::{OriginalUri, State as AxumState},
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
 use dmail_server::{
-    AppState, MasterKey, app, connect_database, connect_in_memory_database, doctor::DoctorSettings,
-    stalwart::StalwartClient, totp,
+    AppState, MasterKey, app, connect_database, connect_in_memory_database,
+    doctor::DoctorSettings,
+    stalwart::StalwartClient,
+    totp,
+    updates::{ReleaseManifest, StalwartCompatibility, UpdateSettings},
 };
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::BodyExt;
@@ -106,6 +109,21 @@ impl TestApp {
 
     async fn build(stalwart: Option<StalwartClient>) -> Self {
         Self::build_with_settings(stalwart, DoctorSettings::default()).await
+    }
+
+    async fn with_updates(settings: UpdateSettings) -> Self {
+        let db = connect_in_memory_database()
+            .await
+            .expect("in-memory database should initialize");
+        let master_key = MasterKey::from_hex(MASTER_KEY_HEX).expect("test master key should parse");
+        let state = AppState::new(db.clone(), Some(SETUP_TOKEN.to_owned()), master_key, true)
+            .with_update_settings(settings);
+        Self {
+            router: app(state.clone(), None),
+            db,
+            state,
+            cookies: HashMap::new(),
+        }
     }
 
     async fn build_with_settings(
@@ -9331,7 +9349,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.9");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.10");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -9371,4 +9389,1328 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
             .await
             .unwrap();
     assert_eq!(actions.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Update center test fixtures
+// ---------------------------------------------------------------------------
+
+type FakeGitHubRequest = (String, Option<String>);
+
+#[derive(Clone, Default)]
+struct FakeGitHub {
+    base_url: Arc<Mutex<String>>,
+    release: Arc<Mutex<Option<Value>>>,
+    assets: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    requests: Arc<Mutex<Vec<FakeGitHubRequest>>>,
+    rate_limit_seconds: Arc<Mutex<Option<u64>>>,
+    etag: Arc<Mutex<u64>>,
+}
+
+impl FakeGitHub {
+    fn base_url(&self) -> String {
+        self.base_url.lock().expect("fake github base lock").clone()
+    }
+
+    fn set_rate_limit(&self, seconds: Option<u64>) {
+        *self
+            .rate_limit_seconds
+            .lock()
+            .expect("fake github rate limit lock") = seconds;
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests
+            .lock()
+            .expect("fake github requests lock")
+            .len()
+    }
+
+    fn last_request(&self) -> Option<(String, Option<String>)> {
+        self.requests
+            .lock()
+            .expect("fake github requests lock")
+            .last()
+            .cloned()
+    }
+}
+
+async fn fake_github_latest(
+    AxumState(state): AxumState<FakeGitHub>,
+    headers: HeaderMap,
+) -> Response {
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    state
+        .requests
+        .lock()
+        .expect("fake github requests lock")
+        .push((
+            "/repos/danar112/Dmail-mail-server/releases/latest".to_owned(),
+            if_none_match.clone(),
+        ));
+    if let Some(seconds) = *state
+        .rate_limit_seconds
+        .lock()
+        .expect("fake github rate limit lock")
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(
+                header::RETRY_AFTER,
+                HeaderValue::from_str(&seconds.to_string()).expect("retry after"),
+            )],
+            "rate limited",
+        )
+            .into_response();
+    }
+    let etag_number = *state.etag.lock().expect("fake github etag lock");
+    let etag = format!("\"fake-etag-{etag_number}\"");
+    let release = state
+        .release
+        .lock()
+        .expect("fake github release lock")
+        .clone();
+    let Some(release) = release else {
+        return (
+            StatusCode::NOT_FOUND,
+            AxumJson(json!({ "message": "Not Found" })),
+        )
+            .into_response();
+    };
+    if if_none_match.as_deref() == Some(etag.as_str()) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(
+            header::ETAG,
+            HeaderValue::from_str(&etag).expect("etag header"),
+        );
+        return response;
+    }
+    let mut response = (StatusCode::OK, AxumJson(release)).into_response();
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&etag).expect("etag header"),
+    );
+    response
+}
+
+async fn fake_github_asset(
+    AxumState(state): AxumState<FakeGitHub>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let name = uri
+        .path()
+        .strip_prefix("/assets/")
+        .unwrap_or_default()
+        .to_owned();
+    state
+        .requests
+        .lock()
+        .expect("fake github requests lock")
+        .push((format!("/assets/{name}"), None));
+    let asset = state
+        .assets
+        .lock()
+        .expect("fake github assets lock")
+        .get(&name)
+        .cloned();
+    match asset {
+        Some(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            Bytes::from(bytes),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn spawn_fake_github() -> (String, FakeGitHub) {
+    let fake = FakeGitHub::default();
+    let router = Router::new()
+        .route(
+            "/repos/danar112/Dmail-mail-server/releases/latest",
+            axum::routing::get(fake_github_latest),
+        )
+        .route("/assets/{name}", axum::routing::get(fake_github_asset))
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fake GitHub should bind");
+    let address = listener.local_addr().expect("fake GitHub address");
+    let base_url = format!("http://{address}");
+    *fake.base_url.lock().expect("fake github base lock") = base_url.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (base_url, fake)
+}
+
+fn test_update_keypair() -> ring::signature::Ed25519KeyPair {
+    use ring::signature::Ed25519KeyPair;
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("test update key should generate");
+    Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("test update key should load")
+}
+
+fn test_manifest(
+    version: &str,
+    min_updater_version: &str,
+    auto_update_safe: bool,
+    migration_reversible: bool,
+) -> ReleaseManifest {
+    ReleaseManifest {
+        schema_version: 1,
+        product: "dmail".to_owned(),
+        version: version.to_owned(),
+        tag: format!("v{version}"),
+        commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        image: "ghcr.io/danar112/dmail-mail-server".to_owned(),
+        image_digest: format!("sha256:{}", "ab".repeat(32)),
+        min_updater_version: min_updater_version.to_owned(),
+        compose_schema: 1,
+        stalwart: StalwartCompatibility {
+            version: "1.3.2".to_owned(),
+            image: "stalwartlabs/stalwart:v1.3.2".to_owned(),
+            digest: format!("sha256:{}", "cd".repeat(32)),
+        },
+        auto_update_safe,
+        migration_reversible,
+    }
+}
+
+fn publish_fake_release(
+    fake: &FakeGitHub,
+    key_pair: &ring::signature::Ed25519KeyPair,
+    manifest: &ReleaseManifest,
+    notes: &str,
+    tamper_signature: bool,
+    tamper_checksum: bool,
+) {
+    use base64::Engine as _;
+    use data_encoding::HEXLOWER;
+    use sha2::{Digest, Sha256};
+
+    let base_url = fake.base_url();
+    let manifest_bytes = serde_json::to_vec_pretty(manifest).expect("manifest should serialize");
+    let checksum = HEXLOWER.encode(&Sha256::digest(&manifest_bytes));
+    let checksum_contents = if tamper_checksum {
+        "0".repeat(64)
+    } else {
+        checksum.clone()
+    };
+    let mut signature = key_pair.sign(&manifest_bytes).as_ref().to_vec();
+    if tamper_signature {
+        signature[0] ^= 0xff;
+    }
+    let signature_contents = base64::engine::general_purpose::STANDARD.encode(signature);
+    let tag = format!("v{}", manifest.version);
+    let assets = HashMap::from([
+        ("release.json".to_owned(), manifest_bytes),
+        (
+            "release.json.sha256".to_owned(),
+            format!("{checksum_contents}  release.json\n").into_bytes(),
+        ),
+        (
+            "release.json.sig".to_owned(),
+            format!("{signature_contents}\n").into_bytes(),
+        ),
+    ]);
+    *fake.assets.lock().expect("fake github assets lock") = assets;
+    let asset_items = ["release.json", "release.json.sha256", "release.json.sig"]
+        .into_iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "browser_download_url": format!("{base_url}/assets/{name}")
+            })
+        })
+        .collect::<Vec<_>>();
+    let release = json!({
+        "tag_name": tag,
+        "name": format!("Dmail {}", manifest.version),
+        "body": notes,
+        "html_url": format!("https://github.com/danar112/Dmail-mail-server/releases/tag/{tag}"),
+        "published_at": "2026-12-29T00:00:00Z",
+        "draft": false,
+        "prerelease": false,
+        "assets": asset_items
+    });
+    *fake.release.lock().expect("fake github release lock") = Some(release);
+    let mut etag = fake.etag.lock().expect("fake github etag lock");
+    *etag += 1;
+}
+
+struct FakeUpdater {
+    dir: PathBuf,
+    path: PathBuf,
+    requests: Arc<Mutex<Vec<Value>>>,
+    accept: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FakeUpdater {
+    fn apply_requests(&self) -> Vec<Value> {
+        self.requests
+            .lock()
+            .expect("fake updater requests lock")
+            .iter()
+            .filter(|request| request["command"] == "apply")
+            .cloned()
+            .collect()
+    }
+
+    fn all_requests(&self) -> Vec<Value> {
+        self.requests
+            .lock()
+            .expect("fake updater requests lock")
+            .clone()
+    }
+}
+
+impl Drop for FakeUpdater {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn spawn_fake_updater(version: &str, accept: bool) -> FakeUpdater {
+    let dir = temp_test_dir("updater-socket");
+    let path = dir.join("updater.sock");
+    let listener = tokio::net::UnixListener::bind(&path).expect("fake updater socket should bind");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let version = Arc::new(Mutex::new(version.to_owned()));
+    let accept = Arc::new(std::sync::atomic::AtomicBool::new(accept));
+    let requests_task = requests.clone();
+    let version_task = version.clone();
+    let accept_task = accept.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = requests_task.clone();
+            let version = version_task.clone();
+            let accept = accept_task.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                requests
+                    .lock()
+                    .expect("fake updater requests lock")
+                    .push(request.clone());
+                let response = match request.get("command").and_then(Value::as_str) {
+                    Some("status") => json!({
+                        "ok": true,
+                        "service": "dmail-updater",
+                        "protocol": 1,
+                        "version": version.lock().expect("fake updater version lock").clone(),
+                        "busy": false
+                    }),
+                    Some("apply") => {
+                        if accept.load(std::sync::atomic::Ordering::SeqCst) {
+                            json!({ "ok": true, "accepted": true })
+                        } else {
+                            json!({
+                                "ok": false,
+                                "accepted": false,
+                                "message": "simulated updater rejection"
+                            })
+                        }
+                    }
+                    _ => json!({ "ok": false, "message": "unknown command" }),
+                };
+                let mut bytes = serde_json::to_vec(&response).expect("response should serialize");
+                bytes.push(b'\n');
+                let _ = write_half.write_all(&bytes).await;
+                let _ = write_half.flush().await;
+            });
+        }
+    });
+    FakeUpdater {
+        dir,
+        path,
+        requests,
+        accept,
+    }
+}
+
+fn update_settings_for(
+    github_base: &str,
+    key_pair: &ring::signature::Ed25519KeyPair,
+    updater_socket: PathBuf,
+) -> UpdateSettings {
+    use ring::signature::KeyPair as _;
+    UpdateSettings {
+        github_api_base: github_base.to_owned(),
+        public_key: key_pair.public_key().as_ref().to_vec(),
+        updater_socket,
+    }
+}
+
+fn missing_updater_socket(label: &str) -> PathBuf {
+    temp_test_dir(label).join("missing.sock")
+}
+
+async fn wait_for_webhook_version(fake: &FakeWebhook, version: &str) -> Value {
+    for _ in 0..80 {
+        if let Some(payload) = fake
+            .payloads
+            .lock()
+            .expect("fake webhook payload lock")
+            .iter()
+            .find(|payload| {
+                payload["event"] == "update.available" && payload["data"]["version"] == version
+            })
+            .cloned()
+        {
+            return payload;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("update.available webhook for {version} was not delivered");
+}
+
+async fn authenticate_update_admin(app: &mut TestApp) {
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(app).await;
+}
+
+#[tokio::test]
+async fn update_center_policy_defaults_permissions_and_audit() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let settings = update_settings_for(
+        &github_base,
+        &key_pair,
+        missing_updater_socket("update-policy-none"),
+    );
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let initial = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.10");
+    assert_eq!(initial.json["update_available"], false);
+    assert_eq!(initial.json["policy"]["enabled"], true);
+    assert_eq!(initial.json["policy"]["mode"], "notify_only");
+    assert_eq!(initial.json["policy"]["check_interval_hours"], 6);
+    assert_eq!(initial.json["policy"]["maintenance_start_hour"], 3);
+    assert_eq!(initial.json["policy"]["maintenance_end_hour"], 5);
+    assert_eq!(initial.json["latest"], Value::Null);
+    assert_eq!(initial.json["updater"]["available"], false);
+    assert_eq!(initial.json["updater"]["status"], "unavailable");
+    assert_eq!(initial.json["banner"]["visible"], false);
+    assert_eq!(initial.json["manual_update"]["required"], false);
+    assert_eq!(initial.json["runs"].as_array().map(Vec::len), Some(0));
+
+    let checked = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked.status, StatusCode::OK, "{:?}", checked.json);
+    assert_eq!(checked.json["state"]["last_check_status"], "up_to_date");
+    assert_eq!(checked.json["latest"], Value::Null);
+    assert_eq!(fake_github.request_count(), 1);
+
+    let bad_interval = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "notify_only",
+                "check_interval_hours": 0,
+                "maintenance_start_hour": 3,
+                "maintenance_end_hour": 5
+            })),
+        )
+        .await;
+    assert_eq!(bad_interval.status, StatusCode::BAD_REQUEST);
+    let same_window = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "notify_only",
+                "check_interval_hours": 6,
+                "maintenance_start_hour": 5,
+                "maintenance_end_hour": 5
+            })),
+        )
+        .await;
+    assert_eq!(same_window.status, StatusCode::BAD_REQUEST);
+    let bad_mode = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "turbo",
+                "check_interval_hours": 6,
+                "maintenance_start_hour": 3,
+                "maintenance_end_hour": 5
+            })),
+        )
+        .await;
+    assert_eq!(bad_mode.status, StatusCode::BAD_REQUEST);
+    let missing_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "notify_only",
+                "check_interval_hours": 6,
+                "maintenance_start_hour": 3,
+                "maintenance_end_hour": 5
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "auto_apply",
+                "check_interval_hours": 12,
+                "maintenance_start_hour": 22,
+                "maintenance_end_hour": 2
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["policy"]["mode"], "auto_apply");
+    assert_eq!(saved.json["policy"]["check_interval_hours"], 12);
+    assert_eq!(saved.json["policy"]["maintenance_start_hour"], 22);
+    assert_eq!(saved.json["policy"]["maintenance_end_hour"], 2);
+    assert!(saved.json["policy"]["updated_at"].is_string());
+
+    let created_admin = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Update Viewer",
+                "email": "update-viewer@example.com",
+                "password": "another correct horse battery",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(created_admin.status, StatusCode::CREATED);
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let login = app
+        .login_as("update-viewer@example.com", "another correct horse battery")
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    complete_totp_enrollment(&mut app).await;
+
+    let read_only = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(read_only.status, StatusCode::OK, "{:?}", read_only.json);
+    assert_eq!(read_only.json["policy"]["mode"], "auto_apply");
+    let forbidden_policy = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "notify_only",
+                "check_interval_hours": 6,
+                "maintenance_start_hour": 3,
+                "maintenance_end_hour": 5
+            })),
+        )
+        .await;
+    assert_eq!(forbidden_policy.status, StatusCode::FORBIDDEN);
+    let forbidden_check = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(forbidden_check.status, StatusCode::FORBIDDEN);
+    let forbidden_apply = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(forbidden_apply.status, StatusCode::FORBIDDEN);
+    let forbidden_dismiss = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/dismiss", None)
+        .await;
+    assert_eq!(forbidden_dismiss.status, StatusCode::FORBIDDEN);
+
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_logs")
+        .fetch_all(&app.db)
+        .await
+        .expect("audit logs should read");
+    assert!(actions.contains(&"update.policy_updated".to_owned()));
+    assert!(actions.contains(&"update.checked".to_owned()));
+}
+
+#[tokio::test]
+async fn update_check_verifies_manifest_etag_banner_and_manual_fallback() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let settings = update_settings_for(
+        &github_base,
+        &key_pair,
+        missing_updater_socket("update-fallback-none"),
+    );
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    let notes = "## Dmail 0.4.0\n\n- Signed release example\n- <script>alert('xss')</script>";
+    publish_fake_release(&fake_github, &key_pair, &manifest, notes, false, false);
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let checked = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked.status, StatusCode::OK, "{:?}", checked.json);
+    let body = &checked.json;
+    assert_eq!(body["update_available"], true);
+    assert_eq!(body["latest"]["version"], "0.4.0");
+    assert_eq!(body["latest"]["tag"], "v0.4.0");
+    assert_eq!(body["latest"]["name"], "Dmail 0.4.0");
+    assert_eq!(
+        body["latest"]["release_url"],
+        "https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0"
+    );
+    assert_eq!(body["latest"]["published_at"], "2026-12-29T00:00:00Z");
+    assert!(
+        body["latest"]["notes"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<script>alert('xss')</script>")
+    );
+    assert_eq!(body["latest"]["eligible"], true);
+    assert_eq!(body["latest"]["ineligibility_reason"], Value::Null);
+    assert_eq!(body["latest"]["manifest"]["auto_update_safe"], true);
+    assert_eq!(body["latest"]["manifest"]["migration_reversible"], true);
+    assert_eq!(
+        body["latest"]["manifest"]["image_digest"],
+        format!("sha256:{}", "ab".repeat(32))
+    );
+    assert_eq!(body["latest"]["install_ready"], false);
+    assert!(
+        body["latest"]["install_block_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dmail-updater")
+    );
+    assert_eq!(body["manual_update"]["required"], true);
+    assert!(
+        body["manual_update"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dmail-updater")
+    );
+    assert_eq!(
+        body["manual_update"]["instructions"]
+            .as_array()
+            .map(Vec::len),
+        Some(5)
+    );
+    assert_eq!(body["banner"]["visible"], true);
+    assert_eq!(body["banner"]["version"], "0.4.0");
+    assert_eq!(body["state"]["last_check_status"], "success");
+    assert_eq!(body["updater"]["available"], false);
+    assert_eq!(body["runs"].as_array().map(Vec::len), Some(0));
+
+    let first_requests = fake_github.request_count();
+    assert!(first_requests >= 4);
+    let manifest_requests = fake_github
+        .requests
+        .lock()
+        .expect("fake github requests lock")
+        .iter()
+        .filter(|(path, _)| path.starts_with("/assets/"))
+        .count();
+    assert_eq!(manifest_requests, 3);
+
+    let second = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.json);
+    assert_eq!(second.json["latest"]["version"], "0.4.0");
+    assert_eq!(second.json["state"]["last_check_status"], "success");
+    assert_eq!(fake_github.request_count(), first_requests + 1);
+    let (last_path, last_if_none_match) = fake_github
+        .last_request()
+        .expect("fake GitHub should have a last request");
+    assert_eq!(
+        last_path,
+        "/repos/danar112/Dmail-mail-server/releases/latest"
+    );
+    assert_eq!(last_if_none_match.as_deref(), Some("\"fake-etag-1\""));
+
+    let dismissed = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/dismiss", None)
+        .await;
+    assert_eq!(dismissed.status, StatusCode::OK, "{:?}", dismissed.json);
+    assert_eq!(dismissed.json["banner"]["visible"], false);
+    assert_eq!(dismissed.json["banner"]["version"], Value::Null);
+    assert_eq!(dismissed.json["state"]["banner_dismissed_version"], "0.4.0");
+
+    let apply = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(apply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(apply.json["code"], "updater_unavailable");
+    assert!(
+        apply.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dmail-updater")
+    );
+    let after_apply = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(after_apply.status, StatusCode::OK);
+    assert_eq!(after_apply.json["runs"].as_array().map(Vec::len), Some(0));
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=100", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"update.checked"));
+    assert!(actions.contains(&"update.banner_dismissed"));
+    assert!(actions.contains(&"update.apply_blocked"));
+}
+
+#[tokio::test]
+async fn update_rejects_tampered_checksum_signature_and_manual_only_releases() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let settings = update_settings_for(
+        &github_base,
+        &key_pair,
+        missing_updater_socket("update-reject-none"),
+    );
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(&fake_github, &key_pair, &manifest, "bad sig", true, false);
+    let bad_sig = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(bad_sig.status, StatusCode::OK, "{:?}", bad_sig.json);
+    assert_eq!(bad_sig.json["latest"]["version"], "0.4.0");
+    assert_eq!(bad_sig.json["latest"]["eligible"], false);
+    assert_eq!(bad_sig.json["latest"]["manifest"], Value::Null);
+    assert!(
+        bad_sig.json["latest"]["ineligibility_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("signature")
+    );
+    assert_eq!(bad_sig.json["manual_update"]["required"], true);
+    assert_eq!(bad_sig.json["banner"]["visible"], true);
+
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest,
+        "bad checksum",
+        false,
+        true,
+    );
+    let bad_checksum = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(
+        bad_checksum.status,
+        StatusCode::OK,
+        "{:?}",
+        bad_checksum.json
+    );
+    assert_eq!(bad_checksum.json["latest"]["eligible"], false);
+    assert!(
+        bad_checksum.json["latest"]["ineligibility_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("checksum")
+    );
+
+    let manual_only = test_manifest("0.5.0", "0.4.0-alpha.9", false, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manual_only,
+        "manual only",
+        false,
+        false,
+    );
+    let manual = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(manual.status, StatusCode::OK, "{:?}", manual.json);
+    assert_eq!(manual.json["latest"]["version"], "0.5.0");
+    assert_eq!(manual.json["latest"]["eligible"], false);
+    assert_eq!(manual.json["latest"]["manifest"]["auto_update_safe"], false);
+    assert!(
+        manual.json["latest"]["ineligibility_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("manual")
+    );
+
+    let migration = test_manifest("0.5.1", "0.4.0-alpha.9", true, false);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &migration,
+        "migration",
+        false,
+        false,
+    );
+    let migration_check = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(
+        migration_check.status,
+        StatusCode::OK,
+        "{:?}",
+        migration_check.json
+    );
+    assert_eq!(migration_check.json["latest"]["version"], "0.5.1");
+    assert_eq!(migration_check.json["latest"]["eligible"], false);
+    assert!(
+        migration_check.json["latest"]["ineligibility_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("migrations")
+    );
+
+    let major = test_manifest("1.0.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(&fake_github, &key_pair, &major, "major", false, false);
+    let major_check = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(major_check.status, StatusCode::OK, "{:?}", major_check.json);
+    assert_eq!(major_check.json["latest"]["version"], "1.0.0");
+    assert_eq!(major_check.json["latest"]["eligible"], false);
+    assert!(
+        major_check.json["latest"]["ineligibility_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Major")
+    );
+    let blocked_apply = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(blocked_apply.status, StatusCode::CONFLICT);
+    assert_eq!(blocked_apply.json["code"], "manual_update_required");
+}
+
+#[tokio::test]
+async fn update_rate_limit_backoff_and_network_failure_are_nonfatal() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let settings = update_settings_for(
+        &github_base,
+        &key_pair,
+        missing_updater_socket("update-rate-none"),
+    );
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest,
+        "rate limit",
+        false,
+        false,
+    );
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let first = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json);
+    assert_eq!(first.json["latest"]["version"], "0.4.0");
+    let requests_after_first = fake_github.request_count();
+
+    fake_github.set_rate_limit(Some(120));
+    let limited = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(limited.status, StatusCode::OK, "{:?}", limited.json);
+    assert_eq!(limited.json["state"]["last_check_status"], "rate_limited");
+    assert!(limited.json["state"]["backoff_until"].is_string());
+    assert!(
+        limited.json["state"]["last_check_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("429")
+    );
+    assert_eq!(limited.json["latest"]["version"], "0.4.0");
+    let requests_after_limit = fake_github.request_count();
+    assert_eq!(requests_after_limit, requests_after_first + 1);
+
+    let blocked = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(blocked.json["code"], "update_rate_limited");
+    assert_eq!(fake_github.request_count(), requests_after_limit);
+
+    sqlx::query(
+        "UPDATE update_state
+         SET backoff_until = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minute')
+         WHERE id = 1",
+    )
+    .execute(&app.db)
+    .await
+    .expect("backoff update should work");
+    fake_github.set_rate_limit(None);
+    let recovered = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK, "{:?}", recovered.json);
+    assert_eq!(recovered.json["state"]["last_check_status"], "success");
+    assert_eq!(fake_github.request_count(), requests_after_limit + 1);
+
+    let offline_key_pair = test_update_keypair();
+    let offline_settings = update_settings_for(
+        "http://127.0.0.1:1",
+        &offline_key_pair,
+        missing_updater_socket("update-offline-none"),
+    );
+    let mut offline_app = TestApp::with_updates(offline_settings).await;
+    authenticate_update_admin(&mut offline_app).await;
+    let offline = offline_app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(offline.status, StatusCode::OK, "{:?}", offline.json);
+    assert_eq!(offline.json["state"]["last_check_status"], "error");
+    assert!(
+        offline.json["state"]["last_check_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("GitHub release request failed")
+    );
+    let overview = offline_app
+        .send(Method::GET, "/api/v1/admin/overview", None, &[])
+        .await;
+    assert_eq!(overview.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn update_apply_requires_compatible_updater_and_records_run() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let updater = spawn_fake_updater("0.4.0-alpha.9", true).await;
+    let settings = update_settings_for(&github_base, &key_pair, updater.path.clone());
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest,
+        "apply test",
+        false,
+        false,
+    );
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let checked = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked.status, StatusCode::OK, "{:?}", checked.json);
+    assert_eq!(checked.json["updater"]["available"], true);
+    assert_eq!(checked.json["updater"]["version"], "0.4.0-alpha.9");
+    assert_eq!(checked.json["latest"]["eligible"], true);
+    assert_eq!(checked.json["latest"]["install_ready"], true);
+    assert_eq!(checked.json["latest"]["install_block_reason"], Value::Null);
+    assert_eq!(checked.json["manual_update"]["required"], false);
+    assert_eq!(checked.json["banner"]["visible"], true);
+
+    let applied = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
+    let runs = applied.json["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.10");
+    assert_eq!(runs[0]["to_version"], "0.4.0");
+    assert_eq!(runs[0]["trigger"], "manual");
+    assert_eq!(runs[0]["status"], "requested");
+    assert_eq!(runs[0]["signature_verified"], true);
+    assert_eq!(
+        runs[0]["image_digest"],
+        format!("sha256:{}", "ab".repeat(32))
+    );
+    let apply_requests = updater.apply_requests();
+    assert_eq!(apply_requests.len(), 1);
+    let payload = &apply_requests[0];
+    assert_eq!(payload["command"], "apply");
+    assert_eq!(payload["version"], "0.4.0");
+    assert_eq!(payload["tag"], "v0.4.0");
+    assert_eq!(payload["image"], "ghcr.io/danar112/dmail-mail-server");
+    assert_eq!(
+        payload["image_digest"],
+        format!("sha256:{}", "ab".repeat(32))
+    );
+    assert!(
+        payload["manifest_url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/assets/release.json")
+    );
+    assert!(
+        payload["manifest_sha256_url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/assets/release.json.sha256")
+    );
+    assert!(
+        payload["manifest_signature_url"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with("/assets/release.json.sig")
+    );
+    assert_eq!(payload["requested_by"], "manual");
+    assert!(!payload.to_string().contains("private"));
+    let status_requests = updater
+        .all_requests()
+        .into_iter()
+        .filter(|request| request["command"] == "status")
+        .count();
+    assert!(status_requests >= 1);
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=100", None, &[])
+        .await;
+    let requested = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["action"] == "update.apply_requested")
+        .cloned()
+        .expect("apply request audit entry");
+    assert_eq!(requested["result"], "success");
+    assert_eq!(requested["target_id"], "0.4.0");
+
+    let newer = test_manifest("0.4.1", "99.0.0", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &newer,
+        "newer updater required",
+        false,
+        false,
+    );
+    let checked_newer = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(
+        checked_newer.status,
+        StatusCode::OK,
+        "{:?}",
+        checked_newer.json
+    );
+    assert_eq!(checked_newer.json["latest"]["eligible"], true);
+    assert_eq!(checked_newer.json["latest"]["install_ready"], false);
+    assert!(
+        checked_newer.json["latest"]["install_block_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("99.0.0")
+    );
+    let too_old = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(too_old.status, StatusCode::CONFLICT);
+    assert_eq!(too_old.json["code"], "updater_version_too_old");
+
+    updater
+        .accept
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let compatible_again = test_manifest("0.4.2", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &compatible_again,
+        "rejected",
+        false,
+        false,
+    );
+    let checked_again = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(
+        checked_again.status,
+        StatusCode::OK,
+        "{:?}",
+        checked_again.json
+    );
+    assert_eq!(checked_again.json["latest"]["install_ready"], true);
+    let rejected = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(rejected.status, StatusCode::BAD_GATEWAY);
+    assert_eq!(rejected.json["code"], "updater_error");
+    assert!(
+        rejected.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("simulated updater rejection")
+    );
+    let after_reject = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(after_reject.json["runs"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn update_scheduler_respects_interval_disable_and_backoff() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let settings = update_settings_for(
+        &github_base,
+        &key_pair,
+        missing_updater_socket("update-scheduler-none"),
+    );
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest,
+        "scheduled check",
+        false,
+        false,
+    );
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("initial scheduler tick should succeed");
+    let first = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.json);
+    assert_eq!(first.json["latest"]["version"], "0.4.0");
+    let requests_after_check = fake_github.request_count();
+    assert!(requests_after_check >= 4);
+
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("second scheduler tick should succeed");
+    assert_eq!(fake_github.request_count(), requests_after_check);
+
+    sqlx::query("UPDATE update_policy SET enabled = 0 WHERE id = 1")
+        .execute(&app.db)
+        .await
+        .expect("policy disable should work");
+    sqlx::query(
+        "UPDATE update_state
+         SET last_checked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 hours')
+         WHERE id = 1",
+    )
+    .execute(&app.db)
+    .await
+    .expect("last checked update should work");
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("disabled scheduler tick should succeed");
+    assert_eq!(fake_github.request_count(), requests_after_check);
+
+    sqlx::query("UPDATE update_policy SET enabled = 1 WHERE id = 1")
+        .execute(&app.db)
+        .await
+        .expect("policy enable should work");
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("due scheduler tick should succeed");
+    assert_eq!(fake_github.request_count(), requests_after_check + 1);
+    let after_due = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(after_due.json["latest"]["version"], "0.4.0");
+
+    sqlx::query(
+        "UPDATE update_state
+         SET last_checked_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 hours'),
+             backoff_until = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour')
+         WHERE id = 1",
+    )
+    .execute(&app.db)
+    .await
+    .expect("backoff update should work");
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("backoff scheduler tick should succeed");
+    assert_eq!(fake_github.request_count(), requests_after_check + 1);
+}
+
+#[tokio::test]
+async fn update_notification_once_per_version_and_auto_apply_scheduler() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let updater = spawn_fake_updater("0.4.0-alpha.9", true).await;
+    let (webhook_url, fake_webhook) = spawn_fake_webhook().await;
+    let settings = update_settings_for(&github_base, &key_pair, updater.path.clone());
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let notifications = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(json!({
+                "enabled": true,
+                "email_enabled": false,
+                "webhook_enabled": true,
+                "webhook_url": webhook_url,
+                "disk_low_percent": 10,
+                "certificate_expiry_days": 14,
+                "queue_high_threshold": 100,
+                "cooldown_minutes": 60
+            })),
+        )
+        .await;
+    assert_eq!(
+        notifications.status,
+        StatusCode::OK,
+        "{:?}",
+        notifications.json
+    );
+
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest,
+        "first release",
+        false,
+        false,
+    );
+    let checked = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked.status, StatusCode::OK, "{:?}", checked.json);
+    assert_eq!(checked.json["state"]["notified_version"], "0.4.0");
+    let first_payload = wait_for_webhook_version(&fake_webhook, "0.4.0").await;
+    assert_eq!(first_payload["data"]["eligible"], true);
+    assert_eq!(
+        first_payload["data"]["release_url"],
+        "https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0"
+    );
+    assert!(!first_payload.to_string().contains("private"));
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("update scheduler tick should succeed");
+    let delivered_for_first = fake_webhook
+        .payloads
+        .lock()
+        .expect("fake webhook payload lock")
+        .iter()
+        .filter(|payload| {
+            payload["event"] == "update.available" && payload["data"]["version"] == "0.4.0"
+        })
+        .count();
+    assert_eq!(delivered_for_first, 1);
+
+    let manifest_two = test_manifest("0.4.1", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest_two,
+        "second release",
+        false,
+        false,
+    );
+    let checked_two = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked_two.status, StatusCode::OK, "{:?}", checked_two.json);
+    assert_eq!(checked_two.json["state"]["notified_version"], "0.4.1");
+    let second_payload = wait_for_webhook_version(&fake_webhook, "0.4.1").await;
+    assert_eq!(second_payload["event"], "update.available");
+    let two_delivered = fake_webhook
+        .payloads
+        .lock()
+        .expect("fake webhook payload lock")
+        .iter()
+        .filter(|payload| payload["event"] == "update.available")
+        .count();
+    assert_eq!(two_delivered, 2);
+
+    let hour = ((SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+        % 86_400)
+        / 3_600) as i64;
+    let start = (hour + 23) % 24;
+    let end = (hour + 1) % 24;
+    let policy = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/updates",
+            Some(json!({
+                "enabled": true,
+                "mode": "auto_apply",
+                "check_interval_hours": 24,
+                "maintenance_start_hour": start,
+                "maintenance_end_hour": end
+            })),
+        )
+        .await;
+    assert_eq!(policy.status, StatusCode::OK, "{:?}", policy.json);
+    assert_eq!(policy.json["maintenance_window_open"], true);
+
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("auto apply tick should succeed");
+    let dashboard = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(dashboard.status, StatusCode::OK);
+    let runs = dashboard.json["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["trigger"], "auto");
+    assert_eq!(runs[0]["to_version"], "0.4.1");
+    assert_eq!(runs[0]["status"], "requested");
+    let apply_requests = updater.apply_requests();
+    assert_eq!(apply_requests.len(), 1);
+    assert_eq!(apply_requests[0]["requested_by"], "auto");
+    let last_auto_version: Option<String> =
+        sqlx::query_scalar("SELECT last_auto_apply_version FROM update_state WHERE id = 1")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(last_auto_version.as_deref(), Some("0.4.1"));
+
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("second auto apply tick should succeed");
+    let after_second = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(after_second.json["runs"].as_array().map(Vec::len), Some(1));
+    assert_eq!(updater.apply_requests().len(), 1);
 }

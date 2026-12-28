@@ -9,6 +9,8 @@
 		createDomain,
 		createMailbox,
 		createMailboxAlias,
+		applyUpdate,
+		checkUpdates,
 		createMailingList,
 		deleteMailbox,
 		deleteMailboxAlias,
@@ -28,6 +30,8 @@
 		fetchOverview,
 		fetchQueue,
 		fetchSecurityPolicy,
+		fetchUpdates,
+		dismissUpdateBanner,
 		deleteQueuedMessage,
 		retryQueuedMessage,
 		runBackupNow,
@@ -43,6 +47,7 @@
 		updateNotificationSettings,
 		updateOutbound,
 		updateSecurityPolicy,
+		updateUpdatePolicy,
 		type AdminListItem,
 		type AntiAbuseSettings,
 		type AntispamSettings,
@@ -63,6 +68,7 @@
 		type Overview,
 		type QueuedMessage,
 		type SecurityPolicy,
+		type UpdateDashboard,
 		type UpdateOutboundInput
 	} from '../../../lib/admin';
 
@@ -128,6 +134,23 @@
 
 	let securityPolicy = $state<SecurityPolicy | null>(null);
 	let securityError = $state('');
+
+	let updates = $state<UpdateDashboard | null>(null);
+	let updatesError = $state('');
+	let updatesFormError = $state('');
+	let updatesFormSuccess = $state('');
+	let updatesActionError = $state('');
+	let updatesActionSuccess = $state('');
+	let updatesSaving = $state(false);
+	let updatesChecking = $state(false);
+	let updatesApplying = $state(false);
+	let updatesDismissing = $state(false);
+	let updatesEnabled = $state(true);
+	let updatesMode = $state<'notify_only' | 'auto_apply'>('notify_only');
+	let updatesIntervalHours = $state('6');
+	let updatesStartHour = $state('3');
+	let updatesEndHour = $state('5');
+	const latestUpdate = $derived(updates?.latest ?? null);
 	let securitySaving = $state(false);
 	let securityFormError = $state('');
 	let securityFormSuccess = $state('');
@@ -316,6 +339,14 @@
 			auditLogs = nextAudit.items;
 			auditTotal = nextAudit.total;
 			admins = nextAdmins.items;
+
+			try {
+				applyUpdates(await fetchUpdates());
+				updatesError = '';
+			} catch (error) {
+				updates = null;
+				updatesError = messageFor(error);
+			}
 
 			if (admin.role === 'superadmin') {
 				try {
@@ -932,6 +963,115 @@
 		}
 	}
 
+	function applyUpdates(data: UpdateDashboard) {
+		updates = data;
+		updatesEnabled = data.policy.enabled;
+		updatesMode = data.policy.mode;
+		updatesIntervalHours = String(data.policy.check_interval_hours);
+		updatesStartHour = String(data.policy.maintenance_start_hour);
+		updatesEndHour = String(data.policy.maintenance_end_hour);
+	}
+
+	async function handleSaveUpdatePolicy(event: SubmitEvent) {
+		event.preventDefault();
+		updatesFormError = '';
+		updatesFormSuccess = '';
+		updatesActionError = '';
+		updatesActionSuccess = '';
+		let input: Parameters<typeof updateUpdatePolicy>[0];
+		try {
+			const check_interval_hours = parseBackupInteger(
+				'Check interval hours',
+				updatesIntervalHours,
+				1,
+				168
+			);
+			const maintenance_start_hour = parseBackupInteger(
+				'Maintenance start hour (UTC)',
+				updatesStartHour,
+				0,
+				23
+			);
+			const maintenance_end_hour = parseBackupInteger(
+				'Maintenance end hour (UTC)',
+				updatesEndHour,
+				0,
+				23
+			);
+			if (maintenance_start_hour === maintenance_end_hour) {
+				throw new Error('Maintenance window start and end hours must differ.');
+			}
+			input = {
+				enabled: updatesEnabled,
+				mode: updatesMode,
+				check_interval_hours,
+				maintenance_start_hour,
+				maintenance_end_hour
+			};
+		} catch (error) {
+			updatesFormError = formMessageFor(error);
+			return;
+		}
+		updatesSaving = true;
+		try {
+			applyUpdates(await updateUpdatePolicy(input));
+			updatesFormSuccess = 'Update policy saved.';
+		} catch (error) {
+			updatesFormError = formMessageFor(error);
+		} finally {
+			updatesSaving = false;
+		}
+	}
+
+	async function handleCheckUpdates() {
+		updatesActionError = '';
+		updatesActionSuccess = '';
+		updatesChecking = true;
+		try {
+			const dashboard = await checkUpdates();
+			applyUpdates(dashboard);
+			updatesActionSuccess = dashboard.latest
+				? `Update check completed: Dmail ${dashboard.latest.version} is available.`
+				: 'Update check completed: no newer stable release is available.';
+		} catch (error) {
+			updatesActionError = formMessageFor(error);
+		} finally {
+			updatesChecking = false;
+		}
+	}
+
+	async function handleApplyUpdate() {
+		updatesActionError = '';
+		updatesActionSuccess = '';
+		updatesApplying = true;
+		try {
+			applyUpdates(await applyUpdate());
+			updatesActionSuccess = 'Update request sent to dmail-updater.';
+		} catch (error) {
+			updatesActionError = formMessageFor(error);
+			try {
+				applyUpdates(await fetchUpdates());
+			} catch {
+				// Keep the apply error visible even if refreshing the dashboard fails.
+			}
+		} finally {
+			updatesApplying = false;
+		}
+	}
+
+	async function handleDismissUpdateBanner() {
+		updatesActionError = '';
+		updatesActionSuccess = '';
+		updatesDismissing = true;
+		try {
+			applyUpdates(await dismissUpdateBanner());
+		} catch (error) {
+			updatesActionError = formMessageFor(error);
+		} finally {
+			updatesDismissing = false;
+		}
+	}
+
 	function applyBackupDashboard(data: BackupDashboard) {
 		backup = data;
 		backupEnabled = data.settings.enabled;
@@ -1178,6 +1318,7 @@
 			'certificate.expiring': 'TLS certificate expiry',
 			'queue.high': 'Mail queue buildup',
 			'service.down': 'Stalwart unreachable',
+			'update.available': 'Dmail update available',
 			test: 'Test notification'
 		};
 		return labels[eventType] ?? eventType;
@@ -1697,6 +1838,11 @@
 		'notification.settings_updated': 'Notification settings updated',
 		'notification.tested': 'Notification channel tested',
 		'antiabuse.updated': 'Anti-abuse limits updated',
+		'update.policy_updated': 'Update policy updated',
+		'update.checked': 'Update check completed',
+		'update.apply_requested': 'Update requested',
+		'update.apply_blocked': 'Update blocked',
+		'update.banner_dismissed': 'Update banner dismissed',
 		'admin.password_reset': 'Admin password reset (break-glass)',
 		'admin.totp_reset': 'Admin 2FA reset (break-glass)',
 		'admin.unlocked': 'Admin account unlocked (break-glass)',
@@ -1837,6 +1983,38 @@
 					class="mt-6 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
 				>
 					{actionError}
+				</div>
+			{/if}
+
+			{#if updates?.banner.visible && updates.banner.version}
+				<div
+					role="status"
+					class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-100"
+				>
+					<div>
+						<p class="font-semibold">Dmail {updates.banner.version} is available.</p>
+						<p class="mt-0.5 text-xs">
+							Running {updates.current_version}. Review the release notes and install when ready.
+						</p>
+					</div>
+					<div class="flex flex-wrap items-center gap-2">
+						<a
+							href="#updates"
+							class="rounded-lg px-3 py-1.5 text-xs font-semibold text-blue-800 underline underline-offset-2 hover:text-blue-950 dark:text-blue-200 dark:hover:text-white"
+						>
+							View updates
+						</a>
+						{#if isSuperadmin}
+							<button
+								type="button"
+								class="{secondaryButtonClass} px-3 py-1.5 text-xs"
+								disabled={updatesDismissing}
+								onclick={() => void handleDismissUpdateBanner()}
+							>
+								{updatesDismissing ? 'Dismissing…' : 'Dismiss'}
+							</button>
+						{/if}
+					</div>
 				</div>
 			{/if}
 
@@ -2793,6 +2971,406 @@
 					{/if}
 				</section>
 			{/if}
+
+			<section id="updates" class="{cardClass} mt-5">
+				<div class="flex flex-wrap items-start justify-between gap-3">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Updates</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Check the official GitHub repository for newer stable Dmail releases, review
+							release notes and the signed release manifest, configure notify-only or opt-in
+							auto-apply within a maintenance window (UTC), and see update history. Dmail never
+							talks to Docker Engine: only the host-side dmail-updater service can install an
+							update. When the updater is unavailable or a release is manual-only, the panel
+							shows manual update instructions and does not attempt an automatic install.
+						</p>
+					</div>
+					{#if isSuperadmin}
+						<button
+							type="button"
+							class="{secondaryButtonClass} px-3 py-2 text-xs"
+							disabled={updatesChecking}
+							onclick={() => void handleCheckUpdates()}
+						>
+							{updatesChecking ? 'Checking…' : 'Check for updates now'}
+						</button>
+					{/if}
+				</div>
+
+				{#if updatesError}
+					<div
+						role="alert"
+						class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+					>
+						{updatesError}
+					</div>
+				{:else if updates}
+					{#if updatesActionError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{updatesActionError}
+						</div>
+					{/if}
+					{#if updatesActionSuccess}
+						<div
+							role="status"
+							class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+						>
+							{updatesActionSuccess}
+						</div>
+					{/if}
+
+					<div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Running version</p>
+							<p class="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">{updates.current_version}</p>
+						</div>
+						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Latest stable release</p>
+							<p class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+								{latestUpdate ? `v${latestUpdate.version}` : 'None known'}
+							</p>
+							{#if latestUpdate}
+								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+									{latestUpdate.install_ready ? 'Ready to install' : 'Manual update required'}
+								</p>
+							{:else}
+								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">No newer stable release</p>
+							{/if}
+						</div>
+						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Updater service</p>
+							<p class="mt-1 text-sm font-semibold {updates.updater.available ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}">
+								{updates.updater.available ? 'Available' : updates.updater.status === 'unavailable' ? 'Unavailable' : 'Error'}
+							</p>
+							<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+								{#if updates.updater.version}
+									dmail-updater {updates.updater.version}
+								{:else if updates.updater.message}
+									{updates.updater.message}
+								{:else}
+									Host-side updater not detected
+								{/if}
+							</p>
+						</div>
+						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Last check</p>
+							<p class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+								{formatDate(updates.state.last_checked_at)}
+							</p>
+							<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+								{updates.state.last_check_status ?? 'Never checked'}
+								{#if updates.state.backoff_until}
+									· backoff until {formatDate(updates.state.backoff_until)}
+								{/if}
+							</p>
+						</div>
+					</div>
+
+					{#if updates.state.last_check_error}
+						<div
+							role="alert"
+							class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+						>
+							Last check problem: {updates.state.last_check_error}
+						</div>
+					{/if}
+
+					<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
+						Policy: {updates.policy.enabled ? 'enabled' : 'disabled'} ·
+						{updates.policy.mode === 'auto_apply' ? 'auto-apply' : 'notify-only'} ·
+						check every {updates.policy.check_interval_hours}h ·
+						maintenance {String(updates.policy.maintenance_start_hour).padStart(2, '0')}:00–{String(updates.policy.maintenance_end_hour).padStart(2, '0')}:00 UTC
+						({updates.maintenance_window_open ? 'window open now' : 'window closed now'})
+					</p>
+
+					{#if latestUpdate}
+						<div class="mt-5 rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+							<div class="flex flex-wrap items-start justify-between gap-3">
+								<div>
+									<h3 class="text-sm font-semibold text-slate-950 dark:text-white">
+										Dmail {latestUpdate.version} <span class="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">{latestUpdate.tag}</span>
+									</h3>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Published {formatDate(latestUpdate.published_at)} ·
+										<a
+											href={latestUpdate.release_url}
+											target="_blank"
+											rel="noopener noreferrer"
+											class="font-medium text-blue-700 underline underline-offset-2 hover:text-blue-900 dark:text-blue-300 dark:hover:text-blue-200"
+										>
+											Release notes
+										</a>
+									</p>
+								</div>
+								<div class="flex flex-wrap gap-1.5 text-xs">
+									<span class={latestUpdate.eligible ? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200' : 'rounded-full bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'}>
+										{latestUpdate.eligible ? 'Release eligible' : 'Manual-only'}
+									</span>
+									<span class={latestUpdate.install_ready ? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200' : 'rounded-full bg-slate-100 px-2.5 py-0.5 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300'}>
+										{latestUpdate.install_ready ? 'Updater ready' : 'Install blocked'}
+									</span>
+								</div>
+							</div>
+
+							{#if latestUpdate.notes}
+								<div class="mt-3">
+									<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Release notes (plain text)</p>
+									<pre class="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-700 dark:bg-slate-950/70 dark:text-slate-200">{latestUpdate.notes}</pre>
+								</div>
+							{/if}
+
+							{#if latestUpdate.manifest}
+								<div class="mt-3 rounded-xl bg-slate-50 p-3 dark:bg-slate-950/70">
+									<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Verified release manifest</p>
+									<dl class="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+										<div>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">Image digest</dt>
+											<dd class="break-all font-mono text-slate-800 dark:text-slate-200">{latestUpdate.manifest.image_digest}</dd>
+										</div>
+										<div>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">Commit</dt>
+											<dd class="font-mono text-slate-800 dark:text-slate-200">{latestUpdate.manifest.commit}</dd>
+										</div>
+										<div>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">Tested Stalwart / Compose schema</dt>
+											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.stalwart.version} / {latestUpdate.manifest.compose_schema}</dd>
+										</div>
+										<div>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">Minimum updater</dt>
+											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.min_updater_version}</dd>
+										</div>
+										<div>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">Auto-update safe / migration reversible</dt>
+											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.auto_update_safe ? 'yes' : 'no'} / {latestUpdate.manifest.migration_reversible ? 'yes' : 'no'}</dd>
+										</div>
+									</dl>
+								</div>
+							{:else if latestUpdate.ineligibility_reason}
+								<div
+									role="status"
+									class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs leading-5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+								>
+									{latestUpdate.ineligibility_reason}
+								</div>
+							{/if}
+
+							{#if isSuperadmin}
+								<div class="mt-4 flex flex-wrap items-center gap-3">
+									<button
+										type="button"
+										class="{primaryButtonClass} px-4 py-2 text-xs"
+										disabled={updatesApplying || !latestUpdate.install_ready}
+										title={latestUpdate.install_ready ? 'Request a verified update through dmail-updater' : (latestUpdate.install_block_reason ?? 'Manual update required')}
+										onclick={() => void handleApplyUpdate()}
+									>
+										{updatesApplying ? 'Requesting update…' : 'Install update'}
+									</button>
+									<span class="text-xs text-slate-500 dark:text-slate-400">
+										{#if latestUpdate.install_ready}
+											dmail-updater verifies the manifest, image digest, backup, healthcheck, and rollback.
+										{:else}
+											{latestUpdate.install_block_reason ?? 'Manual update required.'}
+										{/if}
+									</span>
+								</div>
+							{:else}
+								<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
+									Only superadmins can change update policy or request updates.
+								</p>
+							{/if}
+
+							{#if updates.manual_update.required}
+								<div
+									role="status"
+									class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+								>
+									<p class="font-semibold">Manual update required</p>
+									{#if updates.manual_update.reason}
+										<p class="mt-1">{updates.manual_update.reason}</p>
+									{/if}
+									<ol class="mt-2 list-decimal space-y-1 pl-5">
+										{#each updates.manual_update.instructions as instruction}
+											<li>{instruction}</li>
+										{/each}
+									</ol>
+								</div>
+							{:else}
+								<details class="mt-4 rounded-xl border border-slate-200 px-4 py-3 text-xs dark:border-slate-700">
+									<summary class="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
+										Manual update steps
+									</summary>
+									<ol class="mt-2 list-decimal space-y-1 pl-5 text-slate-600 dark:text-slate-300">
+										{#each updates.manual_update.instructions as instruction}
+											<li>{instruction}</li>
+										{/each}
+									</ol>
+								</details>
+							{/if}
+						</div>
+					{:else}
+						<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">
+							No newer stable release is known yet. Use <strong>Check for updates now</strong> or wait
+							for the next scheduled check (only stable releases newer than the running version are
+							considered; pre-releases are ignored).
+						</p>
+					{/if}
+
+					{#if isSuperadmin}
+						<form class="mt-5 space-y-5 border-t border-slate-200 pt-5 dark:border-slate-800" onsubmit={handleSaveUpdatePolicy} novalidate>
+							{#if updatesFormError}
+								<div
+									role="alert"
+									class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+								>
+									{updatesFormError}
+								</div>
+							{/if}
+							{#if updatesFormSuccess}
+								<div
+									role="status"
+									class="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+								>
+									{updatesFormSuccess}
+								</div>
+							{/if}
+							<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+								<label class="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
+									<input
+										id="updates-enabled"
+										type="checkbox"
+										bind:checked={updatesEnabled}
+										class="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
+										disabled={updatesSaving}
+									/>
+									<span>Enable automatic stable-release checks</span>
+								</label>
+								<div>
+									<label for="updates-mode" class={labelClass}>Update mode</label>
+									<select
+										id="updates-mode"
+										bind:value={updatesMode}
+										class={inputClass}
+										disabled={updatesSaving}
+									>
+										<option value="notify_only">Notify only (default)</option>
+										<option value="auto_apply">Auto-apply eligible updates (opt-in)</option>
+									</select>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+										Auto-apply installs only eligible patch/minor stable releases during the maintenance window when dmail-updater is available.
+									</p>
+								</div>
+								<div>
+									<label for="updates-interval" class={labelClass}>Check interval (hours)</label>
+									<input
+										id="updates-interval"
+										type="number"
+										min="1"
+										max="168"
+										step="1"
+										bind:value={updatesIntervalHours}
+										class={inputClass}
+										disabled={updatesSaving}
+									/>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours; default 6</p>
+								</div>
+								<div class="grid grid-cols-2 gap-3">
+									<div>
+										<label for="updates-start-hour" class={labelClass}>Window start UTC</label>
+										<input
+											id="updates-start-hour"
+											type="number"
+											min="0"
+											max="23"
+											step="1"
+											bind:value={updatesStartHour}
+											class={inputClass}
+											disabled={updatesSaving}
+										/>
+									</div>
+									<div>
+										<label for="updates-end-hour" class={labelClass}>Window end UTC</label>
+										<input
+											id="updates-end-hour"
+											type="number"
+											min="0"
+											max="23"
+											step="1"
+											bind:value={updatesEndHour}
+											class={inputClass}
+											disabled={updatesSaving}
+										/>
+									</div>
+								</div>
+							</div>
+							<p class="text-xs leading-5 text-slate-500 dark:text-slate-400">
+								Pre-releases, major versions, releases marked manual-only, Stalwart engine upgrades,
+								and releases with irreversible migrations are never installed automatically.
+								Maintenance windows may cross midnight UTC; start and end hours must differ.
+							</p>
+							<div class="flex flex-wrap items-center gap-3">
+								<button type="submit" class={primaryButtonClass} disabled={updatesSaving}>
+									{updatesSaving ? 'Saving…' : 'Save update policy'}
+								</button>
+								{#if updates.policy.updated_at}
+									<span class="text-xs text-slate-500 dark:text-slate-400">
+										Updated {formatDate(updates.policy.updated_at)}
+									</span>
+								{/if}
+							</div>
+						</form>
+					{/if}
+
+					{#if updates.runs.length > 0}
+						<div class="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
+							<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Update history</h3>
+							<ul class="mt-3 space-y-2">
+								{#each updates.runs as run (run.id)}
+									<li class="rounded-xl border border-slate-200 px-3.5 py-3 text-xs dark:border-slate-700">
+										<div class="flex flex-wrap items-center justify-between gap-2">
+											<div class="flex flex-wrap items-center gap-2">
+												<span
+													class={run.status === 'success'
+														? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+														: run.status === 'failed' || run.status === 'rolled_back' || run.status === 'rejected'
+															? 'rounded-full bg-red-100 px-2.5 py-0.5 font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'
+															: 'rounded-full bg-blue-100 px-2.5 py-0.5 font-semibold text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'}
+												>
+													{run.status}
+												</span>
+												<span class="font-medium text-slate-900 dark:text-slate-100">
+													#{run.id} {run.from_version} → {run.to_version}
+												</span>
+												<span class="text-slate-500 dark:text-slate-400">via {run.trigger}</span>
+											</div>
+											<span class="text-slate-500 dark:text-slate-400">
+												{formatDate(run.started_at)}
+											</span>
+										</div>
+										<p class="mt-1.5 text-slate-500 dark:text-slate-400">
+											Duration: {formatBackupDuration(run.duration_ms)} ·
+											signature verified: {run.signature_verified ? 'yes' : 'no'}
+											{#if run.rollback_attempted}
+												· rollback attempted ({run.rollback_succeeded ? 'succeeded' : 'did not succeed'})
+											{/if}
+										</p>
+										{#if run.image_digest}
+											<p class="mt-1 break-all font-mono text-slate-500 dark:text-slate-400">{run.image_digest}</p>
+										{/if}
+										{#if run.error}
+											<p class="mt-1.5 leading-5 text-red-700 dark:text-red-300">{run.error}</p>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
+				{:else}
+					<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">Loading update settings…</p>
+				{/if}
+			</section>
 
 			{#if isSuperadmin}
 				<section class="{cardClass} mt-5">

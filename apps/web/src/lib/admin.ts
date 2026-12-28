@@ -286,6 +286,118 @@ export type BackupTestResult = {
 	message: string;
 };
 
+export type UpdateMode = 'notify_only' | 'auto_apply';
+
+export type UpdatePolicy = {
+	enabled: boolean;
+	mode: UpdateMode;
+	check_interval_hours: number;
+	maintenance_start_hour: number;
+	maintenance_end_hour: number;
+	updated_at: string | null;
+};
+
+export type UpdatePolicyInput = {
+	enabled: boolean;
+	mode: UpdateMode;
+	check_interval_hours: number;
+	maintenance_start_hour: number;
+	maintenance_end_hour: number;
+};
+
+export type UpdateManifest = {
+	schema_version: number;
+	product: string;
+	version: string;
+	tag: string;
+	commit: string;
+	image: string;
+	image_digest: string;
+	min_updater_version: string;
+	compose_schema: number;
+	stalwart: {
+		version: string;
+		image: string;
+		digest: string;
+	};
+	auto_update_safe: boolean;
+	migration_reversible: boolean;
+};
+
+export type UpdateRelease = {
+	version: string;
+	tag: string;
+	name: string;
+	release_url: string;
+	published_at: string | null;
+	notes: string;
+	manifest: UpdateManifest | null;
+	eligible: boolean;
+	ineligibility_reason: string | null;
+	install_ready: boolean;
+	install_block_reason: string | null;
+};
+
+export type UpdateStateInfo = {
+	last_checked_at: string | null;
+	last_check_status: string | null;
+	last_check_error: string | null;
+	backoff_until: string | null;
+	notified_version: string | null;
+	banner_dismissed_version: string | null;
+	updated_at: string | null;
+};
+
+export type UpdateUpdaterStatus = {
+	available: boolean;
+	status: string;
+	version: string | null;
+	protocol: number | null;
+	busy: boolean | null;
+	message: string | null;
+};
+
+export type UpdateManualInfo = {
+	required: boolean;
+	reason: string | null;
+	instructions: string[];
+};
+
+export type UpdateBannerInfo = {
+	visible: boolean;
+	version: string | null;
+};
+
+export type UpdateRunItem = {
+	id: number;
+	from_version: string;
+	to_version: string;
+	trigger: string;
+	status: string;
+	image_digest: string | null;
+	signature_verified: boolean;
+	rollback_attempted: boolean;
+	rollback_succeeded: boolean | null;
+	started_at: string;
+	finished_at: string | null;
+	duration_ms: number | null;
+	error: string | null;
+	created_by: number | null;
+};
+
+export type UpdateDashboard = {
+	current_version: string;
+	update_available: boolean;
+	maintenance_window_open: boolean;
+	banner: UpdateBannerInfo;
+	policy: UpdatePolicy;
+	state: UpdateStateInfo;
+	latest: UpdateRelease | null;
+	updater: UpdateUpdaterStatus;
+	manual_update: UpdateManualInfo;
+	runs: UpdateRunItem[];
+};
+
 export type AntispamSettings = {
 	enabled: boolean;
 	score_spam: number;
@@ -567,6 +679,35 @@ export function testBackupConnection(input: BackupTestInput): Promise<BackupTest
 
 export function runBackupNow(): Promise<BackupRun> {
 	return apiRequest<BackupRun>('/api/v1/admin/backups/run', {
+		method: 'POST'
+	});
+}
+
+export function fetchUpdates(): Promise<UpdateDashboard> {
+	return apiRequest<UpdateDashboard>('/api/v1/admin/updates');
+}
+
+export function updateUpdatePolicy(input: UpdatePolicyInput): Promise<UpdateDashboard> {
+	return apiRequest<UpdateDashboard>('/api/v1/admin/updates', {
+		method: 'PUT',
+		body: input
+	});
+}
+
+export function checkUpdates(): Promise<UpdateDashboard> {
+	return apiRequest<UpdateDashboard>('/api/v1/admin/updates/check', {
+		method: 'POST'
+	});
+}
+
+export function applyUpdate(): Promise<UpdateDashboard> {
+	return apiRequest<UpdateDashboard>('/api/v1/admin/updates/apply', {
+		method: 'POST'
+	});
+}
+
+export function dismissUpdateBanner(): Promise<UpdateDashboard> {
+	return apiRequest<UpdateDashboard>('/api/v1/admin/updates/dismiss', {
 		method: 'POST'
 	});
 }

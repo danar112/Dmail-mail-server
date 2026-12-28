@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.9`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.10`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks and signed manifest verification, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center checks/verifies releases and exposes the updater socket client, while the host-side `dmail-updater` executor and production release-signing pipeline are still planned. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -162,7 +162,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.9` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.10` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -358,6 +358,7 @@ Events monitored:
 - `certificate.expiring` — certificate expires within the configured number of days (or already expired).
 - `queue.high` — Stalwart queue total reaches the configured threshold.
 - `service.down` — Stalwart management API cannot be reached or rejects the request.
+- `update.available` — a newer stable Dmail release was found; sent once per version (tracked in update state) to configured channels.
 - `test` — sent only by **Send test notification**; uses the last **saved** channel configuration.
 
 Each channel is attempted up to three times with bounded backoff (0.3 s, 0.9 s); redirects and permanent 4xx responses are not retried. Email uses a minimal SMTP submission to the local Stalwart listener, and webhook payloads contain only the event type, severity, title, message, timestamp, instance hostname, and small event metadata. They never include mailbox content, passwords, tokens, webhook secrets, or other credentials. **Recent deliveries** shows the last 25 attempts with status, attempt count, and error.
@@ -390,20 +391,28 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> Planned for Dmail `1.0.0`. The update system is implemented by `dmail-updater`, a host-side service that is the only component allowed to talk to Docker Engine.
+> `0.4.0-alpha.10` implements the **Update Center**: stable GitHub release checks, update policy/history, Ed25519-verified release manifests, banner/notification once per version, CLI `dmail update status|check|apply`, and manual fallback instructions. The host-side `dmail-updater` executor (the only component allowed to talk to Docker Engine) and production CI signing/registry pipeline are planned for the next pre-release; until it is installed, updates remain manual and **Install update** requires an available updater. See [`docs/updates.md`](updates.md) for the manifest schema, verification rules, and updater socket protocol.
 
-Dmail checks the official GitHub repository for new **stable** releases. Drafts, pre-releases, and manual-only releases are never installed automatically.
+Open **Admin → Updates** (`/admin`; `GET /api/v1/admin/updates` is available to verified admins, while policy changes and actions require a superadmin and CSRF) to:
 
-Two modes are available:
+- review the running version, latest stable release, sanitized plain-text release notes, release link, verified manifest metadata (image digest, commit, tested Stalwart version, minimum updater version, safety flags), and update history;
+- run **Check for updates now** or wait for the scheduled check (default every 6 hours; configurable 1–168 hours or disabled in the policy form);
+- choose **Notify only** (default) or opt-in **Auto-apply** mode, check interval, and a daily UTC maintenance window (may cross midnight; start and end hours must differ).
 
-- **Notify only (default):** the admin dashboard shows a banner with release notes and an Install button after signature and digest verification.
-- **Auto-apply (opt-in):** eligible patch and minor stable Dmail updates are installed during a configured maintenance window.
+Dmail checks only the official repository and considers only non-draft, non-prerelease releases with strict `vX.Y.Z` stable tags newer than the running version. It caches the GitHub ETag, backs off on rate limits (`Retry-After` / `X-RateLimit-Reset`), and network failures never affect mail delivery. Before a release is marked eligible, Dmail downloads `release.json`, `release.json.sha256`, and `release.json.sig`, verifies the SHA-256 checksum and Ed25519 signature with the pinned key, rejects malformed/mismatched manifests, requires `auto_update_safe` and `migration_reversible`, rejects major-version upgrades and Stalwart engine changes, and never executes scripts from release assets. New versions show a dismissible banner for admins and trigger one `update.available` notification per version when notification channels are configured. All checks, policy changes, dismissals, and apply attempts are recorded in the audit log.
 
-Every update follows the same sequence: verify the signed release manifest and image digest, create a pre-update backup, pull the pinned image, restart Dmail, run the health check, and verify the running version. If the health check fails, the updater restores the previous image and database snapshot and reports the failure.
+**Manual fallback:** whenever the updater is unavailable, a release is manual-only (major version, `auto_update_safe: false`, irreversible migrations, Stalwart change, missing/invalid manifest), or GitHub cannot be reached, the panel shows explicit manual update steps and does not try to install automatically. Those steps cover backing up Dmail/Stalwart, preserving `.env`/`secrets/`/`config.json`, checking out the release tag and running `./scripts/setup.sh` (or following the manual upgrade section), then verifying `/healthz` and Dmail Doctor. Pre-releases are never installed by an updater.
 
-The following are never automated: pre-releases, major versions, releases marked `auto_update_safe: false`, releases that require a Stalwart upgrade, or databases that cannot be rolled back. Those require a manual upgrade with a backup.
+**CLI (inside the Dmail container or via `cargo run --bin dmail --`):**
 
-To disable update checks or change the mode, open **Admin → Settings → Updates**.
+```bash
+sudo docker compose exec dmail dmail update status
+sudo docker compose exec dmail dmail update check
+sudo docker compose exec dmail dmail update apply
+# Add --json for machine-readable output.
+```
+
+`apply` requests a verified update over the narrow host updater Unix socket (`/run/dmail-updater/updater.sock` by default; override with `DMAIL_UPDATER_SOCKET`). The updater independently re-verifies the release, then is responsible for backup, pinned image pull, restart, healthcheck, and rollback. Without the host updater, `apply` returns a clear `updater_unavailable` error and the manual instructions remain authoritative.
 
 ## 12. Verification
 
@@ -425,7 +434,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.9-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.10-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 
@@ -469,13 +478,16 @@ Redaction removes private-key blocks, sensitive key/value assignments (`password
 | Outbound relay saves but mail still uses direct delivery | Stalwart settings reload failed | Check Dmail logs, Stalwart route/strategy, and `dmail doctor` relay check |
 | Log viewer says logs are unavailable | Stalwart has no readable `Log` tracer directory | Re-run `scripts/setup.sh` or configure a Log tracer path readable by Stalwart |
 | Filter or vacation reply does not apply | `dmail-filters` script was edited or another Sieve script is active | Re-save a filter/vacation setting in `/account` so Dmail recompiles and activates `dmail-filters` |
+| Updates card says updater unavailable / Install disabled | Host-side `dmail-updater` is not installed or socket is not reachable | Use the manual update instructions in the panel/`docs/INSTALL.md`; check `DMAIL_UPDATER_SOCKET` only when a host updater is installed |
+| Update check reports rate-limited or network error | GitHub API rate limit/backoff or temporary connectivity failure | Wait for the backoff time shown in the card, use **Check for updates now** later, and use the manual update instructions if needed; mail keeps working |
+| Update release marked manual-only / download rejects manifest | Major version, `auto_update_safe: false`, irreversible migration, Stalwart change, missing/invalid assets, or signature/checksum mismatch | Follow the manual update runbook in the panel/docs; never bypass signature verification |
 
 ## 14. Upgrade, rollback, and uninstall
 
 > [!NOTE]
-> Detailed runbooks will be added before Dmail `1.0.0`. In the current pre-alpha, automatic updates are not available; treat every pre-release as an evaluation build and keep `.env`, `secrets/`, `config.json`, and the Docker volumes (or current backups) backed up before changing versions.
+> Detailed runbooks will be added before Dmail `1.0.0`. In the current pre-alpha, the Update Center checks and verifies stable releases, but the host-side `dmail-updater` executor is not installed yet, so treat every pre-release as an evaluation build and update manually. Keep `.env`, `secrets/`, `config.json`, and the Docker volumes (or current backups) backed up before changing versions.
 
-- Prefer the in-app update flow for eligible stable releases.
+- Use **Admin → Updates** to check for eligible stable releases; if the updater is unavailable or the release is manual-only, follow the manual steps shown there.
 - Before any manual upgrade, take a backup and read the release notes for manual steps.
 - Check the release manifest for the tested Stalwart version before upgrading the mail engine. Never let an unattended process upgrade Stalwart.
 - To roll back a failed application update, use the rollback procedure in the update history or restore the pre-update backup. Database migrations that are not reversible require a manual restore.

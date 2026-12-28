@@ -25,6 +25,7 @@ mod security;
 mod setup;
 pub mod stalwart;
 pub mod totp;
+pub mod updates;
 mod webmail;
 
 use std::{path::PathBuf, sync::Arc};
@@ -48,6 +49,7 @@ pub use db::{connect_database, connect_in_memory_database};
 use doctor::DoctorSettings;
 pub use notifications::{run_notification_monitor_tick, spawn_notification_monitor};
 use stalwart::StalwartClient;
+pub use updates::{UpdateSettings, run_update_scheduler_tick, spawn_update_scheduler};
 
 /// Short service name used in health and metadata responses.
 pub const SERVICE_NAME: &str = "dmail";
@@ -79,6 +81,8 @@ pub struct AppState {
     pub(crate) backup_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) notification_smtp_host: Arc<str>,
     pub(crate) notification_smtp_port: u16,
+    pub(crate) update_settings: UpdateSettings,
+    pub(crate) update_check_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -117,6 +121,8 @@ impl AppState {
             backup_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
             notification_smtp_host,
             notification_smtp_port,
+            update_settings: UpdateSettings::default(),
+            update_check_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -149,6 +155,13 @@ impl AppState {
     pub fn with_notification_smtp(mut self, host: String, port: u16) -> Self {
         self.notification_smtp_host = host.into();
         self.notification_smtp_port = port;
+        self
+    }
+
+    /// Configure GitHub/update verification and host-updater socket settings.
+    #[must_use]
+    pub fn with_update_settings(mut self, settings: UpdateSettings) -> Self {
+        self.update_settings = settings;
         self
     }
 }
@@ -296,6 +309,13 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         )
         .route("/admin/doctor", get(admin::doctor))
         .route("/admin/diagnostics", get(diagnostics::download_diagnostics))
+        .route(
+            "/admin/updates",
+            get(updates::get_updates).put(updates::update_policy),
+        )
+        .route("/admin/updates/check", post(updates::check_updates))
+        .route("/admin/updates/apply", post(updates::apply_update))
+        .route("/admin/updates/dismiss", post(updates::dismiss_banner))
         .route("/mail/auth/login", post(mail::login))
         .route("/mail/auth/totp", post(mail::verify_totp))
         .route("/mail/auth/logout", post(mail::logout))

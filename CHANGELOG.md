@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.10] - 2026-12-28
+
+### Added
+
+- Add the **Update Center** backend, storage, scheduler, CLI, and admin UI:
+  - New migration `20261229000001_updates.sql` with `update_policy`, `update_state`, and `update_runs` tables (defaults: checks enabled every 6 hours, `notify_only` mode, maintenance window 03:00–05:00 UTC; run history stores from/to versions, trigger, status, image digest, manifest, signature/rollback flags, duration, error).
+  - APIs: `GET /api/v1/admin/updates` (any verified admin), `PUT /api/v1/admin/updates` (superadmin + CSRF), `POST /api/v1/admin/updates/check`, `POST /api/v1/admin/updates/apply`, and `POST /api/v1/admin/updates/dismiss` (superadmin + CSRF). Policy ranges/defaults are validated (interval 1–168h; maintenance hours 0–23 UTC with distinct start/end; wrap-around windows supported).
+  - Stable-release checking against only the official `danar112/Dmail-mail-server` repository: non-draft/non-prerelease releases with strict stable `vMAJOR.MINOR.PATCH` SemVer tags newer than the running version; ETag/`If-None-Match` caching with `304 Not Modified`; `403`/`429` rate-limit backoff from `Retry-After` or `X-RateLimit-Reset` (default 15 minutes, capped 24 hours, manual checks during backoff return HTTP 429 `update_rate_limited`); bounded JSON/asset reads, timeouts, and non-fatal network errors that preserve mail and the panel.
+  - Signed release-manifest verification: downloads `release.json`, `release.json.sha256`, and `release.json.sig`, verifies SHA-256 and Ed25519 signature over exact manifest bytes with a pinned public key, validates strict manifest schema/fields, and checks compatibility (version/tag match, no downgrade, Compose schema 1, Stalwart version 1.3.2, `auto_update_safe` and `migration_reversible` true, same major version). Release notes are stored as control-character-cleaned, truncated plain text and rendered escaped; no release-asset scripts are executed. Missing/tampered/invalid manifests mark the release manual-only with a specific reason.
+  - Policy modes: **notify-only** (default) and opt-in **auto-apply** inside the configured daily UTC maintenance window. Background scheduler ticks every 60 seconds, checks when due (respecting interval/disable/backoff), emits notifications once per version, and makes at most one auto-apply request per eligible release version when an updater is available.
+  - Banner and notification: newer versions show a dismissible banner to admins (stored in `update_state.banner_dismissed_version`) and emit one `update.available` failure-notification event per version (tracked in `notified_version`; bypasses per-event cooldown so two releases in a row still notify once each; payload contains version/release URL/eligibility only).
+  - Update history and audit: `update_runs` records accepted updater requests (from/to version, trigger manual/auto, status requested, image digest, manifest, signature verified, rollback fields); audit actions `update.policy_updated`, `update.checked`, `update.apply_requested`, `update.apply_blocked`, and `update.banner_dismissed` record results/metadata without secrets.
+  - Host-updater client: narrow line-delimited JSON Unix socket client (`DMAIL_UPDATER_SOCKET`, default `/run/dmail-updater/updater.sock`, protocol version 1, 2-second timeout) for `status` (available/version/busy) and `apply` (version/tag/image/digest/commit/manifest/checksum/signature/release URLs and `requested_by`). Protocol/version validation and minimum `min_updater_version` checks gate Apply; missing/unreachable updater returns HTTP 503 `updater_unavailable` and never touches Docker. Dmail still never mounts the Docker socket.
+  - Manual fallback: whenever the updater is unavailable, a release is manual-only (major version, `auto_update_safe: false`, irreversible migrations, Stalwart change, invalid signature/checksum/manifest, downgrade), or GitHub cannot be reached, the Updates panel shows explicit manual update instructions (backup, preserve `.env`/secrets/config, checkout tag + `./scripts/setup.sh`, verify `/healthz`/Doctor) and does not attempt installation.
+  - Admin UI: new **Updates** card in `/admin` for all verified admins (actions/policy controls restricted to superadmins) with banner, current/latest versions, last check/error/backoff, updater status, policy summary/form, sanitized plain-text release notes, verified manifest fields (image digest, commit, tested Stalwart/Compose schema, minimum updater, safety flags), install button (enabled only when install-ready), manual instructions, and update history. Notification/audit labels and `Update` API types/functions added in the web client.
+  - CLI: `dmail update status|check|apply [--json]` with text/JSON output and non-zero exit codes for failed/blocked checks/applies; `dmail update apply` uses the same updater socket/audit flow.
+  - Add `docs/updates.md` with release manifest schema, verification rules, updater socket protocol, policy/mode behavior, CLI/environment reference, and current pre-release limitations; update `README.md`, `docs/INSTALL.md` section 11/14, notification events, troubleshooting rows, and the landing page.
+- Add unit tests for stable tag parsing, policy range validation, maintenance-window wrap-around, manifest schema/compatibility rules, release evaluation (draft/prerelease/malformed/downgrade), rate-limit backoff parsing, note sanitization/truncation, and settings overrides; add seven integration tests covering defaults/permissions/audit, ETag/304 + signed manifest + banner dismiss + manual fallback, tampered checksum/signature + manual-only/migration/major rejection, rate-limit backoff and non-fatal network failures, updater status/apply protocol + run history + old/rejecting updater handling, scheduler interval/disable/backoff behavior, and once-per-version webhook notification + auto-apply deduplication.
+- Publish the `0.4.0-alpha.10` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.10-local-rootless.md` + `.json`): idle **138.35 MiB** mean total (Stalwart 112.00 + Dmail 26.35), paced webmail load **141.35 MiB** mean total (Stalwart 112.12 + Dmail 29.22, peak 142.33 MiB), 120 requests / 0 errors, all budgets and baseline checks passing; compared against the `0.4.0-alpha.9` baseline (most metrics improved) and updated `docs/benchmarks/baseline.json` to the accepted alpha.10 metrics.
+- Validate live against a local Dmail `0.4.0-alpha.10` server + fake GitHub release server (Ed25519 signing) + fake updater Unix socket in headless Chrome: automatic startup check, manual recheck with ETag/304, banner + dismiss, escaped release notes containing a `<script>` literal with no execution, manifest digest display, manual fallback/disabled Install without updater, updater availability with version, install request/history, policy validation/persistence after reload, and clean browser console; verify CLI `status`, `check` (fake 404/up-to-date), and `apply` without updater.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.10`.
+
 ## [0.4.0-alpha.9] - 2026-12-28
 
 ### Added
@@ -370,7 +395,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.9...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.10...HEAD
+[0.4.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.10
 [0.4.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.9
 [0.4.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.8
 [0.4.0-alpha.7]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.7

@@ -40,6 +40,7 @@ pub(crate) const EVENT_CERTIFICATE_EXPIRING: &str = "certificate.expiring";
 pub(crate) const EVENT_QUEUE_HIGH: &str = "queue.high";
 pub(crate) const EVENT_SERVICE_DOWN: &str = "service.down";
 pub(crate) const EVENT_TEST: &str = "test";
+pub(crate) const EVENT_UPDATE_AVAILABLE: &str = "update.available";
 
 const MAX_WEBHOOK_URL_LENGTH: usize = 2048;
 const MAX_EMAIL_LENGTH: usize = 254;
@@ -438,6 +439,40 @@ pub(crate) fn notify_backup_failed(
     });
 }
 
+pub(crate) async fn notify_update_available(
+    state: &AppState,
+    version: &str,
+    release_url: &str,
+    eligible: bool,
+    reason: Option<&str>,
+) -> Result<bool, ApiError> {
+    let message = match (eligible, reason) {
+        (true, _) => format!(
+            "Dmail {version} is available and eligible for an updater-managed update: {release_url}"
+        ),
+        (false, Some(reason)) => format!(
+            "Dmail {version} is available but requires a manual update ({reason}): {release_url}"
+        ),
+        (false, None) => {
+            format!("Dmail {version} is available but requires a manual update: {release_url}")
+        }
+    };
+    let event = NotificationEvent {
+        kind: EVENT_UPDATE_AVAILABLE,
+        severity: "info",
+        title: format!("Dmail {version} is available"),
+        message,
+        data: json!({
+            "version": version,
+            "release_url": release_url,
+            "eligible": eligible,
+            "reason": reason
+        }),
+    };
+    let results = process_event_impl(state, &event, false, false).await?;
+    Ok(!results.is_empty())
+}
+
 async fn monitor_tick(state: &AppState) -> Result<(), ApiError> {
     let settings = load_settings(&state.db).await?;
     if !settings.enabled || (!settings.email_enabled && !settings.webhook_enabled) {
@@ -561,12 +596,22 @@ async fn process_event(
     event: &NotificationEvent,
     test: bool,
 ) -> Result<Vec<ChannelResult>, ApiError> {
+    process_event_impl(state, event, test, true).await
+}
+
+async fn process_event_impl(
+    state: &AppState,
+    event: &NotificationEvent,
+    test: bool,
+    enforce_cooldown: bool,
+) -> Result<Vec<ChannelResult>, ApiError> {
     let settings = load_settings(&state.db).await?;
     if !test {
         if !settings.enabled || (!settings.email_enabled && !settings.webhook_enabled) {
             return Ok(Vec::new());
         }
-        if in_cooldown(&state.db, event.kind, settings.cooldown_minutes).await? {
+        if enforce_cooldown && in_cooldown(&state.db, event.kind, settings.cooldown_minutes).await?
+        {
             return Ok(Vec::new());
         }
     }

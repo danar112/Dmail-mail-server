@@ -59,6 +59,10 @@ impl ApiError {
             "An internal error occurred.",
         )
     }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl IntoResponse for ApiError {

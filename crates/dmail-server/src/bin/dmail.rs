@@ -1,15 +1,17 @@
-//! Dmail command-line tool. Currently provides `dmail doctor`.
+//! Dmail command-line tool: doctor, break-glass admin recovery, backup
+//! restore, and update status/check/apply helpers.
 
 use std::{io::BufRead, path::PathBuf, process::ExitCode};
 
 use dmail_server::{
-    MasterKey, connect_database,
+    MasterKey, UpdateSettings, connect_database,
     doctor::{DoctorContext, DoctorSettings, render_doctor_text, run_doctor},
     recovery::{
         RecoverableAdmin, disable_admin_totp, list_admins, reset_admin_password, unlock_admin,
     },
     restore_sqlite_snapshot,
     stalwart::StalwartClient,
+    updates::{UpdateCheckOutcome, cli_apply, cli_check, cli_status, render_status_text},
 };
 
 const USAGE: &str = "\
@@ -22,6 +24,9 @@ Usage:
   dmail admin disable-2fa --email EMAIL
   dmail admin unlock --email EMAIL
   dmail backup restore-sqlite --from PATH [--database PATH] [--force]
+  dmail update status [--json]
+  dmail update check [--json]
+  dmail update apply [--json]
 
 Commands:
   doctor    Run non-destructive health checks and print a report.
@@ -40,6 +45,12 @@ Commands:
                              database. Refuses to overwrite an existing database unless
                              --force is supplied. --database defaults to
                              DMAIL_DATABASE_PATH, or data/dmail.db.
+  update    Stable release update checks and updater requests.
+            status           Show update policy, cached release, updater status, and history.
+            check            Check the official GitHub repository for a newer stable release.
+            apply            Ask the host-side dmail-updater to install the verified release.
+                             --json prints the result as JSON; without dmail-updater installed,
+                             use the manual update instructions in the dashboard/status output.
 
 Environment:
   DMAIL_DATABASE_PATH       SQLite database path (default: data/dmail.db)
@@ -48,6 +59,7 @@ Environment:
   DMAIL_STALWART_TOKEN      Stalwart management API token
   DMAIL_MAIL_HOSTNAME       Public mail hostname (default: mail.<domain>)
   DMAIL_DOCTOR_DNS_SERVER   DNS resolver override (IP or IP:port)
+  DMAIL_UPDATER_SOCKET      Host-side updater Unix socket (default: /run/dmail-updater/updater.sock)
 ";
 
 #[tokio::main]
@@ -57,6 +69,7 @@ async fn main() -> ExitCode {
         Some("doctor") => run_doctor_command(&args[1..]).await,
         Some("admin") => run_admin_command(&args[1..]).await,
         Some("backup") => run_backup_command(&args[1..]).await,
+        Some("update") => run_update_command(&args[1..]).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -378,6 +391,134 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+async fn run_update_command(args: &[String]) -> ExitCode {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        eprintln!("Missing update subcommand.\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(subcommand, "-h" | "--help" | "help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if !matches!(subcommand, "status" | "check" | "apply") {
+        eprintln!("Unknown update subcommand `{subcommand}`.\n\n{USAGE}");
+        return ExitCode::from(2);
+    }
+    let mut json = false;
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown argument `{other}`.\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let database_path = std::env::var("DMAIL_DATABASE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/dmail.db"));
+    let pool = match connect_database(&database_path).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!(
+                "Could not open database {}: {error}",
+                database_path.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let settings = UpdateSettings::from_env();
+    let exit = match subcommand {
+        "status" => match cli_status(&pool, &settings).await {
+            Ok(dashboard) => {
+                if json {
+                    match serde_json::to_string_pretty(&dashboard) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("Could not serialize update status: {error}");
+                            let _ = pool.close().await;
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    print!("{}", render_status_text(&dashboard));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
+        "check" => match cli_check(&pool, &settings).await {
+            Ok((outcome, dashboard)) => {
+                if json {
+                    let payload = serde_json::json!({
+                        "outcome": outcome,
+                        "dashboard": dashboard
+                    });
+                    match serde_json::to_string_pretty(&payload) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("Could not serialize update check result: {error}");
+                            let _ = pool.close().await;
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    println!("Check result: {}", outcome.as_str());
+                    print!("{}", render_status_text(&dashboard));
+                }
+                if matches!(
+                    outcome,
+                    UpdateCheckOutcome::Success | UpdateCheckOutcome::UpToDate
+                ) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
+        "apply" => match cli_apply(&pool, &settings).await {
+            Ok(dashboard) => {
+                if json {
+                    let payload = serde_json::json!({
+                        "applied": true,
+                        "dashboard": dashboard
+                    });
+                    match serde_json::to_string_pretty(&payload) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("Could not serialize update apply result: {error}");
+                            let _ = pool.close().await;
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    println!("Update request accepted by dmail-updater.");
+                    print!("{}", render_status_text(&dashboard));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
+        _ => unreachable!("update subcommands are validated above"),
+    };
+    pool.close().await;
+    exit
 }
 
 async fn run_doctor_command(args: &[String]) -> ExitCode {

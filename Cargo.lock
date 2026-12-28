@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "dmail-server"
-version = "0.4.0-alpha.9"
+version = "0.4.0-alpha.10"
 dependencies = [
  "ammonia",
  "argon2",
@@ -427,8 +427,10 @@ dependencies = [
  "hmac",
  "http-body-util",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-native-certs",
+ "semver",
  "serde",
  "serde_json",
  "sha1",

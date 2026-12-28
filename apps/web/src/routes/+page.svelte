@@ -88,7 +88,7 @@
 		{
 			title: 'Safe updates',
 			description:
-				'Automatic checks for stable GitHub releases. Eligible updates are signature-verified, backed up, health-checked, and rolled back if needed.',
+				'Stable GitHub release checks with Ed25519-signed manifest verification, update policy/history, and manual fallback until the host updater takes over.',
 			icon: 'M21 12a9 9 0 0 1-15.5 6.3M3 12a9 9 0 0 1 15.5-6.3M18 3v6h-6M6 21v-6h6'
 		}
 	] as const;
@@ -336,8 +336,9 @@
 						domain lists, and security policy, manage scheduled local/S3-compatible backups
 						with retention and restore CLI, configure email/webhook failure notifications, set
 						anti-abuse send/recipient/size limits, download redacted diagnostics, run the RAM benchmark harness with
-						per-container budgets and published reports, and recover locked-out accounts with the local
-						break-glass CLI. Verified updates and remaining hardening are next.
+						per-container budgets and published reports, check stable GitHub releases with signed manifest verification
+						in the Update Center, and recover locked-out accounts with the local break-glass CLI. Host updater execution
+						and remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">
