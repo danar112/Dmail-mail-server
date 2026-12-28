@@ -14,6 +14,7 @@ mod mail_rules;
 mod outbound;
 mod password;
 mod queue;
+pub mod recovery;
 mod relay;
 mod setup;
 pub mod stalwart;

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.2] - 2026-12-28
+
+### Added
+
+- Add local break-glass administrator recovery commands to the `dmail` CLI:
+  - `dmail admin list [--json]` lists administrator accounts with role, active/TOTP/lockout status (never password hashes, TOTP secrets, or session tokens).
+  - `dmail admin reset-password --email EMAIL [--password-stdin]` validates the new password (or generates a 24-character temporary password shown once), re-hashes it with Argon2id, reactivates the account, clears login lockout, revokes all active admin sessions, and writes audit action `admin.password_reset` with actor type `break_glass`.
+  - `dmail admin disable-2fa --email EMAIL` clears TOTP secret/enablement/last-step fields, deletes recovery codes, clears login lockout, revokes active sessions, and writes `admin.totp_reset`; the next sign-in requires TOTP enrollment again.
+  - `dmail admin unlock --email EMAIL` clears failed-login counters and lockout without changing the password or TOTP, and writes `admin.unlocked`.
+- Add `recovery` library module operating only on Dmail SQLite with no Stalwart API dependency, plus admin audit labels for break-glass actions.
+- Add unit tests for password reset (explicit and generated), session revocation, lockout clearing, TOTP/recovery-code reset, unlock, listing, audit entries, password validation, and unknown-admin errors.
+- Validate the CLI end-to-end against a live Dmail server and SQLite database: setup/TOTP enrollment, `admin list --json`, generated temporary password login with old session revocation, `--password-stdin`, lockout detection/reset via `admin unlock`, `disable-2fa` forcing TOTP re-enrollment, error exit codes, and break-glass audit records; verify in-container CLI smoke test.
+
 ### Changed
 
 - Revise the memory policy (PRD 1.2): RAM usage remains a continuously optimized and measured design goal, but there is no hard ≤500 MB idle or ≤1 GB under-load ceiling. Planned security, backup, notification, webmail, and operational features should remain enabled and safe on the target VPS; significant regressions or OOM risk are still investigated and reported. Update README, installation verification guidance, and landing-page wording accordingly.
@@ -244,7 +257,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.1...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.2...HEAD
+[0.4.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.2
 [0.4.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.1
 [0.3.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.10
 [0.3.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.9

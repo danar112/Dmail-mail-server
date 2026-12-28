@@ -315,7 +315,8 @@
 						spam/not-spam feedback, bulk actions, custom labels, live refresh, optional
 						browser notifications, conversation-thread panels, quick filters, keyboard
 						shortcuts, and compact density; admins can tune Stalwart's spam thresholds and
-						domain lists. Backups, failure notifications, and remaining hardening are next.
+						domain lists and recover locked-out accounts with the local break-glass CLI.
+						Backups, failure notifications, and remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

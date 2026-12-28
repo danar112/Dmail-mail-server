@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.1`. The generic Docker setup script, Compose stack, admin panel, mail management features, antispam settings, outbound relay settings, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and backup/automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.2`. The generic Docker setup script, Compose stack, admin panel with local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, mail queue and log viewer, Dmail Doctor, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server, and backup/automatic-update configuration is not implemented yet. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -160,7 +160,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.1` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.2` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -193,6 +193,25 @@ Automatic update installation requires systemd on the host and is planned. Until
    ```
    Resolve the reported DNS, relay, port, TLS, clock, disk, and memory warnings as needed.
 9. Backup target configuration, server failure notifications, anti-abuse limits, webmail polish (thread grouping in message lists), and verified automatic updates are planned for later pre-releases; until then backups require manual procedures.
+
+### Break-glass administrator recovery
+
+If no administrator can sign in or an account is locked, run the local recovery CLI from the host while the container is running (it edits only Dmail's SQLite database and never calls Stalwart):
+
+```bash
+cd /opt/dmail
+sudo docker compose exec dmail dmail admin list
+sudo docker compose exec dmail dmail admin reset-password --email admin@example.com
+# For scripted recovery, provide the new password on stdin instead of generating one:
+printf '%s\n' 'new strong password 123' | sudo docker compose exec -T dmail dmail admin reset-password --email admin@example.com --password-stdin
+sudo docker compose exec dmail dmail admin disable-2fa --email admin@example.com
+sudo docker compose exec dmail dmail admin unlock --email admin@example.com
+```
+
+- `reset-password` reactivates the account, clears login lockout, revokes all active admin sessions, and prints a generated temporary password once unless `--password-stdin` is used. Change the temporary password after signing in.
+- `disable-2fa` clears TOTP and recovery codes, revokes sessions, and forces TOTP enrollment again at the next sign-in.
+- `unlock` clears the login lockout without changing the password or TOTP.
+- Each action writes a `break_glass` audit entry (`admin.password_reset`, `admin.totp_reset`, or `admin.unlocked`). Treat local shell/Docker access as a trusted administrative capability.
 
 ## 7. Connect a mail client
 
@@ -269,6 +288,7 @@ Before handing the server to users:
 | Certificate error in mail client | Hostname/certificate mismatch or expired certificate | CloudPanel certificate, deploy hook, `openssl s_client` |
 | Login fails in mail client | Wrong port/security mode, or account uses an app password that was revoked/expired | Client settings, `/account` app passwords |
 | Mailbox account portal rejects the password | Mailbox is suspended/deleted in Stalwart, or the password was changed | Check the mailbox in the admin console and reset the password |
+| Locked out of the admin panel or lost TOTP | Password forgotten, login lockout, or authenticator lost | Run `docker compose exec dmail dmail admin reset-password --email EMAIL`, `disable-2fa --email EMAIL`, or `unlock --email EMAIL` from the host |
 | Mailbox TOTP code is rejected | Clock drift, code reused within its 30-second window, or wrong secret | Sync the device clock, wait for the next code, or use a recovery code |
 | Web interface works locally but not publicly | Reverse proxy, DNS, or Cloudflare proxy setting | CloudPanel site, DNS-only record, proxy logs |
 | Docker ports are reachable despite UFW rules | Docker bypasses UFW | `DOCKER-USER` chain or provider firewall |

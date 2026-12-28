@@ -1,10 +1,13 @@
 //! Dmail command-line tool. Currently provides `dmail doctor`.
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io::BufRead, path::PathBuf, process::ExitCode};
 
 use dmail_server::{
     MasterKey, connect_database,
     doctor::{DoctorContext, DoctorSettings, render_doctor_text, run_doctor},
+    recovery::{
+        RecoverableAdmin, disable_admin_totp, list_admins, reset_admin_password, unlock_admin,
+    },
     stalwart::StalwartClient,
 };
 
@@ -13,10 +16,23 @@ Dmail command-line tool
 
 Usage:
   dmail doctor [--json]
+  dmail admin list [--json]
+  dmail admin reset-password --email EMAIL [--password-stdin]
+  dmail admin disable-2fa --email EMAIL
+  dmail admin unlock --email EMAIL
 
 Commands:
   doctor    Run non-destructive health checks and print a report.
             --json  Print the report as JSON.
+  admin     Local break-glass recovery for Dmail administrator accounts.
+            Uses only the Dmail SQLite database; no Stalwart API is called.
+            list             List administrator accounts.
+            reset-password   Reset a password, activate the account, clear lockout,
+                             and revoke active sessions. Generates a temporary password
+                             unless --password-stdin is provided.
+            disable-2fa      Clear TOTP, delete recovery codes, clear lockout, and
+                             revoke active sessions. The admin must enroll TOTP again.
+            unlock           Clear a login lockout without changing password or 2FA.
 
 Environment:
   DMAIL_DATABASE_PATH       SQLite database path (default: data/dmail.db)
@@ -31,6 +47,7 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("doctor") => run_doctor_command(&args[1..]).await,
+        Some("admin") => run_admin_command(&args[1..]).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -39,6 +56,235 @@ async fn main() -> ExitCode {
             eprintln!("Unknown command `{other}`.\n\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+struct AdminArguments {
+    email: Option<String>,
+    password_stdin: bool,
+    json: bool,
+}
+
+fn parse_admin_arguments(
+    args: &[String],
+    allow_email: bool,
+    allow_password_stdin: bool,
+    allow_json: bool,
+) -> Result<AdminArguments, String> {
+    let mut parsed = AdminArguments {
+        email: None,
+        password_stdin: false,
+        json: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--email" if allow_email => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "--email requires a value.".to_owned())?;
+                if parsed.email.is_some() {
+                    return Err("--email can only be provided once.".to_owned());
+                }
+                parsed.email = Some(value.clone());
+            }
+            "--password-stdin" if allow_password_stdin => parsed.password_stdin = true,
+            "--json" if allow_json => parsed.json = true,
+            "-h" | "--help" => return Err(String::new()),
+            other => return Err(format!("Unknown argument `{other}`.")),
+        }
+        index += 1;
+    }
+    if allow_email
+        && parsed
+            .email
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        return Err("--email is required.".to_owned());
+    }
+    Ok(parsed)
+}
+
+fn read_password_from_stdin() -> Result<String, String> {
+    let mut line = String::new();
+    let read = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|error| format!("Could not read password from stdin: {error}"))?;
+    if read == 0 {
+        return Err("No password was provided on stdin.".to_owned());
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return Err("The password read from stdin is empty.".to_owned());
+    }
+    Ok(line)
+}
+
+async fn run_admin_command(args: &[String]) -> ExitCode {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        eprintln!("Missing admin subcommand.\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    if matches!(subcommand, "-h" | "--help" | "help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let config = match subcommand {
+        "list" => parse_admin_arguments(&args[1..], false, false, true),
+        "reset-password" => parse_admin_arguments(&args[1..], true, true, false),
+        "disable-2fa" => parse_admin_arguments(&args[1..], true, false, false),
+        "unlock" => parse_admin_arguments(&args[1..], true, false, false),
+        other => {
+            eprintln!("Unknown admin subcommand `{other}`.\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let config = match config {
+        Ok(config) => config,
+        Err(message) if message.is_empty() => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("{message}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let database_path = std::env::var("DMAIL_DATABASE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/dmail.db"));
+    let pool = match connect_database(&database_path).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!(
+                "Could not open database {}: {error}",
+                database_path.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    let exit = match subcommand {
+        "list" => match list_admins(&pool).await {
+            Ok(admins) => {
+                if config.json {
+                    match serde_json::to_string_pretty(&admins) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("Could not serialize administrator list: {error}");
+                            let _ = pool.close().await;
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    print_admin_table(&admins);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
+        "reset-password" => {
+            let password = if config.password_stdin {
+                match read_password_from_stdin() {
+                    Ok(password) => Some(password),
+                    Err(message) => {
+                        eprintln!("{message}");
+                        let _ = pool.close().await;
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                None
+            };
+            match reset_admin_password(
+                &pool,
+                config.email.as_deref().unwrap_or_default(),
+                password.as_deref(),
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    println!(
+                        "Password reset for {} ({}); cleared login lockout and revoked {} active admin session(s).",
+                        outcome.email, outcome.name, outcome.sessions_revoked
+                    );
+                    if let Some(password) = outcome.generated_password {
+                        println!();
+                        println!("Temporary password (shown once; change it after signing in):");
+                        println!("{password}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "disable-2fa" => {
+            match disable_admin_totp(&pool, config.email.as_deref().unwrap_or_default()).await {
+                Ok(outcome) => {
+                    println!(
+                        "Two-factor authentication disabled for {} ({}); removed {} recovery code(s), cleared login lockout, and revoked {} active admin session(s).",
+                        outcome.email,
+                        outcome.name,
+                        outcome.recovery_codes_removed,
+                        outcome.sessions_revoked
+                    );
+                    println!("The next sign-in will require TOTP enrollment again.");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "unlock" => match unlock_admin(&pool, config.email.as_deref().unwrap_or_default()).await {
+            Ok(outcome) => {
+                println!(
+                    "Administrator {} ({}) unlocked; login lockout cleared.",
+                    outcome.email, outcome.name
+                );
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        },
+        _ => unreachable!("admin subcommands are validated above"),
+    };
+    pool.close().await;
+    exit
+}
+
+fn print_admin_table(admins: &[RecoverableAdmin]) {
+    println!("ID\tEMAIL\tNAME\tROLE\tACTIVE\t2FA\tLOCKED");
+    for admin in admins {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            admin.id,
+            admin.email,
+            admin.name,
+            admin.role,
+            if admin.active { "yes" } else { "no" },
+            if admin.totp_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            if admin.locked { "yes" } else { "no" }
+        );
     }
 }
 
