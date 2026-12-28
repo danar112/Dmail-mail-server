@@ -117,6 +117,20 @@ export type AuditLogResponse = {
 	offset: number;
 };
 
+export type SecurityPolicy = {
+	admin_session_hours: number;
+	admin_idle_minutes: number;
+	admin_max_failed_attempts: number;
+	admin_lockout_minutes: number;
+	mailbox_session_hours: number;
+	mailbox_idle_minutes: number;
+	mailbox_max_failed_attempts: number;
+	mailbox_lockout_minutes: number;
+	min_admin_password_length: number;
+	min_mailbox_password_length: number;
+	updated_at: string | null;
+};
+
 export type AntispamSettings = {
 	enabled: boolean;
 	score_spam: number;
@@ -333,6 +347,19 @@ export function deleteMailingList(id: string): Promise<void> {
 
 export function fetchDoctor(): Promise<DoctorReport> {
 	return apiRequest<DoctorReport>('/api/v1/admin/doctor');
+}
+
+export function fetchSecurityPolicy(): Promise<SecurityPolicy> {
+	return apiRequest<SecurityPolicy>('/api/v1/admin/security');
+}
+
+export function updateSecurityPolicy(
+	input: Omit<SecurityPolicy, 'updated_at'>
+): Promise<SecurityPolicy> {
+	return apiRequest<SecurityPolicy>('/api/v1/admin/security', {
+		method: 'PUT',
+		body: input
+	});
 }
 
 export function fetchAntispam(): Promise<AntispamSettings> {

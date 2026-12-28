@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.3] - 2026-12-28
+
+### Added
+
+- Add superadmin-only security policy API `GET`/`PUT /api/v1/admin/security` backed by a new `security_policy` singleton migration with validated ranges and audit action `security.updated`:
+  - `admin_session_hours` (1–168, default 12), `admin_idle_minutes` (5–1440, default 30), `admin_max_failed_attempts` (1–20, default 5), `admin_lockout_minutes` (1–1440, default 15).
+  - `mailbox_session_hours` (1–168, default 12), `mailbox_idle_minutes` (5–1440, default 30), `mailbox_max_failed_attempts` (1–20, default 5), `mailbox_lockout_minutes` (1–1440, default 15).
+  - `min_admin_password_length` and `min_mailbox_password_length` (8–128, defaults 12).
+- Apply the policy dynamically to admin/mailbox sessions, cookie lifetime, idle timeouts, login/TOTP failure lockouts, password validation in setup/admin creation/mailbox create/update/self-service password change, and local break-glass password resets.
+- Add a **Security policy** card in `/admin` for superadmins with all ten numeric controls, client-side range validation, saved values reloaded from the server, and explanatory notes about when changes take effect.
+- Add unit/integration tests for policy validation, superadmin-only access, default values, persistence, audit logging, elevated password minimums for admin and mailbox creation/reset, reduced lockout thresholds for admin and mailbox logins, and configured absolute admin session expiry; validate the UI save/reload/validation flow and lockout effect end-to-end in headless Chrome.
+
 ## [0.4.0-alpha.2] - 2026-12-28
 
 ### Added
@@ -257,7 +269,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.2...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.3...HEAD
+[0.4.0-alpha.3]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.3
 [0.4.0-alpha.2]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.2
 [0.4.0-alpha.1]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.1
 [0.3.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.3.0-alpha.10

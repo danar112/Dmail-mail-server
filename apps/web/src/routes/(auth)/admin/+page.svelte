@@ -24,6 +24,7 @@
 		fetchOutbound,
 		fetchOverview,
 		fetchQueue,
+		fetchSecurityPolicy,
 		deleteQueuedMessage,
 		retryQueuedMessage,
 		setDomainCatchAll,
@@ -32,6 +33,7 @@
 		updateMailbox,
 		updateMailingList,
 		updateOutbound,
+		updateSecurityPolicy,
 		type AdminListItem,
 		type AntispamSettings,
 		type AuditLogItem,
@@ -46,6 +48,7 @@
 		type OutboundTestResult,
 		type Overview,
 		type QueuedMessage,
+		type SecurityPolicy,
 		type UpdateOutboundInput
 	} from '../../../lib/admin';
 
@@ -108,6 +111,24 @@
 	let doctorLoading = $state(false);
 	let doctorError = $state('');
 	let doctorCopied = $state(false);
+
+	let securityPolicy = $state<SecurityPolicy | null>(null);
+	let securityError = $state('');
+	let securitySaving = $state(false);
+	let securityFormError = $state('');
+	let securityFormSuccess = $state('');
+	let securityForm = $state({
+		adminSessionHours: '12',
+		adminIdleMinutes: '30',
+		adminMaxFailedAttempts: '5',
+		adminLockoutMinutes: '15',
+		mailboxSessionHours: '12',
+		mailboxIdleMinutes: '30',
+		mailboxMaxFailedAttempts: '5',
+		mailboxLockoutMinutes: '15',
+		minAdminPasswordLength: '12',
+		minMailboxPasswordLength: '12'
+	});
 
 	let antispam = $state<AntispamSettings | null>(null);
 	let antispamError = $state('');
@@ -217,6 +238,19 @@
 			auditLogs = nextAudit.items;
 			auditTotal = nextAudit.total;
 			admins = nextAdmins.items;
+
+			if (admin.role === 'superadmin') {
+				try {
+					applySecurityPolicy(await fetchSecurityPolicy());
+					securityError = '';
+				} catch (error) {
+					securityPolicy = null;
+					securityError = messageFor(error);
+				}
+			} else {
+				securityPolicy = null;
+				securityError = '';
+			}
 
 			if (nextOverview.stalwart_configured) {
 				try {
@@ -681,6 +715,114 @@
 		}
 	}
 
+	function applySecurityPolicy(data: SecurityPolicy) {
+		securityPolicy = data;
+		securityForm = {
+			adminSessionHours: String(data.admin_session_hours),
+			adminIdleMinutes: String(data.admin_idle_minutes),
+			adminMaxFailedAttempts: String(data.admin_max_failed_attempts),
+			adminLockoutMinutes: String(data.admin_lockout_minutes),
+			mailboxSessionHours: String(data.mailbox_session_hours),
+			mailboxIdleMinutes: String(data.mailbox_idle_minutes),
+			mailboxMaxFailedAttempts: String(data.mailbox_max_failed_attempts),
+			mailboxLockoutMinutes: String(data.mailbox_lockout_minutes),
+			minAdminPasswordLength: String(data.min_admin_password_length),
+			minMailboxPasswordLength: String(data.min_mailbox_password_length)
+		};
+	}
+
+	function parseSecurityNumber(label: string, raw: string, minimum: number, maximum: number): number {
+		const value = Number(raw);
+		if (!Number.isInteger(value) || value < minimum || value > maximum) {
+			throw new Error(`${label} must be a whole number between ${minimum} and ${maximum}.`);
+		}
+		return value;
+	}
+
+	async function handleSaveSecurityPolicy(event: SubmitEvent) {
+		event.preventDefault();
+		securityFormError = '';
+		securityFormSuccess = '';
+		let input: Omit<SecurityPolicy, 'updated_at'>;
+		try {
+			input = {
+				admin_session_hours: parseSecurityNumber(
+					'Admin session hours',
+					securityForm.adminSessionHours,
+					1,
+					168
+				),
+				admin_idle_minutes: parseSecurityNumber(
+					'Admin idle timeout minutes',
+					securityForm.adminIdleMinutes,
+					5,
+					1440
+				),
+				admin_max_failed_attempts: parseSecurityNumber(
+					'Admin max failed attempts',
+					securityForm.adminMaxFailedAttempts,
+					1,
+					20
+				),
+				admin_lockout_minutes: parseSecurityNumber(
+					'Admin lockout minutes',
+					securityForm.adminLockoutMinutes,
+					1,
+					1440
+				),
+				mailbox_session_hours: parseSecurityNumber(
+					'Mailbox session hours',
+					securityForm.mailboxSessionHours,
+					1,
+					168
+				),
+				mailbox_idle_minutes: parseSecurityNumber(
+					'Mailbox idle timeout minutes',
+					securityForm.mailboxIdleMinutes,
+					5,
+					1440
+				),
+				mailbox_max_failed_attempts: parseSecurityNumber(
+					'Mailbox max failed attempts',
+					securityForm.mailboxMaxFailedAttempts,
+					1,
+					20
+				),
+				mailbox_lockout_minutes: parseSecurityNumber(
+					'Mailbox lockout minutes',
+					securityForm.mailboxLockoutMinutes,
+					1,
+					1440
+				),
+				min_admin_password_length: parseSecurityNumber(
+					'Minimum admin password length',
+					securityForm.minAdminPasswordLength,
+					8,
+					128
+				),
+				min_mailbox_password_length: parseSecurityNumber(
+					'Minimum mailbox password length',
+					securityForm.minMailboxPasswordLength,
+					8,
+					128
+				)
+			};
+		} catch (error) {
+			securityFormError = error instanceof Error ? error.message : 'Check the security values.';
+			return;
+		}
+		securitySaving = true;
+		try {
+			const saved = await updateSecurityPolicy(input);
+			applySecurityPolicy(saved);
+			securityFormSuccess = 'Security policy saved. New logins, lockouts, and password changes use it immediately.';
+		} catch (error) {
+			securityFormError = messageFor(error);
+		} finally {
+			securitySaving = false;
+		}
+	}
+
 	function applyAntispam(data: AntispamSettings) {
 		antispam = data;
 		antispamEnabled = data.enabled;
@@ -1085,6 +1227,7 @@
 		'mailing_list.deleted': 'Mailing list deleted',
 		'outbound.updated': 'Outbound delivery updated',
 		'antispam.updated': 'Antispam settings updated',
+		'security.updated': 'Security policy updated',
 		'admin.password_reset': 'Admin password reset (break-glass)',
 		'admin.totp_reset': 'Admin 2FA reset (break-glass)',
 		'admin.unlocked': 'Admin account unlocked (break-glass)',
@@ -2178,6 +2321,212 @@
 								{/each}
 							</ul>
 						{/if}
+					{/if}
+				</section>
+			{/if}
+
+			{#if isSuperadmin}
+				<section class="{cardClass} mt-5">
+					<div>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Security policy</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+							Tune admin and mailbox session duration, idle timeout, failed-login lockout,
+							and minimum password length. Changes apply to new logins, lockout calculations,
+							password creation/change, and the next request's idle-session check; existing
+							sessions keep their original absolute expiry until they sign in again. Admin TOTP
+							remains mandatory.
+						</p>
+					</div>
+					{#if securityError}
+						<div
+							role="alert"
+							class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{securityError}
+						</div>
+					{:else if securityPolicy}
+						{#if securityFormError}
+							<div
+								role="alert"
+								class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+							>
+								{securityFormError}
+							</div>
+						{/if}
+						{#if securityFormSuccess}
+							<div
+								role="status"
+								class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+							>
+								{securityFormSuccess}
+							</div>
+						{/if}
+						<form class="mt-4 space-y-5" onsubmit={handleSaveSecurityPolicy} novalidate>
+							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+									Admin sessions and lockout
+								</legend>
+								<div class="mt-2 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+									<div>
+										<label for="security-admin-session-hours" class={labelClass}>Admin session hours</label>
+										<input
+											id="security-admin-session-hours"
+											type="number"
+											min="1"
+											max="168"
+											step="1"
+											bind:value={securityForm.adminSessionHours}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours</p>
+									</div>
+									<div>
+										<label for="security-admin-idle-minutes" class={labelClass}>Admin idle timeout (minutes)</label>
+										<input
+											id="security-admin-idle-minutes"
+											type="number"
+											min="5"
+											max="1440"
+											step="1"
+											bind:value={securityForm.adminIdleMinutes}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">5–1440 minutes</p>
+									</div>
+									<div>
+										<label for="security-admin-max-failed" class={labelClass}>Admin max failed attempts</label>
+										<input
+											id="security-admin-max-failed"
+											type="number"
+											min="1"
+											max="20"
+											step="1"
+											bind:value={securityForm.adminMaxFailedAttempts}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–20 attempts</p>
+									</div>
+									<div>
+										<label for="security-admin-lockout-minutes" class={labelClass}>Admin lockout (minutes)</label>
+										<input
+											id="security-admin-lockout-minutes"
+											type="number"
+											min="1"
+											max="1440"
+											step="1"
+											bind:value={securityForm.adminLockoutMinutes}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–1440 minutes</p>
+									</div>
+								</div>
+							</fieldset>
+							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+									Mailbox sessions and lockout
+								</legend>
+								<div class="mt-2 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+									<div>
+										<label for="security-mailbox-session-hours" class={labelClass}>Mailbox session hours</label>
+										<input
+											id="security-mailbox-session-hours"
+											type="number"
+											min="1"
+											max="168"
+											step="1"
+											bind:value={securityForm.mailboxSessionHours}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours</p>
+									</div>
+									<div>
+										<label for="security-mailbox-idle-minutes" class={labelClass}>Mailbox idle timeout (minutes)</label>
+										<input
+											id="security-mailbox-idle-minutes"
+											type="number"
+											min="5"
+											max="1440"
+											step="1"
+											bind:value={securityForm.mailboxIdleMinutes}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">5–1440 minutes</p>
+									</div>
+									<div>
+										<label for="security-mailbox-max-failed" class={labelClass}>Mailbox max failed attempts</label>
+										<input
+											id="security-mailbox-max-failed"
+											type="number"
+											min="1"
+											max="20"
+											step="1"
+											bind:value={securityForm.mailboxMaxFailedAttempts}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–20 attempts</p>
+									</div>
+									<div>
+										<label for="security-mailbox-lockout-minutes" class={labelClass}>Mailbox lockout (minutes)</label>
+										<input
+											id="security-mailbox-lockout-minutes"
+											type="number"
+											min="1"
+											max="1440"
+											step="1"
+											bind:value={securityForm.mailboxLockoutMinutes}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–1440 minutes</p>
+									</div>
+								</div>
+							</fieldset>
+							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+									Password length
+								</legend>
+								<div class="mt-2 grid gap-4 sm:grid-cols-2">
+									<div>
+										<label for="security-min-admin-password" class={labelClass}>Minimum admin password length</label>
+										<input
+											id="security-min-admin-password"
+											type="number"
+											min="8"
+											max="128"
+											step="1"
+											bind:value={securityForm.minAdminPasswordLength}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">8–128 characters; applies to new admins, setup, and break-glass resets</p>
+									</div>
+									<div>
+										<label for="security-min-mailbox-password" class={labelClass}>Minimum mailbox password length</label>
+										<input
+											id="security-min-mailbox-password"
+											type="number"
+											min="8"
+											max="128"
+											step="1"
+											bind:value={securityForm.minMailboxPasswordLength}
+											class={inputClass}
+											disabled={securitySaving}
+										/>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">8–128 characters; applies to mailbox creation, admin resets, and self-service changes</p>
+									</div>
+								</div>
+							</fieldset>
+							<button type="submit" class={primaryButtonClass} disabled={securitySaving}>
+								{securitySaving ? 'Saving…' : 'Save security policy'}
+							</button>
+						</form>
 					{/if}
 				</section>
 			{/if}

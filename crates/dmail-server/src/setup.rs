@@ -9,7 +9,6 @@ use subtle::ConstantTimeEq;
 use crate::{AppState, error::ApiError, password::hash_password};
 
 const SETUP_TOKEN_HEADER: &str = "x-dmail-setup-token";
-const MIN_PASSWORD_LENGTH: usize = 12;
 const MAX_PASSWORD_LENGTH: usize = 128;
 const MAX_NAME_LENGTH: usize = 100;
 const MAX_EMAIL_LENGTH: usize = 254;
@@ -47,7 +46,12 @@ pub(crate) struct ValidatedAdmin {
 }
 
 impl ValidatedAdmin {
-    pub(crate) fn parse(name: String, email: String, password: String) -> Result<Self, ApiError> {
+    pub(crate) fn parse(
+        name: String,
+        email: String,
+        password: String,
+        min_password_length: usize,
+    ) -> Result<Self, ApiError> {
         let name = name.trim().to_owned();
         if name.is_empty() || name.chars().count() > MAX_NAME_LENGTH {
             return Err(ApiError::bad_request(format!(
@@ -61,9 +65,9 @@ impl ValidatedAdmin {
         }
 
         let password_length = password.chars().count();
-        if password_length < MIN_PASSWORD_LENGTH {
+        if password_length < min_password_length {
             return Err(ApiError::bad_request(format!(
-                "Password must be at least {MIN_PASSWORD_LENGTH} characters."
+                "Password must be at least {min_password_length} characters."
             )));
         }
         if password_length > MAX_PASSWORD_LENGTH {
@@ -134,7 +138,14 @@ pub(crate) async fn complete(
 
     let Json(payload) =
         payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
-    let validated = ValidatedAdmin::parse(payload.name, payload.email, payload.password)?;
+    let policy = crate::security::load_policy(&state.db).await?;
+    let min_password_length = usize::try_from(policy.min_admin_password_length).unwrap_or(12);
+    let validated = ValidatedAdmin::parse(
+        payload.name,
+        payload.email,
+        payload.password,
+        min_password_length,
+    )?;
 
     let password_hash = hash_password(validated.password).await.map_err(|error| {
         tracing::error!(%error, "password hashing failed during setup");

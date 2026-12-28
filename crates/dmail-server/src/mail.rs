@@ -26,6 +26,7 @@ use crate::{
     auth::{AuditEntry, insert_audit},
     crypto::{generate_token, hash_token, random_bytes},
     error::ApiError,
+    security::load_policy,
     stalwart::{AppPasswordInfo, MailboxChanges},
     totp,
 };
@@ -33,13 +34,8 @@ use crate::{
 const MAIL_SESSION_COOKIE: &str = "dmail_mail_session";
 const MAIL_CSRF_COOKIE: &str = "dmail_mail_csrf";
 const MAIL_CSRF_HEADER: &str = "x-csrf-token";
-const MAIL_SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
 const MAIL_CHALLENGE_TTL_SECONDS: i64 = 10 * 60;
-const MAIL_SESSION_IDLE_MINUTES: i64 = 30;
-const MAX_FAILED_ATTEMPTS: i64 = 5;
-const LOCKOUT_MINUTES: i64 = 15;
 const RECOVERY_CODE_COUNT: usize = 10;
-const MIN_PASSWORD_LENGTH: usize = 12;
 const MAX_PASSWORD_LENGTH: usize = 128;
 const MAX_DISPLAY_NAME_LENGTH: usize = 100;
 const MAX_APP_PASSWORD_LABEL_LENGTH: usize = 80;
@@ -205,6 +201,7 @@ pub(crate) async fn login(
 ) -> Result<Response, ApiError> {
     let Json(payload) =
         payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let policy = load_policy(&state.db).await?;
     let email = payload.email.trim().to_ascii_lowercase();
     if email.is_empty() || payload.password.is_empty() {
         return Err(invalid_credentials());
@@ -313,7 +310,7 @@ pub(crate) async fn login(
         &state,
         &session_token,
         &csrf_token,
-        MAIL_SESSION_TTL_SECONDS,
+        policy.mailbox_session_hours.saturating_mul(3600),
     );
     Ok(response)
 }
@@ -323,6 +320,7 @@ pub(crate) async fn verify_totp(
     headers: HeaderMap,
     payload: Result<Json<MailCodeRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let policy = load_policy(&state.db).await?;
     let session = load_session(&state, &headers)
         .await?
         .ok_or_else(mail_not_authenticated)?;
@@ -468,7 +466,7 @@ pub(crate) async fn verify_totp(
                 &state,
                 &token,
                 &csrf,
-                MAIL_SESSION_TTL_SECONDS,
+                policy.mailbox_session_hours.saturating_mul(3600),
             );
         }
         return Ok(response);
@@ -603,11 +601,13 @@ pub(crate) async fn change_password(
     if payload.current_password.is_empty() {
         return Err(ApiError::bad_request("Enter your current password."));
     }
+    let policy = load_policy(&state.db).await?;
+    let minimum_length = usize::try_from(policy.min_mailbox_password_length).unwrap_or(12);
     let new_password = &payload.new_password;
     let length = new_password.chars().count();
-    if length < MIN_PASSWORD_LENGTH {
+    if length < minimum_length {
         return Err(ApiError::bad_request(format!(
-            "New password must be at least {MIN_PASSWORD_LENGTH} characters."
+            "New password must be at least {minimum_length} characters."
         )));
     }
     if length > MAX_PASSWORD_LENGTH {
@@ -1281,8 +1281,11 @@ async fn create_session_app_password(
         .ensure_app_password_quota(account_id, MIN_APP_PASSWORD_QUOTA)
         .await
         .map_err(map_stalwart_error)?;
-    let expires_at =
-        format_rfc3339(SystemTime::now() + Duration::from_secs(MAIL_SESSION_TTL_SECONDS as u64));
+    let policy = load_policy(&state.db).await?;
+    let expires_at = format_rfc3339(
+        SystemTime::now()
+            + Duration::from_secs(policy.mailbox_session_hours.saturating_mul(3600) as u64),
+    );
     let created = client
         .create_app_password(
             account_id,
@@ -1333,6 +1336,7 @@ async fn load_session(
     if token.is_empty() {
         return Ok(None);
     }
+    let policy = load_policy(&state.db).await?;
     let row = sqlx::query(
         "SELECT s.id, s.account_id, s.email, s.verified, s.app_password_id,
                 s.app_password_encrypted,
@@ -1345,7 +1349,7 @@ async fn load_session(
            AND s.last_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
     )
     .bind(hash_token(&token))
-    .bind(format!("-{MAIL_SESSION_IDLE_MINUTES} minutes"))
+    .bind(format!("-{} minutes", policy.mailbox_idle_minutes))
     .fetch_optional(&state.db)
     .await?;
     let Some(row) = row else {
@@ -1415,8 +1419,9 @@ async fn register_failed_attempt(
         ),
         None => (0, false),
     };
+    let policy = load_policy(&state.db).await?;
     let attempts = if lock_expired { 1 } else { base_attempts + 1 };
-    if attempts >= MAX_FAILED_ATTEMPTS {
+    if attempts >= policy.mailbox_max_failed_attempts {
         sqlx::query(
             "INSERT INTO mailbox_login_security (email, failed_attempts, locked_until)
              VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?))
@@ -1427,7 +1432,7 @@ async fn register_failed_attempt(
         )
         .bind(email)
         .bind(attempts)
-        .bind(format!("+{LOCKOUT_MINUTES} minutes"))
+        .bind(format!("+{} minutes", policy.mailbox_lockout_minutes))
         .execute(&state.db)
         .await?;
     } else {

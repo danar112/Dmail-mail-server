@@ -10,7 +10,6 @@ use sqlx::{Row, SqlitePool};
 
 use crate::{crypto::random_bytes, password::hash_password};
 
-const MIN_PASSWORD_LENGTH: usize = 12;
 const MAX_PASSWORD_LENGTH: usize = 128;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -114,7 +113,11 @@ pub async fn reset_admin_password(
             (generated.clone(), Some(generated))
         }
     };
-    validate_password(&password, &admin.email)?;
+    let policy = crate::security::load_policy(db)
+        .await
+        .map_err(|error| format!("could not read security policy: {error}"))?;
+    let min_password_length = usize::try_from(policy.min_admin_password_length).unwrap_or(12);
+    validate_password(&password, &admin.email, min_password_length)?;
     let password_hash = hash_password(password)
         .await
         .map_err(|error| format!("could not hash the new password: {error}"))?;
@@ -304,11 +307,15 @@ fn generate_temporary_password() -> Result<String, String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn validate_password(password: &str, email: &str) -> Result<(), String> {
+fn validate_password(
+    password: &str,
+    email: &str,
+    min_password_length: usize,
+) -> Result<(), String> {
     let length = password.chars().count();
-    if length < MIN_PASSWORD_LENGTH {
+    if length < min_password_length {
         return Err(format!(
-            "Password must be at least {MIN_PASSWORD_LENGTH} characters."
+            "Password must be at least {min_password_length} characters."
         ));
     }
     if length > MAX_PASSWORD_LENGTH {
@@ -419,7 +426,7 @@ mod tests {
             .await
             .expect("generated reset");
         let password = generated.generated_password.expect("temporary password");
-        assert!(password.len() >= MIN_PASSWORD_LENGTH);
+        assert!(password.len() >= 12);
         let hash: String = sqlx::query_scalar("SELECT password_hash FROM admins WHERE id = ?")
             .bind(id)
             .fetch_one(&db)
@@ -459,6 +466,15 @@ mod tests {
         );
         assert!(
             reset_admin_password(&db, "missing@example.com", None)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE security_policy SET min_admin_password_length = 20 WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            reset_admin_password(&db, "admin@example.com", Some("1234567890123456"))
                 .await
                 .is_err()
         );

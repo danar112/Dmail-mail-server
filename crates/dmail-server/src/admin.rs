@@ -25,7 +25,6 @@ const DEFAULT_AUDIT_LIMIT: i64 = 25;
 const MAX_AUDIT_LIMIT: i64 = 100;
 const DEFAULT_MAILBOX_QUOTA_MB: u64 = 1024;
 const MAX_MAILBOX_QUOTA_MB: u64 = 102_400;
-const MIN_MAILBOX_PASSWORD_LENGTH: usize = 12;
 const MAX_MAILBOX_PASSWORD_LENGTH: usize = 128;
 const MAX_MAILBOX_DESCRIPTION_LENGTH: usize = 200;
 
@@ -226,7 +225,14 @@ pub(crate) async fn create_admin(
         }
     };
 
-    let validated = ValidatedAdmin::parse(payload.name, payload.email, payload.password)?;
+    let policy = crate::security::load_policy(&state.db).await?;
+    let min_password_length = usize::try_from(policy.min_admin_password_length).unwrap_or(12);
+    let validated = ValidatedAdmin::parse(
+        payload.name,
+        payload.email,
+        payload.password,
+        min_password_length,
+    )?;
     let password_hash = hash_password(validated.password).await.map_err(|error| {
         tracing::error!(%error, "password hashing failed while creating admin");
         ApiError::internal()
@@ -417,10 +423,12 @@ pub(crate) async fn create_mailbox(
         return Err(ApiError::bad_request("Choose a domain for the mailbox."));
     }
 
+    let policy = crate::security::load_policy(&state.db).await?;
+    let min_password_length = usize::try_from(policy.min_mailbox_password_length).unwrap_or(12);
     let password_length = password.chars().count();
-    if password_length < MIN_MAILBOX_PASSWORD_LENGTH {
+    if password_length < min_password_length {
         return Err(ApiError::bad_request(format!(
-            "Mailbox password must be at least {MIN_MAILBOX_PASSWORD_LENGTH} characters."
+            "Mailbox password must be at least {min_password_length} characters."
         )));
     }
     if password_length > MAX_MAILBOX_PASSWORD_LENGTH {
@@ -514,10 +522,12 @@ pub(crate) async fn update_mailbox(
     let mut changed_fields = Vec::new();
 
     if let Some(password) = &password {
+        let policy = crate::security::load_policy(&state.db).await?;
+        let min_password_length = usize::try_from(policy.min_mailbox_password_length).unwrap_or(12);
         let password_length = password.chars().count();
-        if password_length < MIN_MAILBOX_PASSWORD_LENGTH {
+        if password_length < min_password_length {
             return Err(ApiError::bad_request(format!(
-                "Mailbox password must be at least {MIN_MAILBOX_PASSWORD_LENGTH} characters."
+                "Mailbox password must be at least {min_password_length} characters."
             )));
         }
         if password_length > MAX_MAILBOX_PASSWORD_LENGTH {

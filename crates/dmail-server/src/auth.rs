@@ -14,6 +14,7 @@ use crate::{
     crypto::{generate_token, hash_token, random_bytes},
     error::ApiError,
     password::{hash_password, verify_password},
+    security::load_policy,
     totp,
 };
 
@@ -21,10 +22,6 @@ const SESSION_COOKIE: &str = "dmail_session";
 const CSRF_COOKIE: &str = "dmail_csrf";
 const CSRF_HEADER: &str = "x-csrf-token";
 
-const SESSION_TTL_SECONDS: i64 = 12 * 60 * 60;
-const SESSION_IDLE_MINUTES: i64 = 30;
-const MAX_FAILED_ATTEMPTS: i64 = 5;
-const LOCKOUT_MINUTES: i64 = 15;
 const RECOVERY_CODE_COUNT: usize = 10;
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +156,8 @@ pub(crate) async fn login(
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let payload = parse_json(payload)?;
+    let policy = load_policy(&state.db).await?;
+    let session_ttl_seconds = policy.admin_session_hours.saturating_mul(3600);
     let email = payload.email.trim().to_ascii_lowercase();
 
     if email.is_empty() || payload.password.is_empty() {
@@ -218,7 +217,7 @@ pub(crate) async fn login(
     )
     .bind(admin.id)
     .bind(hash_token(&session_token))
-    .bind(format!("+{SESSION_TTL_SECONDS} seconds"))
+    .bind(format!("+{session_ttl_seconds} seconds"))
     .execute(&state.db)
     .await?;
 
@@ -236,7 +235,13 @@ pub(crate) async fn login(
         }),
     )
         .into_response();
-    set_session_cookies(&mut response, &state, &session_token, &csrf_token);
+    set_session_cookies(
+        &mut response,
+        &state,
+        &session_token,
+        &csrf_token,
+        session_ttl_seconds,
+    );
     Ok(response)
 }
 
@@ -753,6 +758,7 @@ async fn register_failed_attempt(
     admin: &AdminRecord,
     audit_action: &str,
 ) -> Result<(), ApiError> {
+    let policy = load_policy(&state.db).await?;
     let base_attempts = if admin.lock_expired {
         0
     } else {
@@ -760,7 +766,7 @@ async fn register_failed_attempt(
     };
     let attempts = base_attempts.saturating_add(1);
 
-    if attempts >= MAX_FAILED_ATTEMPTS {
+    if attempts >= policy.admin_max_failed_attempts {
         sqlx::query(
             "UPDATE admins
              SET failed_login_attempts = ?,
@@ -769,7 +775,7 @@ async fn register_failed_attempt(
              WHERE id = ?",
         )
         .bind(attempts)
-        .bind(format!("+{LOCKOUT_MINUTES} minutes"))
+        .bind(format!("+{} minutes", policy.admin_lockout_minutes))
         .bind(admin.id)
         .execute(&state.db)
         .await?;
@@ -815,6 +821,7 @@ async fn load_session(
         return Ok(None);
     }
 
+    let policy = load_policy(&state.db).await?;
     let row = sqlx::query(
         "SELECT s.id AS session_id, s.admin_id, s.totp_verified,
                 a.email, a.name, a.role, a.totp_enabled_at
@@ -827,7 +834,7 @@ async fn load_session(
            AND s.last_seen_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
     )
     .bind(hash_token(&token))
-    .bind(format!("-{SESSION_IDLE_MINUTES} minutes"))
+    .bind(format!("-{} minutes", policy.admin_idle_minutes))
     .fetch_optional(&state.db)
     .await?;
 
@@ -916,13 +923,14 @@ fn set_session_cookies(
     state: &AppState,
     session_token: &str,
     csrf_token: &str,
+    ttl_seconds: i64,
 ) {
     append_cookie(
         response,
         build_cookie(
             SESSION_COOKIE,
             session_token,
-            SESSION_TTL_SECONDS,
+            ttl_seconds,
             true,
             state.cookie_secure,
         ),
@@ -932,7 +940,7 @@ fn set_session_cookies(
         build_cookie(
             CSRF_COOKIE,
             csrf_token,
-            SESSION_TTL_SECONDS,
+            ttl_seconds,
             false,
             state.cookie_secure,
         ),

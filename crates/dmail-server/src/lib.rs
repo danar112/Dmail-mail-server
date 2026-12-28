@@ -16,6 +16,7 @@ mod password;
 mod queue;
 pub mod recovery;
 mod relay;
+mod security;
 mod setup;
 pub mod stalwart;
 pub mod totp;
@@ -210,6 +211,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         .route(
             "/admin/antispam",
             get(antispam::get_antispam).put(antispam::update_antispam),
+        )
+        .route(
+            "/admin/security",
+            get(security::get_security).put(security::update_security),
         )
         .route("/admin/logs", get(logs::list_logs))
         .route("/admin/queue", get(queue::list_queue))

@@ -782,6 +782,31 @@ async fn superadmin_manages_admins_and_regular_admin_is_forbidden() {
         .send(Method::GET, "/api/v1/admin/audit-logs", None, &[])
         .await;
     assert_eq!(audit_for_regular_admin.status, StatusCode::OK);
+
+    let security_read_forbidden = app
+        .send(Method::GET, "/api/v1/admin/security", None, &[])
+        .await;
+    assert_eq!(security_read_forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(security_read_forbidden.json["code"], "forbidden");
+    let security_write_forbidden = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/security",
+            Some(json!({
+                "admin_session_hours": 12,
+                "admin_idle_minutes": 30,
+                "admin_max_failed_attempts": 5,
+                "admin_lockout_minutes": 15,
+                "mailbox_session_hours": 12,
+                "mailbox_idle_minutes": 30,
+                "mailbox_max_failed_attempts": 5,
+                "mailbox_lockout_minutes": 15,
+                "min_admin_password_length": 12,
+                "min_mailbox_password_length": 12
+            })),
+        )
+        .await;
+    assert_eq!(security_write_forbidden.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -6207,6 +6232,261 @@ async fn antispam_settings_and_domain_lists_sync_to_stalwart() {
         .send(Method::GET, "/api/v1/admin/antispam", None, &[])
         .await;
     assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn security_policy_validates_persists_and_changes_auth_behavior() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let defaults = app
+        .send(Method::GET, "/api/v1/admin/security", None, &[])
+        .await;
+    assert_eq!(defaults.status, StatusCode::OK, "{:?}", defaults.json);
+    assert_eq!(defaults.json["admin_session_hours"], 12);
+    assert_eq!(defaults.json["admin_idle_minutes"], 30);
+    assert_eq!(defaults.json["admin_max_failed_attempts"], 5);
+    assert_eq!(defaults.json["admin_lockout_minutes"], 15);
+    assert_eq!(defaults.json["mailbox_session_hours"], 12);
+    assert_eq!(defaults.json["mailbox_idle_minutes"], 30);
+    assert_eq!(defaults.json["mailbox_max_failed_attempts"], 5);
+    assert_eq!(defaults.json["mailbox_lockout_minutes"], 15);
+    assert_eq!(defaults.json["min_admin_password_length"], 12);
+    assert_eq!(defaults.json["min_mailbox_password_length"], 12);
+
+    let base = json!({
+        "admin_session_hours": 2,
+        "admin_idle_minutes": 10,
+        "admin_max_failed_attempts": 2,
+        "admin_lockout_minutes": 1,
+        "mailbox_session_hours": 3,
+        "mailbox_idle_minutes": 15,
+        "mailbox_max_failed_attempts": 2,
+        "mailbox_lockout_minutes": 1,
+        "min_admin_password_length": 16,
+        "min_mailbox_password_length": 14
+    });
+    let no_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/security",
+            Some(base.clone()),
+            &[],
+        )
+        .await;
+    assert_eq!(no_csrf.status, StatusCode::FORBIDDEN);
+    for (field, value) in [
+        ("admin_session_hours", json!(0)),
+        ("admin_session_hours", json!(169)),
+        ("admin_idle_minutes", json!(4)),
+        ("admin_max_failed_attempts", json!(0)),
+        ("mailbox_max_failed_attempts", json!(21)),
+        ("mailbox_idle_minutes", json!(1441)),
+        ("min_admin_password_length", json!(7)),
+        ("min_mailbox_password_length", json!(129)),
+    ] {
+        let mut payload = base.clone();
+        payload[field] = value;
+        let response = app
+            .send_csrf(Method::PUT, "/api/v1/admin/security", Some(payload))
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{field}: {:?}",
+            response.json
+        );
+    }
+    let saved = app
+        .send_csrf(Method::PUT, "/api/v1/admin/security", Some(base.clone()))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["admin_session_hours"], 2);
+    assert_eq!(saved.json["admin_idle_minutes"], 10);
+    assert_eq!(saved.json["admin_max_failed_attempts"], 2);
+    assert_eq!(saved.json["mailbox_session_hours"], 3);
+    assert_eq!(saved.json["mailbox_idle_minutes"], 15);
+    assert_eq!(saved.json["min_admin_password_length"], 16);
+    assert_eq!(saved.json["min_mailbox_password_length"], 14);
+
+    let short_admin = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Short Admin",
+                "email": "short@example.com",
+                "password": "12345678901234",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(short_admin.status, StatusCode::BAD_REQUEST);
+    let new_admin = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Long Admin",
+                "email": "long@example.com",
+                "password": "1234567890123456",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(
+        new_admin.status,
+        StatusCode::CREATED,
+        "{:?}",
+        new_admin.json
+    );
+
+    let domain = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(domain.status, StatusCode::CREATED);
+    let short_mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "1234567890123",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(short_mailbox.status, StatusCode::BAD_REQUEST);
+    let mailbox = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/mailboxes",
+            Some(json!({
+                "name": "alice",
+                "domain_id": "d1",
+                "password": "12345678901234",
+                "quota_mb": 512
+            })),
+        )
+        .await;
+    assert_eq!(mailbox.status, StatusCode::CREATED, "{:?}", mailbox.json);
+    let short_reset = app
+        .send_csrf(
+            Method::PATCH,
+            "/api/v1/admin/mailboxes/d1",
+            Some(json!({ "password": "1234567890123" })),
+        )
+        .await;
+    assert_eq!(short_reset.status, StatusCode::BAD_REQUEST);
+
+    // Two failed mailbox logins lock the account under the configured threshold.
+    for _ in 0..2 {
+        let failed = app
+            .send(
+                Method::POST,
+                "/api/v1/mail/auth/login",
+                Some(json!({
+                    "email": "alice@example.com",
+                    "password": "wrong password 123"
+                })),
+                &[],
+            )
+            .await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+    }
+    let locked = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/auth/login",
+            Some(json!({
+                "email": "alice@example.com",
+                "password": "12345678901234"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(locked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(locked.json["code"], "too_many_attempts");
+
+    let loaded = app
+        .send(Method::GET, "/api/v1/admin/security", None, &[])
+        .await;
+    assert_eq!(loaded.status, StatusCode::OK);
+    assert_eq!(loaded.json["min_mailbox_password_length"], 14);
+    assert_eq!(loaded.json["admin_max_failed_attempts"], 2);
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"security.updated"));
+    let _ = fake;
+
+    // A fresh admin login session gets the configured 2-hour absolute expiry.
+    let login = app
+        .send(
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({
+                "email": "admin@example.com",
+                "password": "correct horse battery staple"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.json);
+    let session_hours: f64 = sqlx::query_scalar(
+        "SELECT (julianday(expires_at) - julianday('now')) * 24.0
+         FROM admin_sessions ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        (1.8..=2.1).contains(&session_hours),
+        "expected ~2h session expiry, got {session_hours}h"
+    );
+
+    // Two failed admin logins lock the account under the configured threshold.
+    for _ in 0..2 {
+        let failed = app
+            .send(
+                Method::POST,
+                "/api/v1/auth/login",
+                Some(json!({
+                    "email": "admin@example.com",
+                    "password": "wrong password 123"
+                })),
+                &[],
+            )
+            .await;
+        assert_eq!(failed.status, StatusCode::UNAUTHORIZED);
+    }
+    let admin_locked = app
+        .send(
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({
+                "email": "admin@example.com",
+                "password": "correct horse battery staple"
+            })),
+            &[],
+        )
+        .await;
+    assert_eq!(admin_locked.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
