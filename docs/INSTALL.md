@@ -257,7 +257,7 @@ Before handing the server to users:
 5. Check SPF, DKIM, and DMARC results in the message headers.
 6. Verify the PTR record for IPv4 and IPv6.
 7. Confirm that only the intended ports are reachable from the public internet.
-8. Check RAM usage after 24 hours of idle operation and compare it with the published benchmark.
+8. Check RAM usage after 24 hours of operation and compare it with the published benchmark; investigate significant growth or OOM risk rather than targeting a fixed 500 MB/1 GB cap, and make sure all planned security and operational features remain enabled.
 
 ## 11. Troubleshooting
 

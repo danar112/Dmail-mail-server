@@ -10,7 +10,7 @@
 	<title>Dmail Mail Server</title>
 	<meta
 		name="description"
-		content="Dmail is a free, open-source, self-hosted mail server packaged as a simple, secure, low-memory web app."
+		content="Dmail is a free, open-source, self-hosted mail server packaged as a simple, secure, memory-optimized web app."
 	/>
 	<meta name="theme-color" content="#1d4ed8" />
 	<link rel="icon" type="image/svg+xml" href={dmailMark} />

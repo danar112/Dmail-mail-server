@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Revise the memory policy (PRD 1.2): RAM usage remains a continuously optimized and measured design goal, but there is no hard ≤500 MB idle or ≤1 GB under-load ceiling. Planned security, backup, notification, webmail, and operational features should remain enabled and safe on the target VPS; significant regressions or OOM risk are still investigated and reported. Update README, installation verification guidance, and landing-page wording accordingly.
+
 ## [0.4.0-alpha.1] - 2026-12-28
 
 ### Added

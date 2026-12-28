@@ -203,8 +203,8 @@
 
 					<dl class="mt-10 grid max-w-xl grid-cols-3 gap-5 border-t border-slate-200 pt-6 dark:border-slate-800">
 						<div>
-							<dt class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Target idle RAM</dt>
-							<dd class="mt-1 text-2xl font-bold tracking-tight">&le; 500 MB</dd>
+							<dt class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">RAM usage</dt>
+							<dd class="mt-1 text-2xl font-bold tracking-tight">Optimized</dd>
 						</div>
 						<div>
 							<dt class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">License</dt>

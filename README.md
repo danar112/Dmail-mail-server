@@ -5,7 +5,7 @@
 <h1 align="center">Dmail Mail Server</h1>
 
 <p align="center">
-  <strong>Free, open-source, self-hosted mail server — packaged as a simple, secure, low-memory web app.</strong>
+  <strong>Free, open-source, self-hosted mail server — packaged as a simple, secure, memory-optimized web app.</strong>
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@ Dmail is designed for anyone who wants to self-host email:
 - No telemetry, tracking, or advertising
 - No artificial limits on domains or mailboxes
 - Simple Docker installation, with CloudPanel and generic reverse-proxy guides
-- Low memory usage as a measured design goal
+- Memory usage that is continuously optimized and measured, without dropping planned safety or operational features to chase an arbitrary RAM cap
 - Standard, portable protocols: SMTP, IMAP, POP3, JMAP, CalDAV, and CardDAV
 
 Real capacity depends on the CPU, RAM, disk, and bandwidth of the server you run it on.
@@ -106,7 +106,7 @@ GitHub Releases ── HTTPS ──► dmail-updater (host) ──► Docker Eng
 - **No ClamAV, no separate SQL/Redis containers, and no extra Nginx container** are required by the default stack.
 - **`dmail-updater`** (planned) is a small host-side component that will handle verified updates. The web container never receives access to the Docker socket.
 - **Outbound delivery** is configured through Stalwart's MTA route/strategy API, and the web container still talks only to Stalwart's JMAP management API.
-- A long-term target is **≤500 MB RAM at idle** for the Dmail containers. Initial development measurements are about 175–239 MiB total; full VPS benchmarks will be published before `1.0.0`.
+- RAM usage is continuously optimized and measured rather than enforced as a hard ≤500 MB idle or ≤1 GB under-load ceiling: every planned security, backup, notification, and webmail feature should work safely on the target VPS. Initial development measurements are about 175–239 MiB total; full VPS benchmarks will be published before `1.0.0`.
 
 ## Getting started
 
@@ -198,7 +198,7 @@ Doctor uses the container's `/etc/resolv.conf` by default; set `DMAIL_MAIL_HOSTN
 
 Outbound relay settings, mail queue actions, and log viewing are available in the admin console. Outbound settings are superadmin-only; relay passwords are encrypted in Dmail's SQLite database, sent to Stalwart as the `dmail-relay` route, and never displayed again.
 
-Measured idle memory during Compose validation on the development host: about **130–157 MiB for Stalwart** and **44–82 MiB for Dmail** (~175–239 MiB total, depending on recent activity). This is an initial development measurement, not a VPS benchmark.
+Measured idle memory during Compose validation on the development host: about **130–157 MiB for Stalwart** and **44–82 MiB for Dmail** (~175–239 MiB total, depending on recent activity). This is an initial development measurement, not a VPS benchmark or a hard cap; future releases prioritize keeping memory use optimized while enabling all planned features safely.
 
 Planned requirements for production: Docker Engine 24+, Docker Compose v2+, a Linux server with a public IPv4/IPv6 address, inbound ports 25/465/587/143/993, outbound port 25 or an SMTP relay, a PTR record, and control of your domain's DNS.
 
