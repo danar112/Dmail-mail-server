@@ -33,7 +33,7 @@ _SEMVER_RE = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
-_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_COMMIT_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9._/:@-]+$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -62,7 +62,7 @@ def validate_inputs(args: argparse.Namespace) -> dict:
         raise ManifestError("pre-release versions cannot be marked auto-update-safe.")
     commit = args.commit.strip()
     if not _COMMIT_RE.match(commit):
-        raise ManifestError("commit must be a 40-character hex SHA.")
+        raise ManifestError("commit must be a 40- or 64-character hex SHA.")
     image = args.image.strip()
     if (
         not image

@@ -66,7 +66,7 @@ HTTP_TIMEOUT = 15.0
 RESULT_HISTORY_LIMIT = 100
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_COMMIT_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9._/:@-]+$")
 _SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"

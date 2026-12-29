@@ -1302,7 +1302,7 @@ fn valid_sha256_digest(value: &str) -> bool {
 }
 
 fn valid_commit(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_manifest_shape(manifest: &ReleaseManifest) -> Result<(), String> {
@@ -2732,7 +2732,9 @@ mod tests {
     fn validates_manifest_shape_and_compatibility() {
         let manifest = sample_manifest("0.4.0");
         assert!(validate_manifest_shape(&manifest).is_ok());
-        let pre = sample_manifest("0.4.0-alpha.12");
+        let mut pre = sample_manifest("0.4.0-alpha.12");
+        assert!(validate_manifest_shape(&pre).is_ok());
+        pre.commit = "a".repeat(64);
         assert!(validate_manifest_shape(&pre).is_ok());
         let current = Version::parse("0.4.0-alpha.9").unwrap();
         let candidate = Version::parse("0.4.0").unwrap();

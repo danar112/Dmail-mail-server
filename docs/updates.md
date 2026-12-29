@@ -156,8 +156,8 @@ Validation rules (enforced by both Dmail and `dmail-updater`):
 - Unknown fields are rejected (`schema_version` gates future changes).
 - `schema_version` must be `1`, `product` must be `dmail`, and `version`/`tag`
   must match the candidate release and each other.
-- `commit` is 40 hex characters; `image` is a valid image reference without
-  `@`; `image_digest` and `stalwart.digest` are `sha256:` plus 64 lowercase hex
+- `commit` is 40 or 64 hex characters (Git SHA-1 or SHA-256 object format);
+  `image` is a valid image reference without `@`; `image_digest` and `stalwart.digest` are `sha256:` plus 64 lowercase hex
   characters.
 - `min_updater_version` is valid SemVer and must be satisfied by the updater.
 - `compose_schema` must equal the Compose schema understood by Dmail (`1`).

@@ -115,7 +115,7 @@ class ReleaseManifestTests(unittest.TestCase):
                     "--tag",
                     "v0.4.0-alpha.12",
                     "--commit",
-                    "fedcba9876543210fedcba9876543210fedcba98",
+                    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
                     "--image-digest",
                     "sha256:" + "cd" * 32,
                     "--migration-reversible",
