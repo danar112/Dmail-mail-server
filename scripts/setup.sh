@@ -247,6 +247,9 @@ if ! grep -q '^DMAIL_PRIMARY_DOMAIN=' "$ENV_FILE"; then
 fi
 chmod 600 "$ENV_FILE"
 
+mkdir -p "$ROOT_DIR/run/dmail-updater"
+chmod 755 "$ROOT_DIR/run" "$ROOT_DIR/run/dmail-updater"
+
 info "Starting Stalwart"
 compose up -d stalwart
 stalwart_container="$(compose ps -q stalwart)"
@@ -382,8 +385,13 @@ else
   warn "Stalwart admin credential file not found; skipped listener and log viewer checks."
 fi
 
-info "Building and starting Dmail"
-compose up -d --build dmail
+if [[ -n "${DMAIL_IMAGE:-}" && "${DMAIL_IMAGE}" != "dmail-mail-server:local" ]]; then
+  info "Starting Dmail from pinned image $DMAIL_IMAGE"
+  compose up -d --no-build dmail
+else
+  info "Building and starting Dmail"
+  compose up -d --build dmail
+fi
 
 dmail_container="$(compose ps -q dmail)"
 dmail_health="unknown"

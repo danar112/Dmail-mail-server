@@ -1,0 +1,28 @@
+[Unit]
+Description=Dmail verified updater service
+Documentation=https://github.com/danar112/Dmail-mail-server/blob/main/docs/updates.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+User=dmail
+Group=dmail
+WorkingDirectory=/opt/dmail
+Environment=HOME=/home/dmail
+Environment=DMAIL_UPDATER_SOCKET=/opt/dmail/run/dmail-updater/updater.sock
+Environment=DMAIL_UPDATER_STATE_DIR=/var/lib/dmail-updater
+Environment=DMAIL_UPDATER_COMPOSE_FILE=/opt/dmail/compose.yaml
+Environment=DMAIL_UPDATER_ENV_FILE=/opt/dmail/.env
+Environment=DMAIL_UPDATER_PROJECT=dmail
+Environment=DMAIL_UPDATER_SOCKET_MODE=0660
+StateDirectory=dmail-updater
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env python3 /opt/dmail/scripts/dmail-updater.py
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

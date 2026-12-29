@@ -9,7 +9,7 @@ use dmail_server::{
     recovery::{
         RecoverableAdmin, disable_admin_totp, list_admins, reset_admin_password, unlock_admin,
     },
-    restore_sqlite_snapshot,
+    restore_sqlite_snapshot, snapshot_sqlite_database,
     stalwart::StalwartClient,
     updates::{UpdateCheckOutcome, cli_apply, cli_check, cli_status, render_status_text},
 };
@@ -24,6 +24,7 @@ Usage:
   dmail admin disable-2fa --email EMAIL
   dmail admin unlock --email EMAIL
   dmail backup restore-sqlite --from PATH [--database PATH] [--force]
+  dmail backup snapshot-sqlite --output PATH [--database PATH]
   dmail update status [--json]
   dmail update check [--json]
   dmail update apply [--json]
@@ -45,6 +46,8 @@ Commands:
                              database. Refuses to overwrite an existing database unless
                              --force is supplied. --database defaults to
                              DMAIL_DATABASE_PATH, or data/dmail.db.
+            snapshot-sqlite  Create a consistent VACUUM INTO snapshot of the Dmail
+                             database at --output (must not already exist; mode 0600).
   update    Stable release update checks and updater requests.
             status           Show update policy, cached release, updater status, and history.
             check            Check the official GitHub repository for a newer stable release.
@@ -319,18 +322,19 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if subcommand != "restore-sqlite" {
+    if !matches!(subcommand, "restore-sqlite" | "snapshot-sqlite") {
         eprintln!("Unknown backup subcommand `{subcommand}`.\n\n{USAGE}");
         return ExitCode::from(2);
     }
 
     let mut from: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
     let mut database: Option<PathBuf> = None;
     let mut force = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--from" => {
+            "--from" if subcommand == "restore-sqlite" => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("--from requires a path.\n\n{USAGE}");
@@ -341,6 +345,18 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 from = Some(PathBuf::from(value));
+            }
+            "--output" if subcommand == "snapshot-sqlite" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--output requires a path.\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                if output.is_some() {
+                    eprintln!("--output can only be provided once.");
+                    return ExitCode::from(2);
+                }
+                output = Some(PathBuf::from(value));
             }
             "--database" => {
                 index += 1;
@@ -354,7 +370,7 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
                 }
                 database = Some(PathBuf::from(value));
             }
-            "--force" => force = true,
+            "--force" if subcommand == "restore-sqlite" => force = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -366,15 +382,37 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
         }
         index += 1;
     }
-    let Some(from) = from else {
-        eprintln!("--from is required.\n\n{USAGE}");
-        return ExitCode::from(2);
-    };
     let database = database.unwrap_or_else(|| {
         std::env::var("DMAIL_DATABASE_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("data/dmail.db"))
     });
+
+    if subcommand == "snapshot-sqlite" {
+        let Some(output) = output else {
+            eprintln!("--output is required.\n\n{USAGE}");
+            return ExitCode::from(2);
+        };
+        return match snapshot_sqlite_database(&database, &output).await {
+            Ok(bytes) => {
+                println!(
+                    "Created Dmail SQLite snapshot {} from {} ({bytes} bytes).",
+                    output.display(),
+                    database.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let Some(from) = from else {
+        eprintln!("--from is required.\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
 
     match restore_sqlite_snapshot(&from, &database, force).await {
         Ok(bytes) => {

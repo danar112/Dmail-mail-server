@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.11] - 2026-12-29
+
+### Added
+
+- Add the host-side **`dmail-updater` service** (`scripts/dmail-updater.py`, protocol version 1, `0.4.0-alpha.11`):
+  - Narrow Unix-socket API (`DMAIL_UPDATER_SOCKET`, default `/run/dmail-updater/updater.sock`): `status` (service/protocol/version/busy/active_run), `apply` (validated request with `run_id`, version/tag/image/digest/commit/trigger), and `run_status` (pending/final result lookup). Single-flight lock allows one update at a time; state/results persist in `/var/lib/dmail-updater/state.json`; interrupted active runs become failed results on restart.
+  - Independent release verification: the updater refetches the official `danar112/Dmail-mail-server` release by tag from the configured GitHub API base (does not trust request URLs), requires non-draft/non-prerelease stable `vX.Y.Z` strictly newer than the health-reported running version and same major, downloads bounded manifest/checksum/signature assets, verifies SHA-256 and Ed25519 signatures using OpenSSL with the pinned key, and validates manifest schema/fields, image/digest/commit consistency, `min_updater_version`, Compose schema `1`, Stalwart `1.3.2`, `auto_update_safe`, and `migration_reversible`.
+  - Safe update execution: Dmail SQLite `VACUUM INTO` snapshot via new CLI `dmail backup snapshot-sqlite --output PATH [--database PATH]`, `.env` copy, Stalwart `config.json` copy under `/var/lib/dmail-updater/backups/` (dirs 0700, files 0600, retention default 10), pinned `image@sha256:...` pull, atomic `DMAIL_IMAGE` update in `.env` preserving mode/ownership, Dmail container recreate with `--no-build --no-deps --force-recreate`, and `/healthz` polling until the target version matches.
+  - Automatic rollback once on startup/healthcheck failure after `.env` change: restores previous `DMAIL_IMAGE` (or removes it), stops Dmail, restores the SQLite snapshot through the previous image (`dmail backup restore-sqlite --force`), recreates Dmail, and verifies previous-version health; records `success`, `failed`, or `rolled_back` with duration, rollback flags, and sanitized error. Backup methods include `VACUUM INTO` snapshot creation restricted to 0600 and refused on existing output.
+  - Dmail result synchronization: `updates` scheduler now calls `sync_pending_update_runs` on each 60 s tick/startup, queries updater `run_status` for pending runs, updates `update_runs` status/finished_at/duration/rollback/error, writes audit `update.completed`/`update.rolled_back`/`update.failed`, emits one `update.success`/`update.failed` notification per completed run (bypassing per-event cooldown), and hides a stored release once the running version catches up. Apply requests now insert the run row before sending and include `run_id`; failed sends mark the row `rejected` with error details.
+  - Compose support: `dmail` image follows `${DMAIL_IMAGE:-dmail-mail-server:local}`, `DMAIL_UPDATER_SOCKET=/run/dmail-updater/updater.sock`, and `./run/dmail-updater` is bind-mounted read-only at `/run/dmail-updater` (never the Docker socket). `scripts/setup.sh` creates `./run/dmail-updater` and starts a configured pinned `DMAIL_IMAGE` with `--no-build` instead of rebuilding; `.env.example` documents optional vars and `.gitignore` ignores `/run/`.
+  - Add `scripts/install-updater.sh` and `deploy/dmail-updater.service`: installer renders/installs a systemd unit with `StateDirectory=dmail-updater`, configurable project/env/user/socket/mode/UID/GID/unit dir, optional `--no-start`/`--no-enable`, and starts/enables it when installed in `/etc/systemd/system`.
+  - Add `update.success`/`update.failed` notification events/labels, update-run status labels (`rolled_back`, `rejected`, etc.), and UI handling for Dmail-run result updates.
+- Add 13 Python tests in `scripts/dmail_updater_test.py` covering SemVer/stable-tag rules, `.env` updates/permissions, manifest/request validation, OpenSSL Ed25519 verification, fake release-server verification/tamper rejection, fake Docker orchestration (backup, pinned pull, success, failed startup rollback, wrong-version healthcheck rollback, failed rollback reporting, pull failure safety), state recovery, and protocol/status responses; CI runs them with the existing Python tests.
+- Expand Rust integration tests with run-result sync (`update_runs` statuses/duration/rollback/error, audit `update.completed`/`update.rolled_back`, `update.success`/`update.failed` webhook payloads, `run_id` in apply payload, rejected-run history).
+- Publish the `0.4.0-alpha.11` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.11-local-rootless.md` + `.json`): idle **146.86 MiB** mean total (Stalwart 118.23 + Dmail 28.64), load **142.47 MiB** mean total (Stalwart 112.61 + Dmail 29.85, peak 150.13 MiB), 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated. Document Stalwart active file-cache variance (warm-cache observation ~161 MiB vs post-restart ~112–118 MiB; Dmail ~26–30 MiB) in `docs/benchmarks/README.md`.
+- Update `docs/updates.md` (host updater installation/security/rollback/result sync, protocol `run_id`/`run_status`, updater env vars), `README.md`, `docs/INSTALL.md` (updater installation, events, troubleshooting, verification), and the landing page; document that production CI signing key/pipeline and registry image publishing remain pending.
+- Validate live on rootless Docker 29.1.3 + Stalwart v1.3.2 + Dmail `0.4.0-alpha.11`: started the real host updater process and verified the Dmail container reaches its socket through the read-only `/run/dmail-updater` mount (compose mount inspection confirms no Docker socket), `dmail update status` inside the container reports updater available `0.4.0-alpha.11`, and `dmail backup snapshot-sqlite`/`restore-sqlite` inside the container create and restore a valid snapshot; rendered/verified the systemd unit with `scripts/install-updater.sh --unit-dir ...` and `systemd-analyze verify`; rebuilt and smoke-tested the Docker image (`/healthz` 200, `/api/v1/meta` version `0.4.0-alpha.11`, landing 200, unauthenticated updates API 401).
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.11`.
+
 ## [0.4.0-alpha.10] - 2026-12-28
 
 ### Added
@@ -395,7 +418,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.10...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.11...HEAD
+[0.4.0-alpha.11]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.11
 [0.4.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.10
 [0.4.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.9
 [0.4.0-alpha.8]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.8

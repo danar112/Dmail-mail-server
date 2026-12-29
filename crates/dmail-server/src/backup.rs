@@ -467,6 +467,52 @@ pub(crate) async fn run_backup_now(
     Ok((StatusCode::ACCEPTED, Json(item)))
 }
 
+/// Create a consistent SQLite snapshot of the Dmail database at `database` and
+/// write it to `output` using `VACUUM INTO`. The snapshot is restricted to mode
+/// 0600 and refused if `output` already exists.
+pub async fn snapshot_sqlite_database(database: &Path, output: &Path) -> Result<u64, String> {
+    let metadata = tokio::fs::metadata(database).await.map_err(|error| {
+        format!(
+            "Could not read Dmail database {}: {error}",
+            database.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Dmail database {} is not a file.",
+            database.display()
+        ));
+    }
+    if output.exists() {
+        return Err(format!(
+            "Snapshot output {} already exists.",
+            output.display()
+        ));
+    }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| format!("Could not create snapshot directory: {error}"))?;
+    }
+    let pool = crate::connect_database(database).await.map_err(|error| {
+        format!(
+            "Could not open Dmail database {}: {error}",
+            database.display()
+        )
+    })?;
+    let result = snapshot_database(&pool, output).await;
+    pool.close().await;
+    result?;
+    restrict_snapshot_permissions(output).await?;
+    let size = tokio::fs::metadata(output)
+        .await
+        .map_err(|error| format!("Could not read snapshot metadata: {error}"))?
+        .len();
+    Ok(size)
+}
+
 /// Validate and restore a Dmail SQLite snapshot into the configured database path.
 ///
 /// Dmail should be stopped before calling this so the old database has no active

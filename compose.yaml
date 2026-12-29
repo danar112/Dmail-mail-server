@@ -29,7 +29,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: dmail-mail-server:local
+    image: "${DMAIL_IMAGE:-dmail-mail-server:local}"
     init: true
     restart: unless-stopped
     depends_on:
@@ -49,11 +49,13 @@ services:
       DMAIL_DOCTOR_DNS_SERVER: "${DMAIL_DOCTOR_DNS_SERVER:-}"
       DMAIL_NOTIFICATION_SMTP_HOST: stalwart
       DMAIL_NOTIFICATION_SMTP_PORT: "25"
+      DMAIL_UPDATER_SOCKET: /run/dmail-updater/updater.sock
     ports:
       - "127.0.0.1:${DMAIL_HTTP_PORT:-8080}:8080"
     volumes:
       - dmail-data:/data
       - dmail-backups:/backups
+      - "${DMAIL_UPDATER_HOST_DIR:-./run/dmail-updater}:/run/dmail-updater:ro"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 30s

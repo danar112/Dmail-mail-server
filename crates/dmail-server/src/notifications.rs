@@ -41,6 +41,8 @@ pub(crate) const EVENT_QUEUE_HIGH: &str = "queue.high";
 pub(crate) const EVENT_SERVICE_DOWN: &str = "service.down";
 pub(crate) const EVENT_TEST: &str = "test";
 pub(crate) const EVENT_UPDATE_AVAILABLE: &str = "update.available";
+pub(crate) const EVENT_UPDATE_SUCCESS: &str = "update.success";
+pub(crate) const EVENT_UPDATE_FAILED: &str = "update.failed";
 
 const MAX_WEBHOOK_URL_LENGTH: usize = 2048;
 const MAX_EMAIL_LENGTH: usize = 254;
@@ -467,6 +469,67 @@ pub(crate) async fn notify_update_available(
             "release_url": release_url,
             "eligible": eligible,
             "reason": reason
+        }),
+    };
+    let results = process_event_impl(state, &event, false, false).await?;
+    Ok(!results.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn notify_update_result(
+    state: &AppState,
+    run_id: i64,
+    from_version: &str,
+    to_version: &str,
+    status: &str,
+    error: Option<&str>,
+    rollback_attempted: bool,
+    rollback_succeeded: Option<bool>,
+) -> Result<bool, ApiError> {
+    let success = status == "success";
+    let sanitized_error = error.map(|value| sanitize_text(value, 300));
+    let title = if success {
+        format!("Dmail updated to {to_version}")
+    } else if status == "rolled_back" {
+        format!("Dmail update to {to_version} was rolled back")
+    } else {
+        format!("Dmail update to {to_version} failed")
+    };
+    let message = if success {
+        format!("Dmail was updated from {from_version} to {to_version} (run #{run_id}).")
+    } else {
+        let rollback = match (rollback_attempted, rollback_succeeded) {
+            (true, Some(true)) => " Automatic rollback succeeded.",
+            (true, Some(false)) => " Automatic rollback also failed; manual recovery is required.",
+            (true, None) => " Automatic rollback was attempted.",
+            (false, _) => "",
+        };
+        match &sanitized_error {
+            Some(error) => format!(
+                "Updating Dmail from {from_version} to {to_version} (run #{run_id}) failed with status `{status}`: {error}.{rollback}"
+            ),
+            None => format!(
+                "Updating Dmail from {from_version} to {to_version} (run #{run_id}) failed with status `{status}`.{rollback}"
+            ),
+        }
+    };
+    let event = NotificationEvent {
+        kind: if success {
+            EVENT_UPDATE_SUCCESS
+        } else {
+            EVENT_UPDATE_FAILED
+        },
+        severity: if success { "info" } else { "critical" },
+        title,
+        message,
+        data: json!({
+            "run_id": run_id,
+            "from_version": from_version,
+            "to_version": to_version,
+            "status": status,
+            "rollback_attempted": rollback_attempted,
+            "rollback_succeeded": rollback_succeeded,
+            "error": sanitized_error
         }),
     };
     let results = process_event_impl(state, &event, false, false).await?;

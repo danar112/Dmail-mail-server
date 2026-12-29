@@ -88,7 +88,7 @@
 		{
 			title: 'Safe updates',
 			description:
-				'Stable GitHub release checks with Ed25519-signed manifest verification, update policy/history, and manual fallback until the host updater takes over.',
+				'Stable GitHub checks with Ed25519-signed manifests plus a host-side updater that backs up, pulls pinned digests, health-checks, and rolls back.',
 			icon: 'M21 12a9 9 0 0 1-15.5 6.3M3 12a9 9 0 0 1 15.5-6.3M18 3v6h-6M6 21v-6h6'
 		}
 	] as const;
@@ -337,8 +337,8 @@
 						with retention and restore CLI, configure email/webhook failure notifications, set
 						anti-abuse send/recipient/size limits, download redacted diagnostics, run the RAM benchmark harness with
 						per-container budgets and published reports, check stable GitHub releases with signed manifest verification
-						in the Update Center, and recover locked-out accounts with the local break-glass CLI. Host updater execution
-						and remaining hardening are next.
+						in the Update Center with the host-side dmail-updater service, and recover locked-out accounts with the local
+						break-glass CLI. Production release signing and remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

@@ -1319,6 +1319,8 @@
 			'queue.high': 'Mail queue buildup',
 			'service.down': 'Stalwart unreachable',
 			'update.available': 'Dmail update available',
+			'update.success': 'Dmail update installed',
+			'update.failed': 'Dmail update failed',
 			test: 'Test notification'
 		};
 		return labels[eventType] ?? eventType;
@@ -1888,6 +1890,25 @@
 			return `${Number.isInteger(megabytes) ? megabytes : megabytes.toFixed(1)} MB`;
 		}
 		return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+	}
+
+	function updateRunStatusLabel(status: string): string {
+		switch (status) {
+			case 'requested':
+				return 'requested';
+			case 'running':
+				return 'running';
+			case 'success':
+				return 'success';
+			case 'failed':
+				return 'failed';
+			case 'rolled_back':
+				return 'rolled back';
+			case 'rejected':
+				return 'rejected';
+			default:
+				return status;
+		}
 	}
 
 	function formatDate(value: string | null): string {
@@ -3338,7 +3359,7 @@
 															? 'rounded-full bg-red-100 px-2.5 py-0.5 font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'
 															: 'rounded-full bg-blue-100 px-2.5 py-0.5 font-semibold text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'}
 												>
-													{run.status}
+													{updateRunStatusLabel(run.status)}
 												</span>
 												<span class="font-medium text-slate-900 dark:text-slate-100">
 													#{run.id} {run.from_version} → {run.to_version}

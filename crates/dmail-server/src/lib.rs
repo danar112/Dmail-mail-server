@@ -43,7 +43,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-pub use backup::{restore_sqlite_snapshot, spawn_backup_scheduler};
+pub use backup::{restore_sqlite_snapshot, snapshot_sqlite_database, spawn_backup_scheduler};
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
 use doctor::DoctorSettings;

@@ -264,6 +264,16 @@ pub struct UpdateUpdaterStatus {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct UpdaterRunResult {
+    status: String,
+    finished_at: Option<String>,
+    duration_ms: Option<i64>,
+    rollback_attempted: bool,
+    rollback_succeeded: Option<bool>,
+    error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateManualInfo {
     pub required: bool,
@@ -808,6 +818,7 @@ pub async fn run_update_scheduler_tick(state: AppState) -> Result<(), ApiError> 
 }
 
 async fn scheduler_tick(state: &AppState) -> Result<(), ApiError> {
+    sync_pending_update_runs(state).await?;
     let policy = load_policy(&state.db).await?;
     if policy.enabled
         && update_check_due(&state.db, policy.check_interval_hours).await?
@@ -1780,7 +1791,12 @@ async fn load_dashboard(
     let updater = updater_status(settings).await;
     let manifest = load_manifest(&stored);
 
-    let mut latest = stored.latest_version.as_ref().map(|version| {
+    let current = current_version();
+    let mut latest = stored.latest_version.as_ref().and_then(|version| {
+        let parsed = Version::parse(version).ok()?;
+        if parsed <= current {
+            return None;
+        }
         let tag = stored
             .latest_tag
             .clone()
@@ -1790,7 +1806,7 @@ async fn load_dashboard(
             .clone()
             .unwrap_or_else(|| canonical_release_url(&tag));
         let reason = stored.latest_ineligibility_reason.clone();
-        UpdateReleaseInfo {
+        Some(UpdateReleaseInfo {
             version: version.clone(),
             tag,
             name: stored
@@ -1805,7 +1821,7 @@ async fn load_dashboard(
             ineligibility_reason: reason,
             install_ready: false,
             install_block_reason: None,
-        }
+        })
     });
 
     if let Some(release) = latest.as_mut() {
@@ -2264,9 +2280,27 @@ async fn request_apply_internal(
         }
     }
 
+    let mut transaction = db.begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO update_runs
+            (from_version, to_version, trigger, status, image_digest, manifest_json, signature_verified, created_by)
+         VALUES (?, ?, ?, 'requested', ?, ?, 1, ?)",
+    )
+    .bind(VERSION)
+    .bind(&version)
+    .bind(trigger)
+    .bind(&manifest.image_digest)
+    .bind(&manifest_json)
+    .bind(actor_id)
+    .execute(&mut *transaction)
+    .await?;
+    let run_id = inserted.last_insert_rowid();
+    transaction.commit().await?;
+
     let payload = json!({
         "command": "apply",
         "protocol": UPDATER_PROTOCOL_VERSION,
+        "run_id": run_id,
         "version": version,
         "tag": tag,
         "image": manifest.image,
@@ -2279,9 +2313,38 @@ async fn request_apply_internal(
         "requested_by": trigger
     });
     match send_updater_apply(settings, &payload).await {
-        Ok(()) => {}
-        Err(UpdaterApplyError::Unavailable) => {
+        Ok(()) => {
             let metadata = json!({
+                "run_id": run_id,
+                "version": version,
+                "tag": tag,
+                "image_digest": manifest.image_digest,
+                "trigger": trigger
+            })
+            .to_string();
+            write_audit(
+                db,
+                actor_type,
+                actor_id,
+                "update.apply_requested",
+                "updates",
+                &version,
+                "success",
+                Some(&metadata),
+            )
+            .await?;
+            tracing::info!(
+                run_id,
+                version = %version,
+                trigger,
+                "update request accepted by dmail-updater"
+            );
+            Ok(())
+        }
+        Err(UpdaterApplyError::Unavailable) => {
+            mark_run_rejected(db, run_id, "dmail-updater became unavailable").await?;
+            let metadata = json!({
+                "run_id": run_id,
                 "version": version,
                 "trigger": trigger,
                 "reason": "updater_unavailable"
@@ -2298,13 +2361,15 @@ async fn request_apply_internal(
                 Some(&metadata),
             )
             .await;
-            return Err(ApiError::service_unavailable(
+            Err(ApiError::service_unavailable(
                 "updater_unavailable",
                 "The host-side dmail-updater service is not available. Follow the manual update instructions.",
-            ));
+            ))
         }
         Err(UpdaterApplyError::Rejected(message)) => {
+            mark_run_rejected(db, run_id, &message).await?;
             let metadata = json!({
+                "run_id": run_id,
                 "version": version,
                 "trigger": trigger,
                 "reason": "updater_rejected",
@@ -2322,57 +2387,210 @@ async fn request_apply_internal(
                 Some(&metadata),
             )
             .await;
-            return Err(ApiError::new(
+            Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "updater_error",
                 format!("dmail-updater could not accept the update: {message}"),
-            ));
+            ))
         }
     }
+}
 
-    let mut transaction = db.begin().await?;
-    let inserted = sqlx::query(
-        "INSERT INTO update_runs
-            (from_version, to_version, trigger, status, image_digest, manifest_json, signature_verified, created_by)
-         VALUES (?, ?, ?, 'requested', ?, ?, 1, ?)",
+async fn mark_run_rejected(db: &SqlitePool, run_id: i64, message: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE update_runs
+         SET status = 'rejected',
+             finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             duration_ms = 0,
+             error = ?
+         WHERE id = ? AND status = 'requested'",
     )
-    .bind(VERSION)
-    .bind(&version)
-    .bind(trigger)
-    .bind(&manifest.image_digest)
-    .bind(&manifest_json)
-    .bind(actor_id)
-    .execute(&mut *transaction)
+    .bind(truncate_chars(message.trim(), 500))
+    .bind(run_id)
+    .execute(db)
     .await?;
-    let run_id = inserted.last_insert_rowid();
-    let metadata = json!({
-        "run_id": run_id,
-        "version": version,
-        "tag": tag,
-        "image_digest": manifest.image_digest,
-        "trigger": trigger
-    })
-    .to_string();
-    insert_audit(
-        &mut transaction,
-        AuditEntry {
-            actor_type,
-            actor_id,
-            action: "update.apply_requested",
-            target_type: "updates",
-            target_id: &version,
-            result: "success",
-            metadata: Some(&metadata),
-        },
+    Ok(())
+}
+
+async fn query_updater_run_status(
+    settings: &UpdateSettings,
+    run_id: i64,
+) -> Result<Option<UpdaterRunResult>, String> {
+    let stream = match timeout(
+        UPDATER_IO_TIMEOUT,
+        UnixStream::connect(&settings.updater_socket),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return Err("dmail-updater socket is not available.".to_owned()),
+        Err(_) => return Err("dmail-updater connection timed out.".to_owned()),
+    };
+    let payload = updater_command(
+        stream,
+        &json!({ "command": "run_status", "run_id": run_id }),
     )
     .await?;
-    transaction.commit().await?;
-    tracing::info!(
-        run_id,
-        version = %version,
-        trigger,
-        "update request accepted by dmail-updater"
-    );
+    if payload.get("ok").and_then(Value::as_bool) != Some(true) {
+        let message = payload
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("dmail-updater run status failed");
+        return Err(truncate_chars(message.trim(), 200));
+    }
+    if payload.get("found").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let run = payload
+        .get("run")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "dmail-updater returned no run result.".to_owned())?;
+    let status = run
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "dmail-updater run result has no status.".to_owned())?;
+    if !matches!(status.as_str(), "success" | "failed" | "rolled_back") {
+        return Err("dmail-updater returned an unsupported run status.".to_owned());
+    }
+    let result_run_id = run.get("run_id").and_then(Value::as_i64).unwrap_or(run_id);
+    if result_run_id != run_id {
+        return Err("dmail-updater returned a mismatched run result.".to_owned());
+    }
+    let finished_at = run
+        .get("finished_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .map(str::to_owned);
+    let duration_ms = run
+        .get("duration_ms")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0);
+    let rollback_attempted = run
+        .get("rollback_attempted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rollback_succeeded = run.get("rollback_succeeded").and_then(Value::as_bool);
+    let error = run
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_chars(value, 500));
+    Ok(Some(UpdaterRunResult {
+        status,
+        finished_at,
+        duration_ms,
+        rollback_attempted,
+        rollback_succeeded,
+        error,
+    }))
+}
+
+async fn sync_pending_update_runs(state: &AppState) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        "SELECT id, from_version, to_version
+         FROM update_runs
+         WHERE status IN ('requested', 'running')
+         ORDER BY id
+         LIMIT 20",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let status = updater_status(&state.update_settings).await;
+    if !status.available {
+        return Ok(());
+    }
+    for row in rows {
+        let run_id: i64 = row.try_get("id")?;
+        let from_version: String = row.try_get("from_version")?;
+        let to_version: String = row.try_get("to_version")?;
+        let result = match query_updater_run_status(&state.update_settings, run_id).await {
+            Ok(Some(result)) => result,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::debug!(run_id, %error, "could not query updater run status");
+                continue;
+            }
+        };
+        let updated = sqlx::query(
+            "UPDATE update_runs
+             SET status = ?,
+                 finished_at = COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                 duration_ms = ?,
+                 rollback_attempted = ?,
+                 rollback_succeeded = ?,
+                 error = ?
+             WHERE id = ? AND status IN ('requested', 'running')",
+        )
+        .bind(&result.status)
+        .bind(&result.finished_at)
+        .bind(result.duration_ms)
+        .bind(i64::from(result.rollback_attempted))
+        .bind(result.rollback_succeeded.map(i64::from))
+        .bind(&result.error)
+        .bind(run_id)
+        .execute(&state.db)
+        .await?;
+        if updated.rows_affected() == 0 {
+            continue;
+        }
+        let action = match result.status.as_str() {
+            "success" => "update.completed",
+            "rolled_back" => "update.rolled_back",
+            _ => "update.failed",
+        };
+        let metadata = json!({
+            "run_id": run_id,
+            "from_version": from_version,
+            "to_version": to_version,
+            "status": result.status,
+            "duration_ms": result.duration_ms,
+            "rollback_attempted": result.rollback_attempted,
+            "rollback_succeeded": result.rollback_succeeded,
+            "error": result.error
+        })
+        .to_string();
+        write_audit(
+            &state.db,
+            "system",
+            None,
+            action,
+            "updates",
+            &to_version,
+            &result.status,
+            Some(&metadata),
+        )
+        .await?;
+        if let Err(error) = notifications::notify_update_result(
+            state,
+            run_id,
+            &from_version,
+            &to_version,
+            &result.status,
+            result.error.as_deref(),
+            result.rollback_attempted,
+            result.rollback_succeeded,
+        )
+        .await
+        {
+            tracing::warn!(
+                ?error,
+                run_id,
+                "could not dispatch update result notification"
+            );
+        }
+        tracing::info!(
+            run_id,
+            status = %result.status,
+            to_version = %to_version,
+            "update run result synchronized"
+        );
+    }
     Ok(())
 }
 

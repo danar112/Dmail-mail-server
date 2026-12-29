@@ -9349,7 +9349,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.10");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.11");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -9648,6 +9648,7 @@ struct FakeUpdater {
     path: PathBuf,
     requests: Arc<Mutex<Vec<Value>>>,
     accept: Arc<std::sync::atomic::AtomicBool>,
+    results: Arc<Mutex<HashMap<i64, Value>>>,
 }
 
 impl FakeUpdater {
@@ -9667,6 +9668,13 @@ impl FakeUpdater {
             .expect("fake updater requests lock")
             .clone()
     }
+
+    fn set_run_result(&self, run_id: i64, result: Value) {
+        self.results
+            .lock()
+            .expect("fake updater results lock")
+            .insert(run_id, result);
+    }
 }
 
 impl Drop for FakeUpdater {
@@ -9681,9 +9689,11 @@ async fn spawn_fake_updater(version: &str, accept: bool) -> FakeUpdater {
     let path = dir.join("updater.sock");
     let listener = tokio::net::UnixListener::bind(&path).expect("fake updater socket should bind");
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let results = Arc::new(Mutex::new(HashMap::new()));
     let version = Arc::new(Mutex::new(version.to_owned()));
     let accept = Arc::new(std::sync::atomic::AtomicBool::new(accept));
     let requests_task = requests.clone();
+    let results_task = results.clone();
     let version_task = version.clone();
     let accept_task = accept.clone();
     tokio::spawn(async move {
@@ -9692,6 +9702,7 @@ async fn spawn_fake_updater(version: &str, accept: bool) -> FakeUpdater {
                 break;
             };
             let requests = requests_task.clone();
+            let results = results_task.clone();
             let version = version_task.clone();
             let accept = accept_task.clone();
             tokio::spawn(async move {
@@ -9725,6 +9736,19 @@ async fn spawn_fake_updater(version: &str, accept: bool) -> FakeUpdater {
                             })
                         }
                     }
+                    Some("run_status") => {
+                        let run_id = request.get("run_id").and_then(Value::as_i64).unwrap_or(0);
+                        let stored = results
+                            .lock()
+                            .expect("fake updater results lock")
+                            .get(&run_id)
+                            .cloned();
+                        json!({
+                            "ok": true,
+                            "found": stored.is_some(),
+                            "run": stored.unwrap_or(Value::Null)
+                        })
+                    }
                     _ => json!({ "ok": false, "message": "unknown command" }),
                 };
                 let mut bytes = serde_json::to_vec(&response).expect("response should serialize");
@@ -9739,6 +9763,7 @@ async fn spawn_fake_updater(version: &str, accept: bool) -> FakeUpdater {
         path,
         requests,
         accept,
+        results,
     }
 }
 
@@ -9800,7 +9825,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.10");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.11");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -10353,7 +10378,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.10");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.11");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");
@@ -10362,10 +10387,12 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
         runs[0]["image_digest"],
         format!("sha256:{}", "ab".repeat(32))
     );
+    let first_run_id = runs[0]["id"].as_i64().expect("run id");
     let apply_requests = updater.apply_requests();
     assert_eq!(apply_requests.len(), 1);
     let payload = &apply_requests[0];
     assert_eq!(payload["command"], "apply");
+    assert_eq!(payload["run_id"], first_run_id);
     assert_eq!(payload["version"], "0.4.0");
     assert_eq!(payload["tag"], "v0.4.0");
     assert_eq!(payload["image"], "ghcr.io/danar112/dmail-mail-server");
@@ -10481,7 +10508,16 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     let after_reject = app
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
-    assert_eq!(after_reject.json["runs"].as_array().map(Vec::len), Some(1));
+    let rejected_runs = after_reject.json["runs"].as_array().expect("runs array");
+    assert_eq!(rejected_runs.len(), 2);
+    assert_eq!(rejected_runs[0]["to_version"], "0.4.2");
+    assert_eq!(rejected_runs[0]["status"], "rejected");
+    assert!(
+        rejected_runs[0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("simulated updater rejection")
+    );
 }
 
 #[tokio::test]
@@ -10564,6 +10600,177 @@ async fn update_scheduler_respects_interval_disable_and_backoff() {
         .await
         .expect("backoff scheduler tick should succeed");
     assert_eq!(fake_github.request_count(), requests_after_check + 1);
+}
+
+#[tokio::test]
+async fn update_run_result_syncs_status_audit_and_notifications() {
+    let (github_base, fake_github) = spawn_fake_github().await;
+    let key_pair = test_update_keypair();
+    let updater = spawn_fake_updater("0.4.0-alpha.11", true).await;
+    let (webhook_url, fake_webhook) = spawn_fake_webhook().await;
+    let settings = update_settings_for(&github_base, &key_pair, updater.path.clone());
+    let manifest = test_manifest("0.4.0", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest,
+        "rollback test",
+        false,
+        false,
+    );
+    let mut app = TestApp::with_updates(settings).await;
+    authenticate_update_admin(&mut app).await;
+
+    let notifications = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/notifications",
+            Some(json!({
+                "enabled": true,
+                "email_enabled": false,
+                "webhook_enabled": true,
+                "webhook_url": webhook_url,
+                "disk_low_percent": 10,
+                "certificate_expiry_days": 14,
+                "queue_high_threshold": 100,
+                "cooldown_minutes": 60
+            })),
+        )
+        .await;
+    assert_eq!(
+        notifications.status,
+        StatusCode::OK,
+        "{:?}",
+        notifications.json
+    );
+
+    let checked = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked.status, StatusCode::OK, "{:?}", checked.json);
+    let _ = wait_for_webhook_version(&fake_webhook, "0.4.0").await;
+    let applied = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
+    let first_run_id = applied.json["runs"][0]["id"]
+        .as_i64()
+        .expect("first run id");
+    updater.set_run_result(
+        first_run_id,
+        json!({
+            "run_id": first_run_id,
+            "status": "rolled_back",
+            "finished_at": "2026-12-29T01:00:00Z",
+            "duration_ms": 2500,
+            "rollback_attempted": true,
+            "rollback_succeeded": true,
+            "error": "healthcheck failed after upgrade"
+        }),
+    );
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("result sync tick should succeed");
+    let after_rollback = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    assert_eq!(after_rollback.status, StatusCode::OK);
+    let run = &after_rollback.json["runs"][0];
+    assert_eq!(run["id"], first_run_id);
+    assert_eq!(run["status"], "rolled_back");
+    assert_eq!(run["finished_at"], "2026-12-29T01:00:00Z");
+    assert_eq!(run["duration_ms"], 2500);
+    assert_eq!(run["rollback_attempted"], true);
+    assert_eq!(run["rollback_succeeded"], true);
+    assert_eq!(run["error"], "healthcheck failed after upgrade");
+    let failed_payload = wait_for_webhook_event(&fake_webhook, "update.failed").await;
+    assert_eq!(failed_payload["data"]["status"], "rolled_back");
+    assert_eq!(failed_payload["data"]["rollback_attempted"], true);
+    assert_eq!(failed_payload["data"]["rollback_succeeded"], true);
+    assert_eq!(failed_payload["data"]["to_version"], "0.4.0");
+    assert!(
+        failed_payload["title"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rolled back")
+    );
+    assert!(
+        failed_payload["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Automatic rollback succeeded")
+    );
+
+    let manifest_two = test_manifest("0.4.1", "0.4.0-alpha.9", true, true);
+    publish_fake_release(
+        &fake_github,
+        &key_pair,
+        &manifest_two,
+        "success test",
+        false,
+        false,
+    );
+    let checked_two = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/check", None)
+        .await;
+    assert_eq!(checked_two.status, StatusCode::OK, "{:?}", checked_two.json);
+    assert_eq!(checked_two.json["latest"]["version"], "0.4.1");
+    let applied_two = app
+        .send_csrf(Method::POST, "/api/v1/admin/updates/apply", None)
+        .await;
+    assert_eq!(applied_two.status, StatusCode::OK, "{:?}", applied_two.json);
+    let second_run_id = applied_two.json["runs"][0]["id"]
+        .as_i64()
+        .expect("second run id");
+    updater.set_run_result(
+        second_run_id,
+        json!({
+            "run_id": second_run_id,
+            "status": "success",
+            "finished_at": "2026-12-29T01:05:00Z",
+            "duration_ms": 1500,
+            "rollback_attempted": false,
+            "rollback_succeeded": null,
+            "error": null
+        }),
+    );
+    dmail_server::run_update_scheduler_tick(app.state.clone())
+        .await
+        .expect("success sync tick should succeed");
+    let after_success = app
+        .send(Method::GET, "/api/v1/admin/updates", None, &[])
+        .await;
+    let run = &after_success.json["runs"][0];
+    assert_eq!(run["id"], second_run_id);
+    assert_eq!(run["to_version"], "0.4.1");
+    assert_eq!(run["status"], "success");
+    assert_eq!(run["duration_ms"], 1500);
+    assert_eq!(run["rollback_attempted"], false);
+    assert_eq!(run["rollback_succeeded"], Value::Null);
+    assert_eq!(run["error"], Value::Null);
+    let success_payload = wait_for_webhook_event(&fake_webhook, "update.success").await;
+    assert_eq!(success_payload["data"]["to_version"], "0.4.1");
+    assert_eq!(success_payload["data"]["status"], "success");
+
+    let audit = app
+        .send(Method::GET, "/api/v1/admin/audit-logs?limit=100", None, &[])
+        .await;
+    let actions: Vec<&str> = audit.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"update.rolled_back"));
+    assert!(actions.contains(&"update.completed"));
+    let listed = updater.all_requests();
+    assert!(
+        listed
+            .iter()
+            .filter(|request| request["command"] == "run_status")
+            .count()
+            >= 2
+    );
 }
 
 #[tokio::test]

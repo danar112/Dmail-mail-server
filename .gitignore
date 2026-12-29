@@ -10,6 +10,7 @@ node_modules/
 
 # Local runtime data, environment, and secrets
 /data/
+/run/
 .env
 .env.*
 !.env.example
