@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.12`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.13`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -162,7 +162,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.12` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.13` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -393,7 +393,7 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> `0.4.0-alpha.12` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
+> `0.4.0-alpha.13` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
 
 ### Update Center
 
@@ -466,7 +466,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.12-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.13-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 

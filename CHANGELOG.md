@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.13] - 2026-12-29
+
+### Added
+
+- Complete the OPS-12 public repository trust and supply-chain package:
+  - Add `docs/architecture.md` describing components, data flows, storage, network exposure, background tasks, release pipeline, and testing map.
+  - Add `docs/adr/README.md` and five decision records: Stalwart unmodified via JMAP, Rust/Axum + SQLite + SvelteKit, host-side updater with signed releases, soft RAM policy/benchmark harness, and backup/secret-encryption/restore design.
+  - Add `docs/threat-model.md` with assets, actors, trust boundaries, threats T1–T17 and mitigations, residual risks, release-pipeline notes, scope exclusions, and review triggers.
+  - Add `docs/repository-security.md` documenting GitHub secret scanning/push protection, CodeQL, Dependabot, branch protection/required checks, release verification, local security commands, and vulnerability reporting.
+  - Generate and commit `NOTICE` listing third-party software from Cargo metadata (276 packages) and `apps/web/package-lock.json` (138 packages), including Stalwart Community Edition's AGPL-3.0 notice and container base-image notes; add `scripts/generate_notice.py` with deterministic `--check` mode.
+- Add `.github/workflows/codeql.yml` running CodeQL analysis for Rust, JavaScript/TypeScript, and Python (`build-mode: none`) on pushes to `main`, pull requests, and a weekly schedule with least-privilege permissions.
+- Add `.github/workflows/security.yml` running a dependency-free committed-secret scanner (`scripts/secret_scan.py`) on pushes, pull requests, and a weekly schedule. It detects common provider tokens, private-key blocks, and forbidden key/database/`.env` paths, supports an inline `secret-scan: allow` marker for synthetic fixtures, and reports findings without printing secret values.
+- Add Dependabot Docker ecosystem monitoring alongside existing Cargo, npm, and GitHub Actions updates. Enable Dependabot security updates, confirm GitHub secret scanning + push protection remain enabled (GitHub reports non-provider patterns/validity checks disabled for this public repository, covered in part by the local scanner), and configure documented `main` branch protection requiring CI/CodeQL/secret-scan checks while keeping an owner bypass for direct release pushes.
+- Add Python tests for the secret scanner (6), NOTICE generator (4), and repository trust invariants/markdown links/workflow coverage (6); total Python tests now 44.
+- Update `README.md`, `SECURITY.md`, and `CONTRIBUTING.md` with links to the architecture, ADRs, threat model, repository security, NOTICE, local security checks, and current development commands (including web/Python tests and NOTICE regeneration).
+- Publish the `0.4.0-alpha.13` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.13-local-rootless.md` + `.json`): idle **148.13 MiB** mean total (Stalwart 121.73 + Dmail 26.41), load **144.33 MiB** mean total (Stalwart 115.34 + Dmail 28.99), peak 149.98 MiB, 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.13`.
+
 ## [0.4.0-alpha.12] - 2026-12-29
 
 ### Added

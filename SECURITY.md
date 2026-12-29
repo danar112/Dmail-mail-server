@@ -2,6 +2,16 @@
 
 Dmail is a self-hosted mail server and handles credentials, email content, and infrastructure access. We take security reports seriously and appreciate responsible disclosure.
 
+## Security architecture and repository controls
+
+- [`docs/threat-model.md`](docs/threat-model.md) describes assets, trust
+  boundaries, threats, mitigations, and residual risks.
+- [`docs/architecture.md`](docs/architecture.md) and [`docs/adr/`](docs/adr/README.md)
+  document the system design and key security decisions.
+- [`docs/repository-security.md`](docs/repository-security.md) records GitHub
+  secret scanning/push protection, CodeQL, Dependabot, branch protection,
+  release signing, SBOM/provenance, and local security checks.
+
 ## Supported versions
 
 Dmail is currently **pre-alpha** and has no supported production release. Once `1.0.0` is released, the latest stable minor release will receive security fixes; older minors receive fixes only when the issue is practical to backport, at the maintainer's discretion.

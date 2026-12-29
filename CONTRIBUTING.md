@@ -17,19 +17,35 @@ Thank you for your interest in Dmail. The project is built in small, reviewed st
 
 ## Development setup
 
+Read [`docs/architecture.md`](docs/architecture.md),
+[`docs/threat-model.md`](docs/threat-model.md), and
+[`docs/repository-security.md`](docs/repository-security.md) before changing
+authentication, update, backup, networking, or release code.
+
 Current prerequisites:
 
 - Git
 - Rust stable toolchain with `rustfmt` and `clippy`
 - Docker Engine 24+ and Docker Compose v2 (for container and integration work)
-- Node.js 22+ and npm (for the SvelteKit frontend as it lands)
+- Node.js 22+ and npm for the SvelteKit frontend
+- Python 3.11+ for the standard-library scripts and tests
 
-Build and test the current Rust workspace:
+Build and test the workspace:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo test --workspace --all-targets --locked
+
+cd apps/web
+npm ci
+npm run check
+npm run build
+cd ../..
+
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p '*_test.py' -v
+python3 scripts/secret_scan.py
+python3 scripts/generate_notice.py --check
 ```
 
 The HTTP server can be started locally:
@@ -39,7 +55,11 @@ cargo run -p dmail-server
 # GET http://127.0.0.1:8080/healthz
 ```
 
-Never commit real credentials, private keys, `.env` files, database files, or mail data. Use the examples or test fixtures instead.
+When dependencies change, regenerate the third-party notice with
+`python3 scripts/generate_notice.py` and commit the updated `NOTICE`. Use the
+inline `secret-scan: allow` marker only for clearly synthetic test fixtures.
+Never commit real credentials, private keys, `.env` files, database files, or
+mail data. Use the examples or test fixtures instead.
 
 ## Pull request process
 
@@ -56,7 +76,7 @@ Pull requests are not merged until CI passes and a maintainer has reviewed them.
 ## Coding and writing conventions
 
 - **Rust:** format with `rustfmt`, pass `clippy -D warnings`, prefer small modules and explicit error handling. Unsafe code is forbidden in the workspace.
-- **Frontend (planned):** TypeScript, SvelteKit, Tailwind CSS, and SVG icons only. Do not add icon fonts or raster icons.
+- **Frontend:** TypeScript, SvelteKit, Tailwind CSS, and SVG icons only. Do not add icon fonts or raster icons.
 - **Shell:** portable Bash, `set -euo pipefail`, shellcheck-clean where practical. Destructive operations must require explicit confirmation.
 - **Commits:** use clear imperative messages. Conventional Commits prefixes such as `feat:`, `fix:`, `docs:`, `ci:`, and `chore:` are appreciated but not mandatory.
 - **Documentation and changelog:** English. UI strings support Indonesian and English. Write commands so they can be copied and pasted; use generic placeholders such as `mail.example.com`.

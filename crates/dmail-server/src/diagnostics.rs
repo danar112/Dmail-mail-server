@@ -990,7 +990,7 @@ mod tests {
 
     #[test]
     fn redacts_private_key_blocks() {
-        let input = "before\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\nafter\n";
+        let input = "before\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----\nafter\n"; // synthetic redaction fixture; secret-scan: allow
         let redacted = redact_text(input);
         assert!(redacted.contains("[REDACTED PRIVATE KEY]"));
         assert!(!redacted.contains("MIIEvQIBADANBg"));
