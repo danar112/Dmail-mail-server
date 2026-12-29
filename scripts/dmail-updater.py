@@ -43,12 +43,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-UPDATER_VERSION = "0.4.0-alpha.11"
+UPDATER_VERSION = "0.4.0-alpha.12"
 UPDATER_PROTOCOL_VERSION = 1
 OFFICIAL_REPOSITORY = "danar112/Dmail-mail-server"
 DEFAULT_GITHUB_API_BASE = "https://api.github.com"
 DEFAULT_PUBLIC_KEY_HEX = (
-    "05b2b32a4ad2848bce1f011dc4e7ed911adf5e60caac4490b0b1087ad450ee1e"
+    "aacef9351e16cb937435fb0789908013960ce4b740fca2afdab3182ba900dd64"
 )
 SUPPORTED_STALWART_VERSION = "1.3.2"
 COMPOSE_SCHEMA_VERSION = 1
@@ -347,10 +347,8 @@ def validate_manifest_shape(manifest: dict[str, Any]) -> None:
         raise UpdaterError("Release manifest is not for Dmail.")
     if not isinstance(manifest["version"], str) or not isinstance(manifest["tag"], str):
         raise UpdaterError("Release manifest version/tag is invalid.")
-    version = parse_semver_required(manifest["version"])
-    if parse_stable_tag(manifest["tag"]) != version:
-        raise UpdaterError("Release manifest version and tag do not match.")
-    if manifest["tag"] != f"v{version}":
+    parse_semver_required(manifest["version"])
+    if manifest["tag"] != f"v{manifest['version']}":
         raise UpdaterError("Release manifest version and tag do not match.")
     if not isinstance(manifest["commit"], str) or not _COMMIT_RE.match(manifest["commit"]):
         raise UpdaterError("Release manifest has an invalid commit SHA.")

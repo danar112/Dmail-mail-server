@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.12] - 2026-12-29
+
+### Added
+
+- Add the signed release publishing pipeline and production release key:
+  - `.github/workflows/release.yml` runs on GitHub Release publication; checks out the tag, validates `vMAJOR.MINOR.PATCH[-prerelease]`, `Cargo.toml` version, and matching `CHANGELOG.md` entry, then builds `linux/amd64` + `linux/arm64` with Buildx and pushes to `ghcr.io/danar112/dmail-mail-server` using the repository `GITHUB_TOKEN` (`contents: write`, `packages: write`, `id-token: write`). Pre-release tags publish only the exact version tag; stable tags also publish `<major>.<minor>` and `latest`.
+  - Buildx publishes OCI SBOM and provenance attestations (`sbom: true`, `provenance: mode=max`), OCI labels for source/version/revision, and passes the release commit as `DMAIL_BUILD_COMMIT`; `Dockerfile` now propagates that build argument into `/api/v1/meta` commit metadata.
+  - Production Ed25519 keypair generated for release signing: private key stored only in the GitHub Actions repository secret `DMAIL_RELEASE_SIGNING_KEY` (sealed via the Actions secrets API; never committed/logged), public key `aacef9351e16cb937435fb0789908013960ce4b740fca2afdab3182ba900dd64` pinned in both Dmail (`updates.rs`) and `scripts/dmail-updater.py`.
+  - New `scripts/release_manifest.py` generates `release.json` (schema 1 product/stalwart/compose/version/tag/commit/image/digest/min_updater/flag fields), `release.json.sha256`, and base64 Ed25519 `release.json.sig` via OpenSSL from a temporary key file; stable releases set `auto_update_safe=true` and pre-release tags set `false`, with `migration_reversible=true` and Stalwart 1.3.2 pinned image/digest. Workflow uploads the three assets to the GitHub Release via `gh release upload --clobber` from the temporary secret file removed by trap.
+  - Allow release manifest schema validation (Rust + Python updater) to accept valid prerelease version/tag pairs for pre-release manifest assets while candidate selection/update eligibility still requires stable `vX.Y.Z` releases; updater still rejects non-stable/downgrade targets.
+  - Document the release pipeline, pinned production key, GitHub Actions secret, GHCR tags, SBOM/provenance attestations, and asset upload flow in `docs/updates.md`; update README/INSTALL/landing/changelog current release and pending items.
+- Add `scripts/release_manifest_test.py` (3 tests) covering signed stable manifest assets with OpenSSL/updater verification, prerelease manual-only manifest shape, and rejection of prerelease auto-update/bad inputs; total Python tests now 28 including updater/benchmark suites.
+- Publish the `0.4.0-alpha.12` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.12-local-rootless.md` + `.json`): idle **151.82 MiB** mean total (Stalwart 125.27 + Dmail 26.54), load **149.50 MiB** mean total (Stalwart 120.54 + Dmail 28.96), peak 153.26 MiB, 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+- Update `README.md`, `docs/INSTALL.md`, and docs for the production release pipeline and pinned key.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.12`.
+
 ## [0.4.0-alpha.11] - 2026-12-29
 
 ### Added
@@ -418,7 +437,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Rename the project from Buffalo Mail Server to Dmail during pre-alpha.
 - Move the public repository to `danar112/Dmail-mail-server`.
 
-[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.11...HEAD
+[Unreleased]: https://github.com/danar112/Dmail-mail-server/compare/v0.4.0-alpha.12...HEAD
+[0.4.0-alpha.12]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.12
 [0.4.0-alpha.11]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.11
 [0.4.0-alpha.10]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.10
 [0.4.0-alpha.9]: https://github.com/danar112/Dmail-mail-server/releases/tag/v0.4.0-alpha.9

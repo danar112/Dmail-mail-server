@@ -52,10 +52,11 @@ pub const UPDATER_PROTOCOL_VERSION: u32 = 1;
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_UPDATER_SOCKET: &str = "/run/dmail-updater/updater.sock";
-// Pre-release placeholder pin. Replace with the production release-signing
-// public key before stable releases are published.
+// Production release-signing public key (private key is stored only in the
+// GitHub Actions secret DMAIL_RELEASE_SIGNING_KEY and used by the release
+// workflow to sign release.json assets).
 const DEFAULT_UPDATE_PUBLIC_KEY_HEX: &str =
-    "05b2b32a4ad2848bce1f011dc4e7ed911adf5e60caac4490b0b1087ad450ee1e";
+    "aacef9351e16cb937435fb0789908013960ce4b740fca2afdab3182ba900dd64";
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 const ASSET_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1314,7 +1315,7 @@ fn validate_manifest_shape(manifest: &ReleaseManifest) -> Result<(), String> {
     if manifest.product != "dmail" {
         return Err("Release manifest is not for Dmail.".to_owned());
     }
-    if manifest.version.chars().count() > 32 || parse_stable_tag(&manifest.tag).is_none() {
+    if manifest.version.chars().count() > 32 || Version::parse(&manifest.version).is_err() {
         return Err("Release manifest has an invalid version or tag.".to_owned());
     }
     if manifest.tag != format!("v{}", manifest.version) {
@@ -2731,6 +2732,8 @@ mod tests {
     fn validates_manifest_shape_and_compatibility() {
         let manifest = sample_manifest("0.4.0");
         assert!(validate_manifest_shape(&manifest).is_ok());
+        let pre = sample_manifest("0.4.0-alpha.12");
+        assert!(validate_manifest_shape(&pre).is_ok());
         let current = Version::parse("0.4.0-alpha.9").unwrap();
         let candidate = Version::parse("0.4.0").unwrap();
         assert!(assess_manifest_compatibility(&manifest, &candidate, &current).is_ok());

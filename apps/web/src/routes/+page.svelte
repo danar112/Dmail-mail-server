@@ -338,7 +338,7 @@
 						anti-abuse send/recipient/size limits, download redacted diagnostics, run the RAM benchmark harness with
 						per-container budgets and published reports, check stable GitHub releases with signed manifest verification
 						in the Update Center with the host-side dmail-updater service, and recover locked-out accounts with the local
-						break-glass CLI. Production release signing and remaining hardening are next.
+						break-glass CLI. Stable release validation and remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

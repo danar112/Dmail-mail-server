@@ -14,6 +14,7 @@ surprises, not runtime limits enforced by the product.
 
 | Release | Environment | Report | Result |
 |---|---|---|---|
+| `0.4.0-alpha.12` | Local rootless Docker 29.1.3, Linux Mint 27, x86_64, 12 CPUs, 15.4 GiB host RAM | [Markdown](0.4.0-alpha.12-local-rootless.md) · [JSON](0.4.0-alpha.12-local-rootless.json) | Idle **151.82 MiB** mean total (Stalwart 125.27 + Dmail 26.54); load **149.50 MiB** mean total (Stalwart 120.54 + Dmail 28.96), peak 153.26 MiB; 120 requests / 0 errors; all budgets and baseline checks passed |
 | `0.4.0-alpha.11` | Local rootless Docker 29.1.3, Linux Mint 27, x86_64, 12 CPUs, 15.4 GiB host RAM | [Markdown](0.4.0-alpha.11-local-rootless.md) · [JSON](0.4.0-alpha.11-local-rootless.json) | Idle **146.86 MiB** mean total (Stalwart 118.23 + Dmail 28.64); load **142.47 MiB** mean total (Stalwart 112.61 + Dmail 29.85), peak 150.13 MiB; 120 requests / 0 errors; all budgets and baseline checks passed |
 | `0.4.0-alpha.10` | Local rootless Docker 29.1.3, Linux Mint 27, x86_64, 12 CPUs, 15.4 GiB host RAM | [Markdown](0.4.0-alpha.10-local-rootless.md) · [JSON](0.4.0-alpha.10-local-rootless.json) | Idle **138.35 MiB** mean total (Stalwart 112.00 + Dmail 26.35); load **141.35 MiB** mean total (Stalwart 112.12 + Dmail 29.22), peak 142.33 MiB; 120 requests / 0 errors; all budgets and baseline checks passed (~25–30% lower total than the alpha.9 baseline on a fresh stack) |
 | `0.4.0-alpha.9` | Local rootless Docker 29.1.3, Linux Mint 27, x86_64, 12 CPUs, 15.4 GiB host RAM | [Markdown](0.4.0-alpha.9-local-rootless.md) · [JSON](0.4.0-alpha.9-local-rootless.json) | Idle **184.00 MiB** mean total (Stalwart 155.26 + Dmail 28.74); load **185.95 MiB** mean total (Stalwart 156.12 + Dmail 29.83), peak 186.61 MiB; 120 requests / 0 errors; all budgets and baseline checks passed |
@@ -23,7 +24,7 @@ harness for 24 hours and on a real VPS before `1.0.0` using the commands below.
 Each R1 release should add a report for its idle and load measurements.
 
 - [budgets.json](budgets.json) — soft latest per-container and total budgets, plus the 10% regression threshold.
-- [baseline.json](baseline.json) — accepted memory metrics used for regression detection. The initial baseline came from the first official `0.4.0-alpha.9` run at `2026-12-28T13:23:29Z`; the `0.4.0-alpha.10` report was compared against that alpha.9 baseline (all checks passed; most metrics improved) and accepted as the new baseline at `2026-12-28T13:57:47Z`; the `0.4.0-alpha.11` report passed the >10% check against the alpha.10 baseline and was accepted as the new baseline at `2026-12-29T04:35:09Z`.
+- [baseline.json](baseline.json) — accepted memory metrics used for regression detection. The initial baseline came from the first official `0.4.0-alpha.9` run at `2026-12-28T13:23:29Z`; the `0.4.0-alpha.10` report was compared against that alpha.9 baseline (all checks passed; most metrics improved) and accepted as the new baseline at `2026-12-28T13:57:47Z`; the `0.4.0-alpha.11` report passed the >10% check against the alpha.10 baseline and was accepted as the new baseline at `2026-12-29T04:35:09Z`; the `0.4.0-alpha.12` report passed against alpha.11 and was accepted as the new baseline.
 
 **Stalwart active file-cache variance:** Docker's `MemUsage` working set excludes
 inactive file cache but includes active file cache. During `0.4.0-alpha.11`

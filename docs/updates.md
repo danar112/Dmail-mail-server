@@ -1,14 +1,16 @@
 # Dmail Update Center and verified updates
 
 > [!NOTE]
-> `0.4.0-alpha.11` includes the host-side **`dmail-updater`** service
+> `0.4.0-alpha.12` includes the host-side **`dmail-updater`** service
 > (`scripts/dmail-updater.py`, installer `scripts/install-updater.sh`, example
 > unit `deploy/dmail-updater.service`) alongside the Update Center: signed
 > release verification, pre-update SQLite/config backup, pinned image pull,
 > restart, healthcheck/version verification, automatic rollback, and result
-> synchronization/notifications. The production CI release-signing
-> key/manifest publishing pipeline and registry image publishing are still
-> planned; the pinned key in this pre-release is a placeholder and current
+> synchronization/notifications. The `.github/workflows/release.yml` release
+> pipeline builds multi-architecture images to GHCR with SBOM/provenance
+> attestations, signs `release.json` with the production Ed25519 key stored only
+> in the `DMAIL_RELEASE_SIGNING_KEY` Actions secret, and uploads the signed
+> manifest assets. Pre-release tags publish manual-only manifests; current
 > published releases are all pre-releases, so real installations keep the
 > manual fallback until a signed stable release exists.
 
@@ -137,7 +139,7 @@ Example `release.json`:
   "commit": "0123456789abcdef0123456789abcdef01234567",
   "image": "ghcr.io/danar112/dmail-mail-server",
   "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "min_updater_version": "0.4.0-alpha.11",
+  "min_updater_version": "0.4.0-alpha.12",
   "compose_schema": 1,
   "stalwart": {
     "version": "1.3.2",
@@ -165,14 +167,50 @@ Validation rules (enforced by both Dmail and `dmail-updater`):
   updater-managed install. A false flag or a major-version change marks the
   release manual-only and shows manual instructions; downgrades are refused.
 
-The update-verification public key is pinned in both the Dmail source and
-`scripts/dmail-updater.py` (a pre-release placeholder key is committed for
-`0.4.0-alpha.11`; the production release-signing key will be pinned in both with
-the CI signing workflow before stable releases). `DMAIL_UPDATE_PUBLIC_KEY_HEX`,
+The production update-verification public key is pinned in both the Dmail
+source (`updates.rs`) and `scripts/dmail-updater.py`:
+`aacef9351e16cb937435fb0789908013960ce4b740fca2afdab3182ba900dd64`. The matching
+Ed25519 private key is stored only in the GitHub Actions repository secret
+`DMAIL_RELEASE_SIGNING_KEY` and is used by the release workflow to sign
+`release.json`; it is never committed or logged. `DMAIL_UPDATE_PUBLIC_KEY_HEX`,
 `DMAIL_UPDATE_GITHUB_API_BASE`, `DMAIL_UPDATER_PUBLIC_KEY_HEX`,
 `DMAIL_UPDATER_GITHUB_API_BASE`, and the socket/state paths exist for local
 testing/deployments; leave them unset in normal deployments. The official
-repository path is not configurable.
+repository path is not configurable. Published manifest assets may describe a
+pre-release version for pipeline verification, but candidate selection in Dmail
+still accepts only non-prerelease stable release tags and the updater still
+refuses non-stable or downgrade targets.
+
+## Release pipeline (signing, registry, SBOM, provenance)
+
+`.github/workflows/release.yml` runs when a GitHub Release is published
+(prerelease or stable):
+
+1. Checks out the release tag and verifies the tag format, `Cargo.toml` version,
+   and matching `## [VERSION]` entry in `CHANGELOG.md`.
+2. Logs in to `ghcr.io` and builds the multi-architecture image
+   (`linux/amd64`, `linux/arm64`) with Buildx, passing the release commit as
+   `DMAIL_BUILD_COMMIT` so `/api/v1/meta` reports the real commit. BuildKit
+   publishes OCI **SBOM** and **provenance** attestations (`sbom: true`,
+   `provenance: mode=max`). Pre-release tags publish only the exact version tag
+   (`ghcr.io/danar112/dmail-mail-server:<version>`); stable tags also publish
+   `<major>.<minor>` and `latest`.
+3. Captures the pushed image digest from Buildx and writes the temporary
+   private key from `DMAIL_RELEASE_SIGNING_KEY` with mode 600, then runs
+   `scripts/release_manifest.py` to produce `release.json`,
+   `release.json.sha256`, and `release.json.sig` (Ed25519 over the exact bytes).
+   Stable tags set `auto_update_safe=true`; pre-release tags set it to `false`.
+   `migration_reversible` is true and `min_updater_version` / Stalwart fields
+   are recorded.
+4. Uploads the three manifest assets to the GitHub Release with `gh release
+   upload --clobber`.
+
+The release workflow uses the repository-scoped `GITHUB_TOKEN` (`contents:
+write`, `packages: write`, `id-token: write`) and the
+`DMAIL_RELEASE_SIGNING_KEY` Actions secret. The private key file is removed by
+a shell trap; the job never echoes the secret. Local script checks:
+`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p
+'*_test.py' -v` (includes `release_manifest_test.py`).
 
 ## Host-side `dmail-updater` socket protocol
 
@@ -191,7 +229,7 @@ The host updater listens on a narrow Unix socket (default
      "ok": true,
      "service": "dmail-updater",
      "protocol": 1,
-     "version": "0.4.0-alpha.11",
+     "version": "0.4.0-alpha.12",
      "busy": false,
      "active_run": null
    }
@@ -324,7 +362,9 @@ sync, update run history, audit, and success/failure notifications. Python tests
 cover SemVer/tag rules, manifest validation, OpenSSL Ed25519 verification against
 a fake release server, `.env` updates preserving permissions, backup creation,
 successful update sequence, healthcheck rollback, failed rollback handling, pull
-failures, state recovery, and protocol responses. Live validation connects the
-Dmail container to the host updater socket with no Docker socket mount and
-exercises backup snapshot/restore CLI and updater status from inside the
-container.
+failures, state recovery, protocol responses, and signed manifest asset
+generation (stable and pre-release). Live validation connects the Dmail container
+to the host updater socket with no Docker socket mount and exercises backup
+snapshot/restore CLI and updater status from inside the container; the release
+workflow publishes the multi-arch image and signed manifest assets to the GitHub
+Release.

@@ -8,6 +8,8 @@ COPY apps/web/ ./
 RUN npm run build
 
 FROM rust:1.100.1-bookworm AS server-builder
+ARG DMAIL_BUILD_COMMIT=dev
+ENV DMAIL_BUILD_COMMIT=${DMAIL_BUILD_COMMIT}
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev \
