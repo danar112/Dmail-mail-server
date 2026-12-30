@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Split the release workflow's multi-architecture image build across native runners (`ubuntu-latest` for `linux/amd64`, `ubuntu-24.04-arm` for `linux/arm64`) running in parallel, then merge both platform digests into one multi-architecture index before signing the release manifest. Removes QEMU emulation from release builds; signing key and release-asset upload remain isolated in the publish job.
+
 ## [0.4.0-alpha.16] - 2026-12-31
 
 ### Added
