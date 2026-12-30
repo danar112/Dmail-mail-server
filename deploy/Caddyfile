@@ -1,0 +1,25 @@
+# Dmail reverse proxy for Caddy (https://caddyserver.com).
+# Caddy obtains and renews a trusted certificate automatically for the site
+# address when ports 80/443 are reachable. Replace mail.example.com and adjust
+# the upstream if Dmail listens elsewhere.
+
+mail.example.com {
+    encode zstd gzip
+
+    request_body {
+        max_size 32MB
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        X-Frame-Options DENY
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}

@@ -52,7 +52,7 @@
 		{
 			title: 'Complete mail stack',
 			description:
-				'SMTP, IMAP, POP3, and JMAP through Stalwart, with webmail, administration, and self-service in one focused web app.',
+				'SMTP, IMAP, POP3, and JMAP through Stalwart, plus Thunderbird autoconfig and Outlook Autodiscover endpoints for fast client setup.',
 			icon: 'M4 6h16v12H4zM22 7 12 13 2 7'
 		},
 		{
@@ -339,7 +339,9 @@
 						anti-abuse send/recipient/size limits, download redacted diagnostics, run the RAM benchmark harness with
 						per-container budgets and published reports, check stable GitHub releases with signed manifest verification
 						in the Update Center with the host-side dmail-updater service, and recover locked-out accounts with the local
-						break-glass CLI. Stable release validation and remaining hardening are next.
+						break-glass CLI. Dmail also serves Thunderbird autoconfig and Outlook Autodiscover endpoints,
+						with Nginx and Caddy reverse-proxy examples in deploy/. Stable release validation and
+						remaining hardening are next.
 					</p>
 				</div>
 				<div class="flex flex-wrap gap-3">

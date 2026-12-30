@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.14`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.15`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -130,6 +130,13 @@ _caldavs._tcp       SRV 0 1 443 mail.example.com.
 _carddavs._tcp      SRV 0 1 443 mail.example.com.
 ```
 
+Dmail serves public Thunderbird autoconfig and Outlook Autodiscover XML endpoints
+(see section 7). If you create the `autoconfig`/`autodiscover` CNAMEs, their
+TLS certificate must include those hostnames (for example a SAN certificate
+covering `mail.example.com`, `autoconfig.example.com`, and
+`autodiscover.example.com`), or point clients directly at the equivalent paths
+on `mail.example.com`.
+
 **PTR (reverse DNS)** records are set at your VPS provider, not in your domain's DNS zone:
 
 - `<IPv4 of your VPS>` → `mail.example.com`
@@ -162,7 +169,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.14` and have been validated locally. Example reverse-proxy configurations under `deploy/` and automated certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.15` and have been validated locally. Ready-to-adapt Nginx and Caddy reverse-proxy examples are in [`deploy/`](../deploy/README.md); automated Stalwart certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -171,8 +178,20 @@ This path is for a VPS that does not use CloudPanel. It uses Docker Compose and 
    cd /opt/dmail
    sudo DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh
    ```
-4. Install Nginx or Caddy on the host and reverse-proxy `mail.example.com` to Dmail on loopback (`127.0.0.1:8080` by default). Example configurations under `deploy/` are planned.
-5. Obtain a TLS certificate for `mail.example.com` and configure Stalwart with it. Automated certificate deploy hooks are planned. The certificate must be trusted by mail clients and by other mail servers.
+4. Install Nginx or Caddy on the host and reverse-proxy `mail.example.com` to Dmail on loopback (`127.0.0.1:8080` by default) using the examples in `deploy/nginx/dmail.conf` or `deploy/Caddyfile`. The examples disable response buffering for the SSE stream, allow 32 MB webmail uploads, and forward all autoconfig/autodiscover paths.
+   ```bash
+   # Nginx example (adjust hostname/certificate paths first):
+   sudo cp deploy/nginx/dmail.conf /etc/nginx/sites-available/dmail.conf
+   sudo ln -s /etc/nginx/sites-available/dmail.conf /etc/nginx/sites-enabled/dmail.conf
+   sudo nginx -t && sudo systemctl reload nginx
+   sudo certbot --nginx -d mail.example.com
+
+   # Caddy example (automatic HTTPS):
+   sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+   # Replace mail.example.com in /etc/caddy/Caddyfile first, then:
+   sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+   ```
+5. Obtain a TLS certificate for `mail.example.com` and configure Stalwart's SMTP/IMAP TLS with it (the reverse proxy `deploy/` examples cover the HTTPS web certificate; automated Stalwart certificate deploy hooks are still planned). The certificate must be trusted by mail clients and by other mail servers. If you use `autoconfig`/`autodiscover` CNAMEs, include those names in the certificate SANs.
 6. Open ports 25, 465, 587, 143, and 993 in your firewall. Keep ports 80/443 for the reverse proxy.
 7. Continue with [First-run setup](#6-first-run-setup).
 
@@ -220,6 +239,27 @@ sudo docker compose exec dmail dmail admin unlock --email admin@example.com
 
 ## 7. Connect a mail client
 
+### Automatic configuration (autoconfig / Autodiscover)
+
+Dmail serves public client-configuration endpoints from the same reverse proxy:
+
+| Client | Endpoint |
+|---|---|
+| Thunderbird `autoconfig.<domain>` | `https://autoconfig.example.com/mail/config-v1.1.xml?emailaddress=user@example.com` |
+| Thunderbird `.well-known` | `https://example.com/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress=user@example.com` |
+| Path form (any host) | `https://mail.example.com/autoconfig/example.com/mail/config-v1.1.xml` |
+| Outlook Autodiscover | `POST https://autodiscover.example.com/autodiscover/autodiscover.xml` (also `/Autodiscover/Autodiscover.xml` and GET with `?email=user@example.com` for testing) |
+
+The XML returned uses IMAP 993 SSL/TLS, IMAP 143 STARTTLS, POP3 995 SSL/TLS,
+SMTP 465 SSL/TLS, and SMTP 587 STARTTLS, with `DMAIL_MAIL_HOSTNAME` as the
+server hostname (falling back to `mail.<email-domain>`). The endpoints expose
+only public connection settings and require no authentication. For clients
+that probe `autoconfig.<domain>` or `autodiscover.<domain>`, publish the DNS
+CNAMEs from section 3 and make sure the HTTPS certificate covers those names;
+otherwise configure the client manually with the settings below.
+
+### Manual settings
+
 Use these settings for any standard IMAP/SMTP client. Replace `user@example.com` with the mailbox address.
 
 | Setting | Value |
@@ -232,7 +272,7 @@ Use these settings for any standard IMAP/SMTP client. Replace `user@example.com`
 
 Create an **app password** for each mail client at `https://mail.example.com/account` (or `http://127.0.0.1:8080/account` locally). App passwords can be named, given an expiry, revoked individually, and are shown only once. Dmail web TOTP (managed in the account portal) currently protects Dmail web sign-in; IMAP/SMTP clients do not yet use OAuth or Dmail TOTP, so use app passwords for mail clients and keep mailbox passwords strong.
 
-Tested clients and screenshots will be published with the first release. If your client asks whether to trust the certificate, stop and verify that the hostname and certificate match before continuing.
+Thunderbird can discover the settings automatically when `autoconfig.example.com` points at Dmail; Outlook can use the `autodiscover.example.com` CNAME/SRV record or the manual settings above. Tested clients and screenshots will be published with the first release. If your client asks whether to trust the certificate, stop and verify that the hostname and certificate match before continuing.
 
 > [!WARNING]
 > Dmail does not include an antivirus scanner in the default stack. Attachments are not scanned for malware. Treat unexpected attachments with caution.
@@ -393,7 +433,7 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> `0.4.0-alpha.14` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
+> `0.4.0-alpha.15` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
 
 ### Update Center
 
@@ -466,7 +506,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.14-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.15-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 

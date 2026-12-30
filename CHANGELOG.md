@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.15] - 2026-12-31
+
+### Added
+
+- Add public client autoconfiguration endpoints in `crates/dmail-server/src/autoconfig.rs`:
+  - Thunderbird autoconfig XML (`config-v1.1.xml`) served at `GET /mail/config-v1.1.xml?emailaddress=...`, `GET /.well-known/autoconfig/mail/config-v1.1.xml?emailaddress=...`, and `GET /autoconfig/{domain}/mail/config-v1.1.xml`, advertising IMAP 993 SSL/TLS, IMAP 143 STARTTLS, POP3 995 SSL/TLS, SMTP 465 SSL/TLS, and SMTP 587 STARTTLS with `%EMAILADDRESS%` username and `DMAIL_MAIL_HOSTNAME` (fallback `mail.<email-domain>`). Query forms fall back to the request Host header (`autoconfig.`/`autoconfiguration.` prefix stripped), while invalid emails/domains return `400`.
+  - Outlook POX Autodiscover XML served by `GET`/`POST /autodiscover/autodiscover.xml` and `/Autodiscover/Autodiscover.xml`: POST extracts and XML-decodes `EMailAddress` from the request, GET accepts `emailaddress`/`email` query parameters, and success returns IMAP 993 and SMTP 465 settings with user/login/display fields. Invalid or missing addresses return structured Autodiscover error XML; request bodies are bounded to 16 KiB (413 above limit).
+  - Both endpoint families XML-escape all emitted values, validate ASCII email/domain input, expose only public connection settings with no authentication or secrets, and set `Content-Type: application/xml; charset=utf-8`, `X-Content-Type-Options: nosniff`, and appropriate `Cache-Control`.
+- Add generic Docker reverse-proxy examples (OPS-08): `deploy/nginx/dmail.conf` (HTTP→HTTPS redirect, ACME webroot, TLS, HSTS/security headers, 32 MB body limit, SSE proxy buffering disabled, Host/X-Forwarded headers, long read/send timeouts), `deploy/Caddyfile` (automatic HTTPS, encode, 32 MB request body, security headers, `flush_interval -1`), and `deploy/README.md` with installation steps and autoconfig/autodiscover endpoint table plus CNAME/SAN certificate guidance.
+- Add 7 unit tests for XML rendering/escaping, email/domain parsing, Host fallback, element extraction, and error responses, plus 2 HTTP integration tests for Thunderbird autoconfig paths/headers/400s and Outlook Autodiscover POST/GET/alias/error/413 behavior. Rust suite is now 143 tests (84 unit, 47 auth integration, 7 HTTP/SPA, 5 setup); extend repository trust tests for the new deploy examples.
+- Publish the `0.4.0-alpha.15` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.15-local-rootless.md` + `.json`): idle **155.28 MiB** mean total (Stalwart 129.06 + Dmail 26.22), load **157.92 MiB** mean total (Stalwart 129.61 + Dmail 28.31), peak 166.10 MiB, 113 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+- Update `docs/INSTALL.md` (CNAME/SAN note, generic Docker Nginx/Caddy steps, new automatic configuration section with endpoints), `docs/architecture.md`, `README.md`, and the landing page for client auto-discovery and reverse-proxy examples.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.15`.
+
 ## [0.4.0-alpha.14] - 2026-12-30
 
 ### Added

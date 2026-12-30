@@ -4,6 +4,7 @@ mod admin;
 mod antiabuse;
 mod antispam;
 mod auth;
+mod autoconfig;
 mod backup;
 pub mod crypto;
 mod db;
@@ -400,7 +401,8 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
 
     let mut router = Router::new()
         .route("/healthz", get(health))
-        .nest("/api", api);
+        .nest("/api", api)
+        .merge(autoconfig::router());
 
     if let Some(web_dir) = web_dir {
         let index_file = web_dir.join("index.html");

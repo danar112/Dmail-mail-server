@@ -27,6 +27,9 @@ REQUIRED_TRUST_FILES = (
     ".github/workflows/codeql.yml",
     ".github/workflows/security.yml",
     ".github/workflows/release.yml",
+    "deploy/README.md",
+    "deploy/nginx/dmail.conf",
+    "deploy/Caddyfile",
 )
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -112,6 +115,43 @@ class RepositoryTrustTests(unittest.TestCase):
         self.assertIn("provenance: mode=max", release)
         self.assertIn("DMAIL_RELEASE_SIGNING_KEY", release)
         self.assertIn("scripts/release_manifest.py", release)
+
+    def test_deploy_reverse_proxy_and_autoconfig_examples(self):
+        nginx = (ROOT / "deploy/nginx/dmail.conf").read_text()
+        for token in (
+            "server_name mail.example.com;",
+            "listen 443 ssl;",
+            "http2 on;",
+            "ssl_certificate /etc/letsencrypt/live/mail.example.com/fullchain.pem;",
+            "client_max_body_size 32m;",
+            "proxy_pass http://127.0.0.1:8080;",
+            "proxy_set_header Host $host;",
+            "proxy_buffering off;",
+            "Strict-Transport-Security",
+        ):
+            self.assertIn(token, nginx)
+
+        caddy = (ROOT / "deploy/Caddyfile").read_text()
+        for token in (
+            "mail.example.com {",
+            "request_body {",
+            "max_size 32MB",
+            "reverse_proxy 127.0.0.1:8080 {",
+            "flush_interval -1",
+            "strict-origin-when-cross-origin",
+            "Strict-Transport-Security",
+        ):
+            self.assertIn(token, caddy)
+
+        deploy_doc = (ROOT / "deploy/README.md").read_text()
+        for token in (
+            "config-v1.1.xml?emailaddress=",
+            "/.well-known/autoconfig/mail/config-v1.1.xml",
+            "/autodiscover/autodiscover.xml",
+            "DMAIL_MAIL_HOSTNAME",
+            "certificate",
+        ):
+            self.assertIn(token, deploy_doc)
 
     def test_notice_and_threat_model_cover_key_components(self):
         notice = (ROOT / "NOTICE").read_text()

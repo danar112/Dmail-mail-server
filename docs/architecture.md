@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.14`). It complements the product requirements and the
+(`0.4.0-alpha.15`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -57,8 +57,15 @@ operator (CloudPanel or Nginx/Caddy as described in `docs/INSTALL.md`).
 The Rust crate lives in `crates/dmail-server/`.
 
 - `lib.rs` builds the Axum router, shared `AppState`, body limits, and static
-  web fallback. `/healthz`, `/api/v1/meta`, and `/api/v1/*` are the public
-  server routes.
+  web fallback. `/healthz`, `/api/v1/meta`, `/api/v1/*`, and public client
+  autoconfiguration endpoints (`/mail/config-v1.1.xml`,
+  `/.well-known/autoconfig/mail/config-v1.1.xml`,
+  `/autoconfig/{domain}/mail/config-v1.1.xml`, `/autodiscover/autodiscover.xml`)
+  are the server routes.
+- `autoconfig.rs` renders Thunderbird `config-v1.1.xml` and Outlook POX
+  Autodiscover XML from `DMAIL_MAIL_HOSTNAME` (falling back to
+  `mail.<email-domain>`), validates email/domain input, XML-escapes output, and
+  bounds Autodiscover request bodies to 16 KiB.
 - `main.rs` reads environment configuration (`DMAIL_MASTER_KEY`,
   `DMAIL_SETUP_TOKEN`, `DMAIL_COOKIE_SECURE`, Stalwart API settings, backup
   paths), runs SQLite migrations, starts background schedulers, and serves
