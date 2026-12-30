@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.16`). It complements the product requirements and the
+(`0.4.0-alpha.17`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -90,6 +90,10 @@ The Rust crate lives in `crates/dmail-server/`.
   Stalwart app password, revoked on logout or password change. Webmail
   requests run as the mailbox user against Stalwart JMAP, so mailbox isolation
   remains enforced by Stalwart.
+- `admin.rs` also provides searchable/filterable audit logs (CSV/JSON export
+  with formula-safe cells up to 10,000 rows), superadmin retention settings
+  (`audit_settings`, default 90 days), and an hourly retention cleanup task.
+  Audit exports and retention changes write audit entries.
 - `backup.rs` and `s3.rs` implement scheduled/manual Stalwart backups, SQLite
   `VACUUM INTO` snapshots, S3-compatible upload (aws-sigv4 via `reqwest`),
   retention pruning, and restore helpers.

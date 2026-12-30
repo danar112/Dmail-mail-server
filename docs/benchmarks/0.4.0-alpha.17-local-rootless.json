@@ -1,0 +1,423 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-30T23:19:50Z",
+  "dmail_version": "0.4.0-alpha.17",
+  "label": "local-rootless",
+  "environment": {
+    "os": "Linux Mint 27",
+    "kernel": "7.0.0-56-generic",
+    "architecture": "x86_64",
+    "cpu_count": 12,
+    "cpu_model": "12th Gen Intel(R) Core(TM) i3-1220P",
+    "memory_total_mib": 15722.9,
+    "cgroup_version": 2,
+    "docker_version": "29.1.3",
+    "compose_version": "5.8.1",
+    "docker_rootless": true,
+    "images": {
+      "stalwart": {
+        "image": "stalwartlabs/stalwart:v1.3.2",
+        "image_id": "sha256:387e8b7a1ff8b51356c67b7f9df2e4832d6f9015ed17237324a5d0207619028a",
+        "image_digests": [],
+        "health": "starting"
+      },
+      "dmail": {
+        "image": "dmail-mail-server:local",
+        "image_id": "sha256:e5fed3627fb1bfb5d6006b1acf914625f0d8c91052083509b6b30a48f1fc3e70",
+        "image_digests": [],
+        "health": "healthy"
+      }
+    }
+  },
+  "scenario": {
+    "idle": {
+      "warmup_seconds": 10.0,
+      "duration_seconds": 30.0,
+      "sample_interval_seconds": 2.0
+    },
+    "load": {
+      "mode": "webmail",
+      "duration_seconds": 30.0,
+      "concurrency": 4,
+      "think_time_ms": 1000.0,
+      "sample_interval_seconds": 2.0,
+      "inbox_messages": 40,
+      "inbox_unread": 20,
+      "available_message_ids": 10,
+      "available_thread_ids": 10
+    }
+  },
+  "results": {
+    "idle": {
+      "samples_mib": {
+        "stalwart": [
+          132.4,
+          131.8,
+          123.4,
+          123.4,
+          123.3,
+          123.6,
+          123.4,
+          123.4
+        ],
+        "dmail": [
+          26.65,
+          26.65,
+          26.65,
+          26.78,
+          26.78,
+          26.99,
+          26.78,
+          26.78
+        ],
+        "total": [
+          159.05,
+          158.45,
+          150.05,
+          150.18,
+          150.08,
+          150.59,
+          150.18,
+          150.18
+        ]
+      },
+      "summary": {
+        "stalwart": {
+          "count": 8,
+          "min_mib": 123.3,
+          "median_mib": 123.4,
+          "mean_mib": 125.59,
+          "peak_mib": 132.4
+        },
+        "dmail": {
+          "count": 8,
+          "min_mib": 26.65,
+          "median_mib": 26.78,
+          "mean_mib": 26.76,
+          "peak_mib": 26.99
+        },
+        "total": {
+          "count": 8,
+          "min_mib": 150.05,
+          "median_mib": 150.18,
+          "mean_mib": 152.34,
+          "peak_mib": 159.05
+        }
+      },
+      "measured_seconds": 30.001
+    },
+    "load": {
+      "samples_mib": {
+        "stalwart": [
+          123.9,
+          125.2,
+          125.2,
+          124.1,
+          123.6,
+          122.4,
+          112.5,
+          112.3
+        ],
+        "dmail": [
+          28.79,
+          29.68,
+          29.07,
+          28.75,
+          29.2,
+          28.84,
+          29.16,
+          30.38
+        ],
+        "total": [
+          152.69,
+          154.88,
+          154.27,
+          152.85,
+          152.8,
+          151.24,
+          141.66,
+          142.68
+        ]
+      },
+      "summary": {
+        "stalwart": {
+          "count": 8,
+          "min_mib": 112.3,
+          "median_mib": 123.75,
+          "mean_mib": 121.15,
+          "peak_mib": 125.2
+        },
+        "dmail": {
+          "count": 8,
+          "min_mib": 28.75,
+          "median_mib": 29.12,
+          "mean_mib": 29.23,
+          "peak_mib": 30.38
+        },
+        "total": {
+          "count": 8,
+          "min_mib": 141.66,
+          "median_mib": 152.75,
+          "mean_mib": 150.38,
+          "peak_mib": 154.88
+        }
+      },
+      "measured_seconds": 30.001,
+      "requests": {
+        "duration_seconds": 30.001,
+        "total": 120,
+        "errors": 0,
+        "requests_per_second": 4.0,
+        "latency_ms": {
+          "p50_ms": 24.77,
+          "p95_ms": 42.57,
+          "p99_ms": 62.28,
+          "max_ms": 62.34
+        },
+        "endpoints": {
+          "account": {
+            "requests": 7,
+            "errors": 0,
+            "mean_ms": 33.62,
+            "p95_ms": 62.34,
+            "max_ms": 62.34
+          },
+          "folders": {
+            "requests": 14,
+            "errors": 0,
+            "mean_ms": 20.86,
+            "p95_ms": 60.24,
+            "max_ms": 60.24
+          },
+          "healthz": {
+            "requests": 8,
+            "errors": 0,
+            "mean_ms": 3.23,
+            "p95_ms": 4.7,
+            "max_ms": 4.7
+          },
+          "message_detail": {
+            "requests": 21,
+            "errors": 0,
+            "mean_ms": 24.65,
+            "p95_ms": 42.35,
+            "max_ms": 42.83
+          },
+          "messages_grouped": {
+            "requests": 28,
+            "errors": 0,
+            "mean_ms": 23.59,
+            "p95_ms": 42.57,
+            "max_ms": 61.89
+          },
+          "messages_search": {
+            "requests": 7,
+            "errors": 0,
+            "mean_ms": 29.09,
+            "p95_ms": 47.85,
+            "max_ms": 47.85
+          },
+          "messages_ungrouped": {
+            "requests": 14,
+            "errors": 0,
+            "mean_ms": 19.19,
+            "p95_ms": 39.73,
+            "max_ms": 39.73
+          },
+          "preferences": {
+            "requests": 7,
+            "errors": 0,
+            "mean_ms": 29.02,
+            "p95_ms": 41.31,
+            "max_ms": 41.31
+          },
+          "thread_detail": {
+            "requests": 14,
+            "errors": 0,
+            "mean_ms": 25.52,
+            "p95_ms": 42.52,
+            "max_ms": 42.52
+          }
+        },
+        "error_samples": []
+      }
+    }
+  },
+  "checks": {
+    "policy": "Soft investigation budgets and a >10% baseline regression threshold; Dmail does not enforce hard runtime RAM caps.",
+    "regression_threshold_percent": 10.0,
+    "baseline": {
+      "status": "ok",
+      "source_report": "docs/benchmarks/0.4.0-alpha.16-local-rootless.json",
+      "dmail_version": "0.4.0-alpha.16",
+      "updated_at": "2026-12-30T21:53:13Z"
+    },
+    "budgets": [
+      {
+        "metric": "idle.dmail.mean_mib",
+        "value_mib": 26.76,
+        "budget_mib": 192.0,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.dmail.peak_mib",
+        "value_mib": 26.99,
+        "budget_mib": 224.0,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.stalwart.mean_mib",
+        "value_mib": 125.59,
+        "budget_mib": 384.0,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.stalwart.peak_mib",
+        "value_mib": 132.4,
+        "budget_mib": 448.0,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.total.mean_mib",
+        "value_mib": 152.34,
+        "budget_mib": 512.0,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.total.peak_mib",
+        "value_mib": 159.05,
+        "budget_mib": 640.0,
+        "status": "ok"
+      },
+      {
+        "metric": "load.dmail.mean_mib",
+        "value_mib": 29.23,
+        "budget_mib": 224.0,
+        "status": "ok"
+      },
+      {
+        "metric": "load.dmail.peak_mib",
+        "value_mib": 30.38,
+        "budget_mib": 256.0,
+        "status": "ok"
+      },
+      {
+        "metric": "load.stalwart.mean_mib",
+        "value_mib": 121.15,
+        "budget_mib": 448.0,
+        "status": "ok"
+      },
+      {
+        "metric": "load.stalwart.peak_mib",
+        "value_mib": 125.2,
+        "budget_mib": 512.0,
+        "status": "ok"
+      },
+      {
+        "metric": "load.total.mean_mib",
+        "value_mib": 150.38,
+        "budget_mib": 640.0,
+        "status": "ok"
+      },
+      {
+        "metric": "load.total.peak_mib",
+        "value_mib": 154.88,
+        "budget_mib": 768.0,
+        "status": "ok"
+      }
+    ],
+    "regression": [
+      {
+        "metric": "idle.dmail.mean_mib",
+        "baseline_mib": 26.27,
+        "current_mib": 26.76,
+        "change_percent": 1.87,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.dmail.peak_mib",
+        "baseline_mib": 27.33,
+        "current_mib": 26.99,
+        "change_percent": -1.24,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.stalwart.mean_mib",
+        "baseline_mib": 136.09,
+        "current_mib": 125.59,
+        "change_percent": -7.72,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.stalwart.peak_mib",
+        "baseline_mib": 147.7,
+        "current_mib": 132.4,
+        "change_percent": -10.36,
+        "status": "improvement"
+      },
+      {
+        "metric": "idle.total.mean_mib",
+        "baseline_mib": 162.36,
+        "current_mib": 152.34,
+        "change_percent": -6.17,
+        "status": "ok"
+      },
+      {
+        "metric": "idle.total.peak_mib",
+        "baseline_mib": 173.65,
+        "current_mib": 159.05,
+        "change_percent": -8.41,
+        "status": "ok"
+      },
+      {
+        "metric": "load.dmail.mean_mib",
+        "baseline_mib": 28.51,
+        "current_mib": 29.23,
+        "change_percent": 2.53,
+        "status": "ok"
+      },
+      {
+        "metric": "load.dmail.peak_mib",
+        "baseline_mib": 29.34,
+        "current_mib": 30.38,
+        "change_percent": 3.54,
+        "status": "ok"
+      },
+      {
+        "metric": "load.stalwart.mean_mib",
+        "baseline_mib": 127.21,
+        "current_mib": 121.15,
+        "change_percent": -4.76,
+        "status": "ok"
+      },
+      {
+        "metric": "load.stalwart.peak_mib",
+        "baseline_mib": 134.2,
+        "current_mib": 125.2,
+        "change_percent": -6.71,
+        "status": "ok"
+      },
+      {
+        "metric": "load.total.mean_mib",
+        "baseline_mib": 155.72,
+        "current_mib": 150.38,
+        "change_percent": -3.43,
+        "status": "ok"
+      },
+      {
+        "metric": "load.total.peak_mib",
+        "baseline_mib": 162.83,
+        "current_mib": 154.88,
+        "change_percent": -4.88,
+        "status": "ok"
+      }
+    ],
+    "load_errors": {
+      "total_requests": 120,
+      "errors": 0,
+      "status": "ok"
+    },
+    "passed": true,
+    "failures": []
+  }
+}

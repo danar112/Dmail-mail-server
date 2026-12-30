@@ -20,6 +20,7 @@
 		fetchAntiAbuse,
 		fetchAntispam,
 		fetchAuditLogs,
+		fetchAuditSettings,
 		fetchBackups,
 		fetchDoctor,
 		fetchDomains,
@@ -43,6 +44,7 @@
 		testOutbound,
 		updateAntiAbuse,
 		updateAntispam,
+		updateAuditSettings,
 		updateBackupSettings,
 		updateMailbox,
 		updateMailingList,
@@ -54,6 +56,7 @@
 		type AntiAbuseSettings,
 		type AntispamSettings,
 		type AuditLogItem,
+		type AuditSettings,
 		type BackupDashboard,
 		type BackupTestResult,
 		type DkimRotationResponse,
@@ -285,6 +288,11 @@
 	let auditActor = $state('');
 	let auditLoading = $state(false);
 	let auditError = $state('');
+	let auditSettings = $state<AuditSettings | null>(null);
+	let auditRetentionDraft = $state('90');
+	let auditSettingsError = $state('');
+	let auditSettingsSuccess = $state('');
+	let auditSettingsSaving = $state(false);
 	let loading = $state(true);
 	let dashboardLoading = $state(false);
 	let loadError = $state('');
@@ -385,11 +393,21 @@
 					notifications = null;
 					notificationsError = messageFor(error);
 				}
+				try {
+					applyAuditSettings(await fetchAuditSettings());
+					auditSettingsError = '';
+				} catch (error) {
+					auditSettings = null;
+					auditSettingsError = messageFor(error);
+				}
 			} else {
 				securityPolicy = null;
 				securityError = '';
 				notifications = null;
 				notificationsError = '';
+				auditSettings = null;
+				auditSettingsError = '';
+				auditSettingsSuccess = '';
 			}
 
 			if (nextOverview.stalwart_configured) {
@@ -663,6 +681,42 @@
 	async function changeAuditPage(offset: number) {
 		auditOffset = Math.max(0, offset);
 		await loadAuditLogs();
+	}
+
+	function auditExportUrl(format: 'csv' | 'json'): string {
+		const params = new URLSearchParams({ format });
+		if (auditSearch.trim()) params.set('search', auditSearch.trim());
+		if (auditResult) params.set('result', auditResult);
+		if (auditActor) params.set('actor_type', auditActor);
+		return `/api/v1/admin/audit-logs/export?${params.toString()}`;
+	}
+
+	function applyAuditSettings(settings: AuditSettings) {
+		auditSettings = settings;
+		auditRetentionDraft = String(settings.retention_days);
+	}
+
+	async function saveAuditRetention(event: SubmitEvent) {
+		event.preventDefault();
+		auditSettingsError = '';
+		auditSettingsSuccess = '';
+		const days = Number(auditRetentionDraft);
+		if (!Number.isInteger(days) || days < 1 || days > 3650) {
+			auditSettingsError = 'Retention must be a whole number between 1 and 3650 days.';
+			return;
+		}
+		auditSettingsSaving = true;
+		try {
+			const saved = await updateAuditSettings(days);
+			applyAuditSettings(saved);
+			auditSettingsSuccess = `Audit retention set to ${saved.retention_days} days; expired events were removed.`;
+			auditOffset = 0;
+			await loadAuditLogs();
+		} catch (error) {
+			auditSettingsError = messageFor(error);
+		} finally {
+			auditSettingsSaving = false;
+		}
 	}
 
 	async function saveCatchAll(event: SubmitEvent, domain: Domain) {
@@ -1953,6 +2007,8 @@
 		'domain.catch_all_updated': 'Catch-all updated',
 		'domain.dns_checked': 'Domain DNS verified',
 		'domain.dkim_rotated': 'DKIM keys rotated',
+		'audit.exported': 'Audit log exported',
+		'audit.retention_updated': 'Audit retention updated',
 		'mailbox.created': 'Mailbox created',
 		'mailbox.updated': 'Mailbox updated',
 		'mailbox.deleted': 'Mailbox deleted',
@@ -5658,18 +5714,34 @@
 					<div>
 						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Security audit log</h2>
 						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Search and filter sign-in, admin, mailbox, backup, update, and DNS verification
-							events.
+							Search, filter, and export sign-in, admin, mailbox, backup, update, DNS, and DKIM
+							events. Exports use the active filters (max 10,000 events) and are audited.
 						</p>
 					</div>
-					<button
-						type="button"
-						class="{secondaryButtonClass} px-3 py-2 text-xs"
-						disabled={auditLoading || dashboardLoading}
-						onclick={() => void loadAuditLogs()}
-					>
-						{auditLoading ? 'Refreshing…' : 'Refresh'}
-					</button>
+					<div class="flex flex-wrap items-center gap-2">
+						<a
+							href={auditExportUrl('csv')}
+							download
+							class="{secondaryButtonClass} px-3 py-2 text-xs"
+						>
+							Export CSV
+						</a>
+						<a
+							href={auditExportUrl('json')}
+							download
+							class="{secondaryButtonClass} px-3 py-2 text-xs"
+						>
+							Export JSON
+						</a>
+						<button
+							type="button"
+							class="{secondaryButtonClass} px-3 py-2 text-xs"
+							disabled={auditLoading || dashboardLoading}
+							onclick={() => void loadAuditLogs()}
+						>
+							{auditLoading ? 'Refreshing…' : 'Refresh'}
+						</button>
+					</div>
 				</div>
 				<form
 					class="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_10rem_11rem_auto] sm:items-end"
@@ -5738,6 +5810,55 @@
 						</button>
 					</div>
 				</form>
+				{#if isSuperadmin}
+					<form
+						class="mt-4 flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950/40"
+						onsubmit={(event) => void saveAuditRetention(event)}
+					>
+						<div>
+							<label for="audit-retention" class={labelClass}>Audit retention (days)</label>
+							<input
+								id="audit-retention"
+								type="number"
+								min="1"
+								max="3650"
+								step="1"
+								bind:value={auditRetentionDraft}
+								disabled={auditSettingsSaving}
+								class="{inputClass} w-32"
+							/>
+						</div>
+						<button
+							type="submit"
+							class="{primaryButtonClass} px-3 py-2 text-xs"
+							disabled={auditSettingsSaving}
+						>
+							{auditSettingsSaving ? 'Saving…' : 'Save retention'}
+						</button>
+						{#if auditSettings}
+							<p class="pb-2 text-xs text-slate-500 dark:text-slate-400">
+								Current: {auditSettings.retention_days} days · updated
+								{formatDate(auditSettings.updated_at)}
+							</p>
+						{/if}
+					</form>
+					{#if auditSettingsError}
+						<p
+							role="alert"
+							class="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+						>
+							{auditSettingsError}
+						</p>
+					{/if}
+					{#if auditSettingsSuccess}
+						<p
+							role="status"
+							class="mt-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+						>
+							{auditSettingsSuccess}
+						</p>
+					{/if}
+				{/if}
 				{#if auditError}
 					<div
 						role="alert"

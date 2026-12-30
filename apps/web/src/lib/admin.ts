@@ -146,6 +146,11 @@ export type AuditLogResponse = {
 	offset: number;
 };
 
+export type AuditSettings = {
+	retention_days: number;
+	updated_at: string | null;
+};
+
 export type SecurityPolicy = {
 	admin_session_hours: number;
 	admin_idle_minutes: number;
@@ -839,4 +844,15 @@ export function fetchAuditLogs(options: AuditLogQueryOptions = {}): Promise<Audi
 	if (options.actor_type) params.set('actor_type', options.actor_type);
 	const query = params.toString();
 	return apiRequest<AuditLogResponse>(`/api/v1/admin/audit-logs${query ? `?${query}` : ''}`);
+}
+
+export function fetchAuditSettings(): Promise<AuditSettings> {
+	return apiRequest<AuditSettings>('/api/v1/admin/audit-settings');
+}
+
+export function updateAuditSettings(retentionDays: number): Promise<AuditSettings> {
+	return apiRequest<AuditSettings>('/api/v1/admin/audit-settings', {
+		method: 'PUT',
+		body: { retention_days: retentionDays }
+	});
 }

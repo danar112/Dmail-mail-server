@@ -36,6 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_doctor_settings(dmail_server::doctor::DoctorSettings::from_env())
         .with_update_settings(dmail_server::UpdateSettings::from_env());
     dmail_server::spawn_backup_scheduler(state.clone());
+    dmail_server::spawn_audit_retention_scheduler(state.clone());
     dmail_server::spawn_notification_monitor(state.clone());
     dmail_server::spawn_update_scheduler(state.clone());
 

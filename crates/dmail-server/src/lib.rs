@@ -44,6 +44,7 @@ use tower_http::{
     trace::TraceLayer,
 };
 
+pub use admin::{run_audit_retention_tick, spawn_audit_retention_scheduler};
 pub use backup::{restore_sqlite_snapshot, snapshot_sqlite_database, spawn_backup_scheduler};
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
@@ -238,6 +239,11 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             get(admin::list_admins).post(admin::create_admin),
         )
         .route("/admin/audit-logs", get(admin::audit_logs))
+        .route("/admin/audit-logs/export", get(admin::export_audit_logs))
+        .route(
+            "/admin/audit-settings",
+            get(admin::get_audit_settings).put(admin::update_audit_settings),
+        )
         .route(
             "/admin/domains",
             get(admin::list_domains).post(admin::create_domain),

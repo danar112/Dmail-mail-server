@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.17] - 2026-12-31
+
+### Added
+
+- Add filtered audit log export (`GET /api/v1/admin/audit-logs/export`):
+  - Supports `format=csv|json` (default CSV), reusing the same `search`, `result`, and `actor_type` filters as the audit log listing; bounded to 10,000 matching events (`413 audit_export_too_large` above that).
+  - Returns attachment responses with `Content-Disposition: attachment; filename="dmail-audit-<epoch>.<format>"`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, and `text/csv` or `application/json` content types; JSON includes `generated_at`, `total`, `count`, and `items`.
+  - CSV headers cover id/timestamp/actor/action/target/result/metadata; cells quote commas/quotes/newlines and prefix formula-leading characters (`=`, `+`, `-`, `@`, tab, CR) with `'` to mitigate spreadsheet injection. Each export writes `audit.exported` with format/count/filtered metadata.
+- Add configurable audit retention:
+  - Migration `20261231000001_audit_retention.sql` creates singleton `audit_settings` with default 90 days (validated 1–3650).
+  - Superadmin-only `GET`/`PUT /api/v1/admin/audit-settings` (PUT CSRF-protected) validates retention, immediately prunes expired audit rows in the same transaction, records `audit.retention_updated` with `deleted_events`, and returns updated settings.
+  - Add hourly background cleanup scheduler (also runs at startup) `spawn_audit_retention_scheduler` / `run_audit_retention_tick`, wired into `main.rs` and exported from the library; expired rows older than `strftime('-N days')` are deleted.
+  - `/admin` Security audit log adds Export CSV / Export JSON links using current filters, superadmin retention form with current/updated timestamp and success/error feedback, and labels for `audit.exported`/`audit.retention_updated`.
+- Add unit tests for CSV cell escaping/formula guards and integration tests covering CSV/JSON exports, filter application, headers/filename, formula guard, audit events, invalid format, 10,001-row limit, retention defaults/validation/CSRF/permissions, immediate pruning, hourly tick cleanup, and superadmin-only settings. Rust suite is now 149 tests (87 unit, 50 auth integration, 7 HTTP/SPA, 5 setup); Python suite remains 45 tests.
+- Publish the `0.4.0-alpha.17` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.17-local-rootless.md` + `.json`): idle **152.34 MiB** mean total (Stalwart 125.59 + Dmail 26.76), load **150.38 MiB** mean total (Stalwart 121.15 + Dmail 29.23), peak 154.88 MiB, 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+- Update `README.md`, `docs/INSTALL.md`, `docs/architecture.md`, `docs/threat-model.md` (T13), and landing page for audit export/retention.
+
 ### Changed
 
+- Bump the workspace version to `0.4.0-alpha.17`.
 - Split the release workflow's multi-architecture image build across native runners (`ubuntu-latest` for `linux/amd64`, `ubuntu-24.04-arm` for `linux/arm64`) running in parallel, then merge both platform digests into one multi-architecture index before signing the release manifest. Removes QEMU emulation from release builds; signing key and release-asset upload remain isolated in the publish job.
 
 ## [0.4.0-alpha.16] - 2026-12-31

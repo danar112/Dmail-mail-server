@@ -1,7 +1,7 @@
 # Dmail Update Center and verified updates
 
 > [!NOTE]
-> `0.4.0-alpha.16` includes the host-side **`dmail-updater`** service
+> `0.4.0-alpha.17` includes the host-side **`dmail-updater`** service
 > (`scripts/dmail-updater.py`, installer `scripts/install-updater.sh`, example
 > unit `deploy/dmail-updater.service`) alongside the Update Center: signed
 > release verification, pre-update SQLite/config backup, pinned image pull,
@@ -139,7 +139,7 @@ Example `release.json`:
   "commit": "0123456789abcdef0123456789abcdef01234567",
   "image": "ghcr.io/danar112/dmail-mail-server",
   "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "min_updater_version": "0.4.0-alpha.16",
+  "min_updater_version": "0.4.0-alpha.17",
   "compose_schema": 1,
   "stalwart": {
     "version": "1.3.2",
@@ -229,7 +229,7 @@ The host updater listens on a narrow Unix socket (default
      "ok": true,
      "service": "dmail-updater",
      "protocol": 1,
-     "version": "0.4.0-alpha.16",
+     "version": "0.4.0-alpha.17",
      "busy": false,
      "active_run": null
    }

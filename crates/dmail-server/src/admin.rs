@@ -1,9 +1,11 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json,
+    body::Body,
     extract::{Path, Query, State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
+    response::Response,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +32,10 @@ const DEFAULT_AUDIT_LIMIT: i64 = 25;
 const MAX_AUDIT_LIMIT: i64 = 100;
 const MAX_AUDIT_SEARCH_CHARS: usize = 128;
 const MAX_AUDIT_FILTER_CHARS: usize = 32;
+const MAX_AUDIT_EXPORT_ROWS: i64 = 10_000;
+const MIN_AUDIT_RETENTION_DAYS: i64 = 1;
+const MAX_AUDIT_RETENTION_DAYS: i64 = 3_650;
+const AUDIT_RETENTION_INTERVAL_SECS: u64 = 3_600;
 const DEFAULT_MAILBOX_QUOTA_MB: u64 = 1024;
 const MAX_MAILBOX_QUOTA_MB: u64 = 102_400;
 const MAX_MAILBOX_PASSWORD_LENGTH: usize = 128;
@@ -100,6 +106,25 @@ pub(crate) struct AuditLogResponse {
     total: i64,
     limit: i64,
     offset: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AuditExportQuery {
+    format: Option<String>,
+    search: Option<String>,
+    result: Option<String>,
+    actor_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AuditSettingsResponse {
+    retention_days: i64,
+    updated_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateAuditSettingsRequest {
+    retention_days: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -331,60 +356,11 @@ pub(crate) async fn audit_logs(
         .clamp(1, MAX_AUDIT_LIMIT);
     let offset = query.offset.unwrap_or(0).max(0);
 
-    let mut conditions: Vec<AuditCondition> = Vec::new();
-
-    if let Some(search) = normalized_audit_filter(query.search.as_deref(), MAX_AUDIT_SEARCH_CHARS)?
-    {
-        let pattern = format!("%{}%", escape_like_pattern(&search.to_lowercase()));
-        conditions.push(AuditCondition {
-            sql: "(LOWER(action) LIKE ? ESCAPE '\\'
-                   OR LOWER(actor_type) LIKE ? ESCAPE '\\'
-                   OR LOWER(COALESCE(target_type, '')) LIKE ? ESCAPE '\\'
-                   OR LOWER(COALESCE(target_id, '')) LIKE ? ESCAPE '\\'
-                   OR LOWER(result) LIKE ? ESCAPE '\\'
-                   OR LOWER(COALESCE(metadata, '')) LIKE ? ESCAPE '\\')",
-            binds: vec![pattern; 6],
-        });
-    }
-
-    if let Some(result) = normalized_audit_filter(query.result.as_deref(), MAX_AUDIT_FILTER_CHARS)?
-    {
-        let result = result.to_ascii_lowercase();
-        match result.as_str() {
-            "failed" => conditions.push(AuditCondition {
-                sql: "result IN ('failed', 'failure')",
-                binds: Vec::new(),
-            }),
-            "success" | "failure" => conditions.push(AuditCondition {
-                sql: "result = ?",
-                binds: vec![result],
-            }),
-            other if is_valid_audit_identifier(other) => conditions.push(AuditCondition {
-                sql: "result = ?",
-                binds: vec![other.to_owned()],
-            }),
-            _ => {
-                return Err(ApiError::bad_request(
-                    "Audit result filter must be a short alphanumeric value.",
-                ));
-            }
-        }
-    }
-
-    if let Some(actor_type) =
-        normalized_audit_filter(query.actor_type.as_deref(), MAX_AUDIT_FILTER_CHARS)?
-    {
-        let actor_type = actor_type.to_ascii_lowercase();
-        if !is_valid_audit_identifier(&actor_type) {
-            return Err(ApiError::bad_request(
-                "Audit actor filter must be a short alphanumeric value.",
-            ));
-        }
-        conditions.push(AuditCondition {
-            sql: "actor_type = ?",
-            binds: vec![actor_type],
-        });
-    }
+    let conditions = build_audit_conditions(
+        query.search.as_deref(),
+        query.result.as_deref(),
+        query.actor_type.as_deref(),
+    )?;
 
     let mut count_builder = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM audit_logs");
     apply_audit_conditions(&mut count_builder, &conditions);
@@ -428,6 +404,377 @@ pub(crate) async fn audit_logs(
         limit,
         offset,
     }))
+}
+
+pub(crate) async fn export_audit_logs(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    query: Result<Query<AuditExportQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::bad_request("Query parameters are invalid."))?;
+    let format = query
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("csv")
+        .to_ascii_lowercase();
+    if !matches!(format.as_str(), "csv" | "json") {
+        return Err(ApiError::bad_request(
+            "Export format must be `csv` or `json`.",
+        ));
+    }
+    let conditions = build_audit_conditions(
+        query.search.as_deref(),
+        query.result.as_deref(),
+        query.actor_type.as_deref(),
+    )?;
+
+    let mut count_builder = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM audit_logs");
+    apply_audit_conditions(&mut count_builder, &conditions);
+    let total: i64 = count_builder
+        .build_query_scalar::<i64>()
+        .fetch_one(&state.db)
+        .await?;
+    if total > MAX_AUDIT_EXPORT_ROWS {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "audit_export_too_large",
+            format!(
+                "{total} audit events match; narrow the filters to export at most {MAX_AUDIT_EXPORT_ROWS} events."
+            ),
+        ));
+    }
+
+    let mut list_builder = QueryBuilder::<Sqlite>::new(
+        "SELECT id, actor_type, actor_id, action, target_type, target_id, result, metadata, created_at
+         FROM audit_logs",
+    );
+    apply_audit_conditions(&mut list_builder, &conditions);
+    list_builder
+        .push(" ORDER BY id DESC LIMIT ")
+        .push_bind(MAX_AUDIT_EXPORT_ROWS);
+    let rows = list_builder.build().fetch_all(&state.db).await?;
+    let items = rows
+        .iter()
+        .map(|row| {
+            Ok(AuditLogItem {
+                id: row.try_get("id")?,
+                actor_type: row.try_get("actor_type")?,
+                actor_id: row.try_get("actor_id")?,
+                action: row.try_get("action")?,
+                target_type: row.try_get("target_type")?,
+                target_id: row.try_get("target_id")?,
+                result: row.try_get("result")?,
+                metadata: row.try_get("metadata")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect::<Result<Vec<AuditLogItem>, sqlx::Error>>()?;
+
+    let count = items.len();
+    let generated_at = format_rfc3339(SystemTime::now());
+    let body = if format == "csv" {
+        render_audit_csv(&items)
+    } else {
+        serde_json::to_string(&json!({
+            "generated_at": generated_at,
+            "total": total,
+            "count": count,
+            "items": items
+        }))
+        .map_err(|_| ApiError::internal())?
+    };
+
+    let filtered = query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+        || query
+            .result
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+        || query
+            .actor_type
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+    let metadata = json!({
+        "format": format,
+        "count": count,
+        "filtered": filtered
+    })
+    .to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "audit.exported",
+            target_type: "audit_logs",
+            target_id: &format,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(
+        actor = admin.admin_id,
+        format = %format,
+        count,
+        filtered,
+        "audit log exported"
+    );
+
+    let epoch_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let filename = format!("dmail-audit-{epoch_secs}.{format}");
+    let content_type = if format == "csv" {
+        "text/csv; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(body))
+        .map_err(|_| ApiError::internal())
+}
+
+fn render_audit_csv(items: &[AuditLogItem]) -> String {
+    let mut output = String::from(
+        "id,created_at,actor_type,actor_id,action,target_type,target_id,result,metadata\n",
+    );
+    for item in items {
+        let cells = [
+            item.id.to_string(),
+            item.created_at.clone(),
+            item.actor_type.clone(),
+            item.actor_id
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            item.action.clone(),
+            item.target_type.clone().unwrap_or_default(),
+            item.target_id.clone().unwrap_or_default(),
+            item.result.clone(),
+            item.metadata.clone().unwrap_or_default(),
+        ];
+        let line = cells
+            .iter()
+            .map(|cell| csv_escape_cell(cell))
+            .collect::<Vec<_>>()
+            .join(",");
+        output.push_str(&line);
+        output.push('\n');
+    }
+    output
+}
+
+fn csv_escape_cell(value: &str) -> String {
+    let guarded = if value
+        .chars()
+        .next()
+        .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+pub(crate) async fn get_audit_settings(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+) -> Result<Json<AuditSettingsResponse>, ApiError> {
+    require_superadmin(&admin)?;
+    Ok(Json(load_audit_settings(&state.db).await?))
+}
+
+pub(crate) async fn update_audit_settings(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    headers: HeaderMap,
+    payload: Result<Json<UpdateAuditSettingsRequest>, JsonRejection>,
+) -> Result<Json<AuditSettingsResponse>, ApiError> {
+    require_superadmin(&admin)?;
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    if !(MIN_AUDIT_RETENTION_DAYS..=MAX_AUDIT_RETENTION_DAYS).contains(&payload.retention_days) {
+        return Err(ApiError::bad_request(format!(
+            "Audit retention must be between {MIN_AUDIT_RETENTION_DAYS} and {MAX_AUDIT_RETENTION_DAYS} days."
+        )));
+    }
+
+    let cutoff = format!("-{} days", payload.retention_days);
+    let mut transaction = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE audit_settings
+         SET retention_days = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = 1",
+    )
+    .bind(payload.retention_days)
+    .execute(&mut *transaction)
+    .await?;
+    let deleted_events = sqlx::query(
+        "DELETE FROM audit_logs
+         WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+    )
+    .bind(&cutoff)
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
+    let metadata = json!({
+        "retention_days": payload.retention_days,
+        "deleted_events": deleted_events
+    })
+    .to_string();
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "audit.retention_updated",
+            target_type: "audit_settings",
+            target_id: "1",
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(
+        actor = admin.admin_id,
+        retention_days = payload.retention_days,
+        deleted_events,
+        "audit retention policy updated"
+    );
+    Ok(Json(load_audit_settings(&state.db).await?))
+}
+
+async fn load_audit_settings(db: &SqlitePool) -> Result<AuditSettingsResponse, ApiError> {
+    let row = sqlx::query("SELECT retention_days, updated_at FROM audit_settings WHERE id = 1")
+        .fetch_one(db)
+        .await?;
+    Ok(AuditSettingsResponse {
+        retention_days: row.try_get("retention_days")?,
+        updated_at: Some(row.try_get("updated_at")?),
+    })
+}
+
+/// Delete audit events older than the configured retention window.
+pub async fn run_audit_retention_tick(state: AppState) -> Result<u64, ApiError> {
+    let settings = load_audit_settings(&state.db).await?;
+    let cutoff = format!("-{} days", settings.retention_days);
+    let deleted = sqlx::query(
+        "DELETE FROM audit_logs
+         WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+    )
+    .bind(&cutoff)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if deleted > 0 {
+        tracing::info!(
+            deleted,
+            retention_days = settings.retention_days,
+            "pruned expired audit events"
+        );
+    }
+    Ok(deleted)
+}
+
+/// Spawn the hourly audit-retention cleanup task.
+pub fn spawn_audit_retention_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(Duration::from_secs(AUDIT_RETENTION_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = run_audit_retention_tick(state.clone()).await {
+                tracing::warn!(?error, "audit retention tick failed");
+            }
+        }
+    });
+}
+
+fn build_audit_conditions(
+    search: Option<&str>,
+    result: Option<&str>,
+    actor_type: Option<&str>,
+) -> Result<Vec<AuditCondition>, ApiError> {
+    let mut conditions: Vec<AuditCondition> = Vec::new();
+
+    if let Some(search) = normalized_audit_filter(search, MAX_AUDIT_SEARCH_CHARS)? {
+        let pattern = format!("%{}%", escape_like_pattern(&search.to_lowercase()));
+        conditions.push(AuditCondition {
+            sql: "(LOWER(action) LIKE ? ESCAPE '\\'
+                   OR LOWER(actor_type) LIKE ? ESCAPE '\\'
+                   OR LOWER(COALESCE(target_type, '')) LIKE ? ESCAPE '\\'
+                   OR LOWER(COALESCE(target_id, '')) LIKE ? ESCAPE '\\'
+                   OR LOWER(result) LIKE ? ESCAPE '\\'
+                   OR LOWER(COALESCE(metadata, '')) LIKE ? ESCAPE '\\')",
+            binds: vec![pattern; 6],
+        });
+    }
+
+    if let Some(result) = normalized_audit_filter(result, MAX_AUDIT_FILTER_CHARS)? {
+        let result = result.to_ascii_lowercase();
+        match result.as_str() {
+            "failed" => conditions.push(AuditCondition {
+                sql: "result IN ('failed', 'failure')",
+                binds: Vec::new(),
+            }),
+            "success" | "failure" => conditions.push(AuditCondition {
+                sql: "result = ?",
+                binds: vec![result],
+            }),
+            other if is_valid_audit_identifier(other) => conditions.push(AuditCondition {
+                sql: "result = ?",
+                binds: vec![other.to_owned()],
+            }),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Audit result filter must be a short alphanumeric value.",
+                ));
+            }
+        }
+    }
+
+    if let Some(actor_type) = normalized_audit_filter(actor_type, MAX_AUDIT_FILTER_CHARS)? {
+        let actor_type = actor_type.to_ascii_lowercase();
+        if !is_valid_audit_identifier(&actor_type) {
+            return Err(ApiError::bad_request(
+                "Audit actor filter must be a short alphanumeric value.",
+            ));
+        }
+        conditions.push(AuditCondition {
+            sql: "actor_type = ?",
+            binds: vec![actor_type],
+        });
+    }
+
+    Ok(conditions)
 }
 
 struct AuditCondition {
@@ -1610,5 +1957,15 @@ mod tests {
         assert_eq!(first, "dmail-ed25519-1700000000-00010203");
         assert_eq!(second, "dmail-rsa-1700000000-ff1000ab");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn escapes_csv_cells_and_formula_prefixes() {
+        assert_eq!(csv_escape_cell("plain"), "plain");
+        assert_eq!(csv_escape_cell("=1+1"), "'=1+1");
+        assert_eq!(csv_escape_cell("@cmd"), "'@cmd");
+        assert_eq!(csv_escape_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape_cell("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_escape_cell("line1\nline2"), "\"line1\nline2\"");
     }
 }

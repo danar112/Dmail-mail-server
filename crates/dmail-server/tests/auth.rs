@@ -231,6 +231,54 @@ impl TestApp {
         }
     }
 
+    async fn send_raw(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, String) {
+        let mut builder = Request::builder().method(method).uri(path);
+        if !self.cookies.is_empty() {
+            let cookie_header = self
+                .cookies
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            builder = builder.header(header::COOKIE, cookie_header);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request_body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(builder.body(request_body).expect("request should build"))
+            .await
+            .expect("router should respond");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("raw response body should be readable")
+            .to_bytes();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
     async fn send_csrf(&mut self, method: Method, path: &str, body: Option<Value>) -> TestResponse {
         let csrf = self.cookies.get("dmail_csrf").cloned().unwrap_or_default();
         self.send(method, path, body, &[("x-csrf-token", csrf.as_str())])
@@ -1043,6 +1091,309 @@ async fn audit_logs_support_search_result_actor_filters_and_wildcard_escaping() 
     let too_long = app.send(Method::GET, &long_search, None, &[]).await;
     assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
     assert_eq!(too_long.json["code"], "validation_error");
+}
+
+#[tokio::test]
+async fn audit_export_supports_csv_json_filters_and_guards_injection() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    sqlx::query(
+        "INSERT INTO audit_logs
+         (actor_type, actor_id, action, target_type, target_id, result, metadata)
+         VALUES
+         ('admin', 1, 'mailbox.created', 'mailbox', '=SUM(A1:A2)', 'success', '{\"email\":\"alice@example.com\",\"note\":\"line1\\nline2\"}'),
+         ('system', NULL, 'backup.failed', 'backup', 'run1', 'failed', '{\"error\":\"disk full\"}')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let (status, headers, body) = app
+        .send_raw(
+            Method::GET,
+            "/api/v1/admin/audit-logs/export?format=csv&search=mailbox",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    let disposition = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .expect("content-disposition");
+    assert!(disposition.starts_with("attachment; filename=\"dmail-audit-"));
+    assert!(disposition.ends_with(".csv\""));
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(body.starts_with(
+        "id,created_at,actor_type,actor_id,action,target_type,target_id,result,metadata\n"
+    ));
+    assert!(body.contains("'=SUM(A1:A2)"));
+    assert!(body.contains("mailbox.created"));
+    assert!(body.contains("\"\"email\"\":\"\"alice@example.com\"\""));
+    assert!(!body.contains("backup.failed"));
+
+    let (status, headers, body) = app
+        .send_raw(
+            Method::GET,
+            "/api/v1/admin/audit-logs/export?format=json&actor_type=system",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    let disposition = headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .expect("content-disposition");
+    assert!(disposition.ends_with(".json\""));
+    let export: Value = serde_json::from_str(&body).expect("JSON export body");
+    assert_eq!(export["count"], 1);
+    assert_eq!(export["total"], 1);
+    assert_eq!(export["items"][0]["action"], "backup.failed");
+    assert!(
+        export["generated_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    assert!(export.get("items").and_then(Value::as_array).is_some());
+
+    let exports = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=audit.exported&limit=10",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(exports.status, StatusCode::OK);
+    assert_eq!(exports.json["total"], 2);
+    let metadata: Value = serde_json::from_str(
+        exports.json["items"][0]["metadata"]
+            .as_str()
+            .expect("export audit metadata"),
+    )
+    .unwrap();
+    assert_eq!(metadata["format"], "json");
+    assert_eq!(metadata["count"], 1);
+    assert_eq!(metadata["filtered"], true);
+
+    let (status, _, body) = app
+        .send_raw(
+            Method::GET,
+            "/api/v1/admin/audit-logs/export?format=xml",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("validation_error"));
+
+    sqlx::query(
+        "WITH digits(d) AS (VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9)),
+         nums AS (
+             SELECT a.d + b.d * 10 + c.d * 100 + d.d * 1000 + e.d * 10000 AS n
+             FROM digits a CROSS JOIN digits b CROSS JOIN digits c
+             CROSS JOIN digits d CROSS JOIN digits e
+         )
+         INSERT INTO audit_logs (actor_type, action, target_type, target_id, result, metadata)
+         SELECT 'system', 'bulk.export.test', 'bulk', CAST(n AS TEXT), 'success', NULL
+         FROM nums WHERE n BETWEEN 1 AND 10001",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let (status, _, body) = app
+        .send_raw(
+            Method::GET,
+            "/api/v1/admin/audit-logs/export?format=csv&search=bulk.export.test",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(body.contains("audit_export_too_large"));
+    assert!(body.contains("10001"));
+}
+
+#[tokio::test]
+async fn audit_retention_settings_cleanup_and_permissions() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let settings = app
+        .send(Method::GET, "/api/v1/admin/audit-settings", None, &[])
+        .await;
+    assert_eq!(settings.status, StatusCode::OK);
+    assert_eq!(settings.json["retention_days"], 90);
+    assert!(settings.json["updated_at"].as_str().is_some());
+
+    sqlx::query(
+        "INSERT INTO audit_logs (actor_type, action, result, created_at)
+         VALUES ('system', 'old.event', 'success', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-100 days'))",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO audit_logs (actor_type, action, result) VALUES ('system', 'recent.event', 'success')")
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let deleted = dmail_server::run_audit_retention_tick(app.state.clone())
+        .await
+        .expect("retention tick should succeed");
+    assert_eq!(deleted, 1);
+    let old = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=old.event",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(old.json["total"], 0);
+    let recent = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=recent.event",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(recent.json["total"], 1);
+
+    sqlx::query(
+        "INSERT INTO audit_logs (actor_type, action, result, created_at)
+         VALUES ('system', 'mid.event', 'success', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-40 days'))",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let missing_csrf = app
+        .send(
+            Method::PUT,
+            "/api/v1/admin/audit-settings",
+            Some(json!({ "retention_days": 30 })),
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    for invalid in [0, -1, 3651] {
+        let response = app
+            .send_csrf(
+                Method::PUT,
+                "/api/v1/admin/audit-settings",
+                Some(json!({ "retention_days": invalid })),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST);
+        assert_eq!(response.json["code"], "validation_error");
+    }
+
+    let updated = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/audit-settings",
+            Some(json!({ "retention_days": 30 })),
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.json);
+    assert_eq!(updated.json["retention_days"], 30);
+    let mid = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=mid.event",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(mid.json["total"], 0);
+    let audit = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=retention_updated&limit=5",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert_eq!(audit.json["total"], 1);
+    assert_eq!(audit.json["items"][0]["action"], "audit.retention_updated");
+    let metadata: Value = serde_json::from_str(
+        audit.json["items"][0]["metadata"]
+            .as_str()
+            .expect("retention audit metadata"),
+    )
+    .unwrap();
+    assert_eq!(metadata["retention_days"], 30);
+    assert_eq!(metadata["deleted_events"], 1);
+
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/admins",
+            Some(json!({
+                "name": "Regular Admin",
+                "email": "regular@example.com",
+                "password": "another correct horse battery",
+                "role": "admin"
+            })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let logout = app
+        .send_csrf(Method::POST, "/api/v1/auth/logout", None)
+        .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let login = app
+        .login_as("regular@example.com", "another correct horse battery")
+        .await;
+    assert_eq!(login.status, StatusCode::OK);
+    complete_totp_enrollment(&mut app).await;
+    let forbidden_get = app
+        .send(Method::GET, "/api/v1/admin/audit-settings", None, &[])
+        .await;
+    assert_eq!(forbidden_get.status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden_get.json["code"], "forbidden");
+    let forbidden_put = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/audit-settings",
+            Some(json!({ "retention_days": 14 })),
+        )
+        .await;
+    assert_eq!(forbidden_put.status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden_put.json["code"], "forbidden");
 }
 
 fn temp_test_dir(label: &str) -> PathBuf {
@@ -9913,7 +10264,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.16");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.17");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -10389,7 +10740,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.16");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.17");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -10942,7 +11293,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.16");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.17");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

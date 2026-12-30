@@ -109,12 +109,20 @@ class RepositoryTrustTests(unittest.TestCase):
             self.assertIn(ecosystem, dependabot)
 
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("platforms: linux/amd64,linux/arm64", release)
-        self.assertIn("registry: ghcr.io", release)
-        self.assertIn("sbom: true", release)
-        self.assertIn("provenance: mode=max", release)
-        self.assertIn("DMAIL_RELEASE_SIGNING_KEY", release)
-        self.assertIn("scripts/release_manifest.py", release)
+        for token in (
+            "platform: linux/amd64",
+            "platform: linux/arm64",
+            "runner: ubuntu-latest",
+            "runner: ubuntu-24.04-arm",
+            "platforms: ${{ matrix.platform }}",
+            "registry: ghcr.io",
+            "sbom: true",
+            "provenance: mode=max",
+            "DMAIL_RELEASE_SIGNING_KEY",
+            "scripts/release_manifest.py",
+            "imagetools create",
+        ):
+            self.assertIn(token, release)
 
     def test_deploy_reverse_proxy_and_autoconfig_examples(self):
         nginx = (ROOT / "deploy/nginx/dmail.conf").read_text()
