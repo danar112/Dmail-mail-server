@@ -39,6 +39,21 @@ export type DomainDnsCheckResponse = {
 	checks: DoctorCheck[];
 };
 
+export type DkimSignatureInfo = {
+	id: string;
+	selector: string;
+	key_type: string;
+	stage: string;
+	created_at: string | null;
+};
+
+export type DkimRotationResponse = {
+	domain: Domain;
+	new_keys: DkimSignatureInfo[];
+	retiring_keys: DkimSignatureInfo[];
+	removed_keys: number;
+};
+
 export type MailboxAlias = {
 	key: string;
 	name: string;
@@ -541,6 +556,15 @@ export function fetchDomains(): Promise<DomainListResponse> {
 export function checkDomainDns(id: string): Promise<DomainDnsCheckResponse> {
 	return apiRequest<DomainDnsCheckResponse>(
 		`/api/v1/admin/domains/${encodeURIComponent(id)}/dns-check`,
+		{
+			method: 'POST'
+		}
+	);
+}
+
+export function rotateDomainDkim(id: string): Promise<DkimRotationResponse> {
+	return apiRequest<DkimRotationResponse>(
+		`/api/v1/admin/domains/${encodeURIComponent(id)}/dkim/rotate`,
 		{
 			method: 'POST'
 		}

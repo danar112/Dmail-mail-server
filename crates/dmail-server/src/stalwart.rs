@@ -69,6 +69,15 @@ pub struct Domain {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DkimSignatureInfo {
+    pub id: String,
+    pub selector: String,
+    pub key_type: String,
+    pub stage: String,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MailboxAlias {
     pub key: String,
     pub name: String,
@@ -1135,6 +1144,136 @@ impl StalwartClient {
             })?;
 
         parse_domain(domain)
+    }
+
+    /// List DKIM signatures for one domain without requesting private keys.
+    pub async fn list_dkim_signatures(
+        &self,
+        domain_id: &str,
+    ) -> Result<Vec<DkimSignatureInfo>, StalwartError> {
+        let query = self.call("x:DkimSignature/query", json!({})).await?;
+        let ids = extract_ids(&query, "DkimSignature/query")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let get = self
+            .call(
+                "x:DkimSignature/get",
+                json!({
+                    "ids": ids,
+                    "properties": ["id", "selector", "stage", "@type", "domainId", "createdAt"]
+                }),
+            )
+            .await?;
+        let list = get.get("list").and_then(Value::as_array).ok_or_else(|| {
+            StalwartError::InvalidResponse("DkimSignature/get has no list".to_owned())
+        })?;
+        list.iter()
+            .filter(|value| value.get("domainId").and_then(Value::as_str) == Some(domain_id))
+            .map(parse_dkim_signature)
+            .collect()
+    }
+
+    /// Create a new active DKIM signature for a domain.
+    pub async fn create_dkim_signature(
+        &self,
+        domain_id: &str,
+        key_type: &str,
+        selector: &str,
+        private_key_pem: &str,
+    ) -> Result<DkimSignatureInfo, StalwartError> {
+        let payload = self
+            .call(
+                "x:DkimSignature/set",
+                json!({
+                    "create": {
+                        "dkim1": {
+                            "@type": key_type,
+                            "domainId": domain_id,
+                            "selector": selector,
+                            "privateKey": {
+                                "@type": "Text",
+                                "secret": private_key_pem
+                            }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        if let Some(error) = set_error(&payload, "dkim1") {
+            return Err(error);
+        }
+        let id = created_id(&payload, "dkim1", "DkimSignature/set")?;
+        Ok(DkimSignatureInfo {
+            id,
+            selector: selector.to_owned(),
+            key_type: key_type.to_owned(),
+            stage: "active".to_owned(),
+            created_at: None,
+        })
+    }
+
+    /// Move one or more DKIM signatures to a lifecycle stage.
+    pub async fn update_dkim_stage(
+        &self,
+        ids: &[String],
+        stage: &str,
+    ) -> Result<(), StalwartError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut update = serde_json::Map::new();
+        for id in ids {
+            update.insert(id.clone(), json!({ "stage": stage }));
+        }
+        let payload = self
+            .call("x:DkimSignature/set", json!({ "update": update }))
+            .await?;
+        for id in ids {
+            check_update_result(&payload, id, "DkimSignature/set")?;
+        }
+        Ok(())
+    }
+
+    /// Delete DKIM signatures by id.
+    pub async fn destroy_dkim_signatures(&self, ids: &[String]) -> Result<(), StalwartError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let payload = self
+            .call("x:DkimSignature/set", json!({ "destroy": ids }))
+            .await?;
+        if let Some(errors) = payload.get("notDestroyed").and_then(Value::as_object) {
+            for id in ids {
+                if let Some(error) = errors.get(id)
+                    && error.get("type").and_then(Value::as_str) != Some("notFound")
+                {
+                    return Err(rejected_error(error));
+                }
+            }
+        }
+        let destroyed = payload
+            .get("destroyed")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for id in ids {
+            let listed = destroyed
+                .iter()
+                .any(|value| value.as_str() == Some(id.as_str()));
+            let not_found = payload
+                .get("notDestroyed")
+                .and_then(|value| value.get(id))
+                .and_then(|error| error.get("type"))
+                .and_then(Value::as_str)
+                == Some("notFound");
+            if !listed && !not_found {
+                return Err(StalwartError::InvalidResponse(
+                    "DkimSignature/set did not confirm deletion".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// List all user mailboxes. Administrator and group accounts are excluded.
@@ -2647,6 +2786,38 @@ fn parse_mailing_list(value: &Value) -> Result<MailingList, StalwartError> {
             .filter(|description| !description.is_empty())
             .map(str::to_owned),
         recipients,
+    })
+}
+
+fn parse_dkim_signature(value: &Value) -> Result<DkimSignatureInfo, StalwartError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("DKIM signature has no id".to_owned()))?
+        .to_owned();
+    let selector = value
+        .get("selector")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("DKIM signature has no selector".to_owned()))?
+        .to_owned();
+    let key_type = value
+        .get("@type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StalwartError::InvalidResponse("DKIM signature has no type".to_owned()))?
+        .to_owned();
+    Ok(DkimSignatureInfo {
+        id,
+        selector,
+        key_type,
+        stage: value
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("active")
+            .to_owned(),
+        created_at: value
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 

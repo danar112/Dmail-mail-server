@@ -58,7 +58,7 @@
 		{
 			title: 'Secure defaults',
 			description:
-				'TOTP-protected admin access, app passwords for mail clients, encrypted secrets, isolated email rendering, and no default credentials.',
+				'TOTP-protected admin access, app passwords for mail clients, encrypted secrets, isolated email rendering, DKIM key rotation, and no default credentials.',
 			icon: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'
 		},
 		{
@@ -326,8 +326,8 @@
 					<h2 class="mt-3 text-2xl font-bold tracking-tight text-slate-950 dark:text-white">Pre-alpha, built in small steps</h2>
 					<p class="mt-3 max-w-2xl text-slate-600 dark:text-slate-300">
 						Pre-release builds are available on GitHub. The admin console covers domains with public
-						DNS verification, mailboxes, aliases, outbound relay, queue/logs, a searchable audit
-						log, and Dmail Doctor; mailbox users can sign in at
+						DNS verification and DKIM key rotation, mailboxes, aliases, outbound relay, queue/logs, a
+						searchable audit log, and Dmail Doctor; mailbox users can sign in at
 						<code class="font-mono text-xs">/account</code> to manage security, preferences,
 						filters, and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
 						webmail MVP with rich-text compose, autosaved drafts, attachments, archive,

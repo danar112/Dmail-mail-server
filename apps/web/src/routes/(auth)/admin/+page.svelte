@@ -36,6 +36,7 @@
 		deleteQueuedMessage,
 		retryQueuedMessage,
 		runBackupNow,
+		rotateDomainDkim,
 		setDomainCatchAll,
 		testBackupConnection,
 		testNotifications,
@@ -55,6 +56,7 @@
 		type AuditLogItem,
 		type BackupDashboard,
 		type BackupTestResult,
+		type DkimRotationResponse,
 		type DoctorCheck,
 		type DoctorReport,
 		type Domain,
@@ -82,6 +84,10 @@
 	let domainDnsChecks = $state<Record<string, DomainDnsCheckResponse>>({});
 	let domainDnsErrors = $state<Record<string, string>>({});
 	let domainDnsBusyId = $state<string | null>(null);
+	let domainDkimRotations = $state<Record<string, DkimRotationResponse>>({});
+	let domainDkimErrors = $state<Record<string, string>>({});
+	let domainDkimConfirmId = $state<string | null>(null);
+	let domainDkimBusyId = $state<string | null>(null);
 	let newDomain = $state('');
 	let creatingDomain = $state(false);
 	let domainFormError = $state('');
@@ -568,6 +574,31 @@
 	function domainDnsCheckList(domainId: string): DomainDnsCheckResponse[] {
 		const check = domainDnsChecks[domainId];
 		return check ? [check] : [];
+	}
+
+	function domainDkimRotationList(domainId: string): DkimRotationResponse[] {
+		const rotation = domainDkimRotations[domainId];
+		return rotation ? [rotation] : [];
+	}
+
+	function toggleDkimConfirm(domainId: string) {
+		domainDkimConfirmId = domainDkimConfirmId === domainId ? null : domainId;
+		domainDkimErrors = { ...domainDkimErrors, [domainId]: '' };
+	}
+
+	async function rotateDkim(domain: Domain) {
+		domainDkimErrors = { ...domainDkimErrors, [domain.id]: '' };
+		domainDkimBusyId = domain.id;
+		try {
+			const rotation = await rotateDomainDkim(domain.id);
+			domainDkimRotations = { ...domainDkimRotations, [domain.id]: rotation };
+			domainDkimConfirmId = null;
+			await refreshDashboard();
+		} catch (error) {
+			domainDkimErrors = { ...domainDkimErrors, [domain.id]: messageFor(error) };
+		} finally {
+			if (domainDkimBusyId === domain.id) domainDkimBusyId = null;
+		}
 	}
 
 	function auditQueryOptions() {
@@ -1921,6 +1952,7 @@
 		'domain.created': 'Domain created',
 		'domain.catch_all_updated': 'Catch-all updated',
 		'domain.dns_checked': 'Domain DNS verified',
+		'domain.dkim_rotated': 'DKIM keys rotated',
 		'mailbox.created': 'Mailbox created',
 		'mailbox.updated': 'Mailbox updated',
 		'mailbox.deleted': 'Mailbox deleted',
@@ -2317,6 +2349,14 @@
 													>
 														{domainDnsBusyId === domain.id ? 'Checking DNS…' : 'Verify public DNS'}
 													</button>
+													<button
+														type="button"
+														class="rounded-lg border border-amber-300 px-2.5 py-1 text-xs font-semibold text-amber-800 transition hover:bg-amber-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-700 dark:text-amber-200 dark:hover:bg-amber-950/40"
+														disabled={domainDkimBusyId === domain.id}
+														onclick={() => toggleDkimConfirm(domain.id)}
+													>
+														{domainDkimBusyId === domain.id ? 'Rotating DKIM…' : 'Rotate DKIM'}
+													</button>
 												</div>
 												{#if domainDnsErrors[domain.id]}
 													<p
@@ -2368,6 +2408,67 @@
 														<p class="mt-2 text-slate-500 dark:text-slate-400">
 															Public DNS checks use the server's configured resolver
 															(DMAIL_DOCTOR_DNS_SERVER or /etc/resolv.conf).
+														</p>
+													</div>
+												{/each}
+												{#if domainDkimConfirmId === domain.id}
+													<div
+														class="mt-2 max-w-xl rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+													>
+														<p class="font-semibold">Rotate DKIM signing keys for {domain.name}?</p>
+														<p class="mt-1 leading-5">
+															Dmail will generate new Ed25519/RSA keys, make them active,
+															move current active keys to retiring, and delete older
+															retiring/retired keys. Publish the new DNS TXT records and keep
+															the retiring selector records for at least the DNS TTL/overlap
+															window before removing them.
+														</p>
+														<div class="mt-2 flex flex-wrap gap-2">
+															<button
+																type="button"
+																class="rounded-lg bg-amber-700 px-3 py-1.5 font-semibold text-white hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
+																disabled={domainDkimBusyId === domain.id}
+																onclick={() => void rotateDkim(domain)}
+															>
+																{domainDkimBusyId === domain.id ? 'Rotating…' : 'Confirm rotate'}
+															</button>
+															<button
+																type="button"
+																class="rounded-lg border border-amber-400 px-3 py-1.5 font-semibold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-950/60"
+																disabled={domainDkimBusyId === domain.id}
+																onclick={() => toggleDkimConfirm(domain.id)}
+															>
+																Cancel
+															</button>
+														</div>
+													</div>
+												{/if}
+												{#if domainDkimErrors[domain.id]}
+													<p
+														role="alert"
+														class="mt-2 max-w-xl rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+													>
+														{domainDkimErrors[domain.id]}
+													</p>
+												{/if}
+												{#each domainDkimRotationList(domain.id) as rotation (rotation.domain.id)}
+													<div
+														class="mt-2 max-w-xl rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
+													>
+														<p class="font-semibold">DKIM keys rotated for {rotation.domain.name}.</p>
+														<p class="mt-1">
+															New active selectors:
+															{rotation.new_keys.map((key) => key.selector).join(', ')}
+														</p>
+														{#if rotation.retiring_keys.length > 0}
+															<p class="mt-1">
+																Retiring selectors (keep DNS records during overlap):
+																{rotation.retiring_keys.map((key) => key.selector).join(', ')}
+															</p>
+														{/if}
+														<p class="mt-1">
+															Removed older keys: {rotation.removed_keys}. Update DNS TXT
+															records from DNS records above before removing old records.
 														</p>
 													</div>
 												{/each}

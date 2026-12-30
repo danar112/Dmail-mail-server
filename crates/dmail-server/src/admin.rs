@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json,
@@ -20,8 +20,8 @@ use crate::{
     password::hash_password,
     setup::ValidatedAdmin,
     stalwart::{
-        Domain, Mailbox, MailboxChanges, MailingList, MailingListChanges, NewMailbox,
-        NewMailingList, StalwartClient, StalwartError, normalize_domain_name,
+        DkimSignatureInfo, Domain, Mailbox, MailboxChanges, MailingList, MailingListChanges,
+        NewMailbox, NewMailingList, StalwartClient, StalwartError, normalize_domain_name,
         normalize_email_address, normalize_mailbox_name,
     },
 };
@@ -119,6 +119,14 @@ pub(crate) struct DomainDnsCheckResponse {
     generated_at: String,
     summary: DoctorSummary,
     checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DkimRotationResponse {
+    domain: Domain,
+    new_keys: Vec<DkimSignatureInfo>,
+    retiring_keys: Vec<DkimSignatureInfo>,
+    removed_keys: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -595,6 +603,245 @@ pub(crate) async fn check_domain_dns(
         summary,
         checks,
     }))
+}
+
+pub(crate) async fn rotate_domain_dkim(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(domain_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<DkimRotationResponse>, ApiError> {
+    verify_csrf(&headers)?;
+    let client = require_stalwart(&state)?;
+    let domain = client
+        .get_domain(&domain_id)
+        .await
+        .map_err(map_stalwart_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "domain_not_found",
+                "Domain not found.",
+            )
+        })?;
+    let existing = client
+        .list_dkim_signatures(&domain.id)
+        .await
+        .map_err(map_stalwart_error)?;
+    let key_types = dkim_rotation_key_types(&existing)
+        .map_err(|message| ApiError::conflict("dkim_rotation_blocked", message))?;
+
+    let mut generated = Vec::with_capacity(key_types.len());
+    for key_type in &key_types {
+        let nonce = crate::crypto::random_bytes::<4>().map_err(|error| {
+            tracing::error!(%error, "could not generate DKIM selector nonce");
+            dkim_key_generation_error()
+        })?;
+        let epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ApiError::internal())?
+            .as_secs();
+        let selector = new_dkim_selector(key_type, epoch_secs, nonce);
+        let private_key = generate_dkim_private_key(key_type).await?;
+        generated.push((*key_type, selector, private_key));
+    }
+
+    let active_ids: Vec<String> = existing
+        .iter()
+        .filter(|signature| signature.stage == "active")
+        .map(|signature| signature.id.clone())
+        .collect();
+
+    let mut created: Vec<DkimSignatureInfo> = Vec::with_capacity(generated.len());
+    for (key_type, selector, private_key) in &generated {
+        match client
+            .create_dkim_signature(&domain.id, key_type, selector, private_key)
+            .await
+        {
+            Ok(info) => created.push(info),
+            Err(error) => {
+                let new_ids: Vec<String> = created.iter().map(|key| key.id.clone()).collect();
+                if let Err(cleanup_error) = client.destroy_dkim_signatures(&new_ids).await {
+                    tracing::warn!(%cleanup_error, domain_id = %domain.id, "could not clean up partially created DKIM keys");
+                }
+                return Err(map_stalwart_error(error));
+            }
+        }
+    }
+
+    if !active_ids.is_empty()
+        && let Err(error) = client.update_dkim_stage(&active_ids, "retiring").await
+    {
+        let new_ids: Vec<String> = created.iter().map(|key| key.id.clone()).collect();
+        if let Err(cleanup_error) = client.destroy_dkim_signatures(&new_ids).await {
+            tracing::warn!(%cleanup_error, domain_id = %domain.id, "could not clean up DKIM keys after stage update failure");
+        }
+        return Err(map_stalwart_error(error));
+    }
+
+    let obsolete_ids: Vec<String> = existing
+        .iter()
+        .filter(|signature| matches!(signature.stage.as_str(), "retiring" | "retired"))
+        .map(|signature| signature.id.clone())
+        .collect();
+    let mut removed_keys = 0;
+    if !obsolete_ids.is_empty() {
+        match client.destroy_dkim_signatures(&obsolete_ids).await {
+            Ok(()) => removed_keys = obsolete_ids.len(),
+            Err(error) => {
+                tracing::warn!(%error, domain_id = %domain.id, "could not delete old retiring DKIM keys");
+            }
+        }
+    }
+
+    if let Err(error) = client.reload_settings().await {
+        let _ = client.update_dkim_stage(&active_ids, "active").await;
+        let new_ids: Vec<String> = created.iter().map(|key| key.id.clone()).collect();
+        let _ = client.destroy_dkim_signatures(&new_ids).await;
+        let _ = client.reload_settings().await;
+        return Err(map_stalwart_error(error));
+    }
+
+    let refreshed_domain = client
+        .get_domain(&domain.id)
+        .await
+        .map_err(map_stalwart_error)?
+        .unwrap_or(domain);
+    let mut retiring_keys: Vec<DkimSignatureInfo> = existing
+        .iter()
+        .filter(|signature| signature.stage == "active")
+        .cloned()
+        .collect();
+    for key in &mut retiring_keys {
+        key.stage = "retiring".to_owned();
+    }
+
+    let metadata = json!({
+        "domain": refreshed_domain.name,
+        "new_selectors": created.iter().map(|key| key.selector.as_str()).collect::<Vec<_>>(),
+        "key_types": key_types,
+        "retiring_count": retiring_keys.len(),
+        "removed_count": removed_keys
+    })
+    .to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "domain.dkim_rotated",
+            target_type: "domain",
+            target_id: &refreshed_domain.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    let new_selectors: Vec<&str> = created.iter().map(|key| key.selector.as_str()).collect();
+    tracing::info!(
+        actor = admin.admin_id,
+        domain_id = %refreshed_domain.id,
+        ?new_selectors,
+        retiring_count = retiring_keys.len(),
+        removed_keys,
+        "domain DKIM keys rotated"
+    );
+
+    Ok(Json(DkimRotationResponse {
+        domain: refreshed_domain,
+        new_keys: created,
+        retiring_keys,
+        removed_keys,
+    }))
+}
+
+fn dkim_rotation_key_types(existing: &[DkimSignatureInfo]) -> Result<Vec<&'static str>, String> {
+    let mut key_types = Vec::new();
+    for signature in existing
+        .iter()
+        .filter(|signature| signature.stage == "active")
+    {
+        let key_type = match signature.key_type.as_str() {
+            "Dkim1Ed25519Sha256" => "Dkim1Ed25519Sha256",
+            "Dkim1RsaSha256" => "Dkim1RsaSha256",
+            other => {
+                return Err(format!(
+                    "Active DKIM key `{}` uses unsupported type `{other}`. Rotate it manually in Stalwart first.",
+                    signature.selector
+                ));
+            }
+        };
+        if !key_types.contains(&key_type) {
+            key_types.push(key_type);
+        }
+    }
+    if key_types.is_empty() {
+        key_types.push("Dkim1Ed25519Sha256");
+        key_types.push("Dkim1RsaSha256");
+    }
+    Ok(key_types)
+}
+
+fn new_dkim_selector(key_type: &str, epoch_secs: u64, nonce: [u8; 4]) -> String {
+    let short = match key_type {
+        "Dkim1Ed25519Sha256" => "ed25519",
+        "Dkim1RsaSha256" => "rsa",
+        _ => "key",
+    };
+    format!(
+        "dmail-{short}-{epoch_secs}-{:02x}{:02x}{:02x}{:02x}",
+        nonce[0], nonce[1], nonce[2], nonce[3]
+    )
+}
+
+fn dkim_key_generation_error() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "dkim_key_generation_failed",
+        "Could not generate a new DKIM key. Ensure openssl is available in the Dmail container.",
+    )
+}
+
+async fn generate_dkim_private_key(key_type: &str) -> Result<String, ApiError> {
+    let mut command = tokio::process::Command::new("openssl");
+    command.arg("genpkey");
+    match key_type {
+        "Dkim1Ed25519Sha256" => {
+            command.arg("-algorithm").arg("ED25519");
+        }
+        "Dkim1RsaSha256" => {
+            command
+                .arg("-algorithm")
+                .arg("RSA")
+                .arg("-pkeyopt")
+                .arg("rsa_keygen_bits:2048");
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "Unsupported DKIM key type for rotation.",
+            ));
+        }
+    }
+    command.kill_on_drop(true);
+    let output = command.output().await.map_err(|error| {
+        tracing::error!(%error, "could not run openssl for DKIM key generation");
+        dkim_key_generation_error()
+    })?;
+    if !output.status.success() || output.stdout.is_empty() {
+        tracing::error!(status = %output.status, "openssl DKIM key generation failed");
+        return Err(dkim_key_generation_error());
+    }
+    let pem = String::from_utf8(output.stdout).map_err(|_| dkim_key_generation_error())?;
+    const PEM_BEGIN: &str = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    const PEM_END: &str = concat!("-----END ", "PRIVATE KEY-----");
+    if !pem.contains(PEM_BEGIN) || !pem.contains(PEM_END) {
+        tracing::error!("openssl did not return a PKCS#8 private key");
+        return Err(dkim_key_generation_error());
+    }
+    Ok(pem)
 }
 
 pub(crate) async fn list_mailboxes(
@@ -1315,5 +1562,53 @@ mod tests {
             Some("alice".to_owned())
         );
         assert!(normalized_audit_filter(Some("123456789"), 8).is_err());
+    }
+
+    fn dkim_key(id: &str, key_type: &str, stage: &str) -> DkimSignatureInfo {
+        DkimSignatureInfo {
+            id: id.to_owned(),
+            selector: format!("selector-{id}"),
+            key_type: key_type.to_owned(),
+            stage: stage.to_owned(),
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn chooses_rotation_key_types_from_active_keys_or_defaults() {
+        assert_eq!(
+            dkim_rotation_key_types(&[]).unwrap(),
+            vec!["Dkim1Ed25519Sha256", "Dkim1RsaSha256"]
+        );
+        assert_eq!(
+            dkim_rotation_key_types(&[
+                dkim_key("a", "Dkim1RsaSha256", "active"),
+                dkim_key("b", "Dkim1Ed25519Sha256", "retiring"),
+                dkim_key("c", "Dkim1RsaSha256", "retiring"),
+            ])
+            .unwrap(),
+            vec!["Dkim1RsaSha256"]
+        );
+        assert_eq!(
+            dkim_rotation_key_types(&[
+                dkim_key("a", "Dkim1RsaSha256", "active"),
+                dkim_key("b", "Dkim1RsaSha256", "active"),
+                dkim_key("c", "Dkim1Ed25519Sha256", "active"),
+            ])
+            .unwrap(),
+            vec!["Dkim1RsaSha256", "Dkim1Ed25519Sha256"]
+        );
+        let error = dkim_rotation_key_types(&[dkim_key("x", "Dkim2MlDsa44", "active")])
+            .expect_err("unsupported active type should be rejected");
+        assert!(error.contains("unsupported type"));
+    }
+
+    #[test]
+    fn builds_unique_dkim_selectors() {
+        let first = new_dkim_selector("Dkim1Ed25519Sha256", 1_700_000_000, [0, 1, 2, 3]);
+        let second = new_dkim_selector("Dkim1RsaSha256", 1_700_000_000, [255, 16, 0, 171]);
+        assert_eq!(first, "dmail-ed25519-1700000000-00010203");
+        assert_eq!(second, "dmail-rsa-1700000000-ff1000ab");
+        assert_ne!(first, second);
     }
 }

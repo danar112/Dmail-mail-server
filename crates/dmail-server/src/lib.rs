@@ -247,6 +247,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             post(admin::check_domain_dns),
         )
         .route(
+            "/admin/domains/{id}/dkim/rotate",
+            post(admin::rotate_domain_dkim),
+        )
+        .route(
             "/admin/mailboxes",
             get(admin::list_mailboxes).post(admin::create_mailbox),
         )

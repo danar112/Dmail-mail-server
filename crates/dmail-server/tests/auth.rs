@@ -1059,6 +1059,8 @@ fn temp_test_dir(label: &str) -> PathBuf {
 #[derive(Clone, Default)]
 struct FakeStalwart {
     domains: Arc<Mutex<Vec<Value>>>,
+    dkim_signatures: Arc<Mutex<Vec<Value>>>,
+    dkim_counter: Arc<std::sync::atomic::AtomicUsize>,
     mailboxes: Arc<Mutex<Vec<Value>>>,
     mailing_lists: Arc<Mutex<Vec<Value>>>,
     routes: Arc<Mutex<Vec<Value>>>,
@@ -1087,6 +1089,46 @@ struct FakeStalwart {
     inbound_throttles: Arc<Mutex<Vec<Value>>>,
     throttle_counter: Arc<std::sync::atomic::AtomicUsize>,
     submission_reject: Arc<Mutex<Option<String>>>,
+}
+
+fn refresh_fake_dkim_zone(state: &FakeStalwart) {
+    let signatures = state
+        .dkim_signatures
+        .lock()
+        .expect("fake DKIM signatures lock")
+        .clone();
+    let mut domains = state.domains.lock().expect("fake domains lock");
+    for domain in domains.iter_mut() {
+        let domain_id = domain["id"].as_str().unwrap_or_default().to_owned();
+        let name = domain["name"].as_str().unwrap_or_default().to_owned();
+        let mut lines: Vec<String> = domain["dnsZoneFile"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.contains("._domainkey."))
+            .map(str::to_owned)
+            .collect();
+        for signature in signatures.iter().filter(|signature| {
+            signature["domainId"].as_str() == Some(domain_id.as_str())
+                && signature["stage"].as_str() != Some("retired")
+        }) {
+            let selector = signature["selector"].as_str().unwrap_or("selector");
+            let algorithm = if signature["@type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("ed25519")
+            {
+                "ed25519"
+            } else {
+                "rsa"
+            };
+            lines.push(format!(
+                "{selector}._domainkey.{name}. IN TXT \"v=DKIM1; k={algorithm}; p=fake\""
+            ));
+        }
+        domain["dnsZoneFile"] = json!(lines.join("\n"));
+    }
 }
 
 fn fake_basic_matches(headers: &HeaderMap, state: &FakeStalwart) -> bool {
@@ -2530,6 +2572,129 @@ async fn fake_jmap(
                 }
             }
         }
+        "x:DkimSignature/query" => {
+            let signatures = state
+                .dkim_signatures
+                .lock()
+                .expect("fake DKIM signatures lock");
+            let ids: Vec<Value> = signatures.iter().map(|item| item["id"].clone()).collect();
+            json!({ "ids": ids })
+        }
+        "x:DkimSignature/get" => {
+            let signatures = state
+                .dkim_signatures
+                .lock()
+                .expect("fake DKIM signatures lock");
+            let ids = arguments["ids"].as_array().cloned().unwrap_or_default();
+            let properties = arguments.get("properties").and_then(Value::as_array);
+            let list: Vec<Value> = signatures
+                .iter()
+                .filter(|item| ids.contains(&item["id"]))
+                .map(|item| {
+                    if let Some(properties) = properties {
+                        let mut projected = serde_json::Map::new();
+                        for property in properties {
+                            let Some(name) = property.as_str() else {
+                                continue;
+                            };
+                            if let Some(value) = item.get(name) {
+                                projected.insert(name.to_owned(), value.clone());
+                            }
+                        }
+                        Value::Object(projected)
+                    } else {
+                        item.clone()
+                    }
+                })
+                .collect();
+            json!({ "list": list, "notFound": [] })
+        }
+        "x:DkimSignature/set" => {
+            if let Some(create) = arguments.get("create").and_then(Value::as_object) {
+                let mut signatures = state
+                    .dkim_signatures
+                    .lock()
+                    .expect("fake DKIM signatures lock");
+                let mut created = serde_json::Map::new();
+                for (key, value) in create {
+                    let counter = state
+                        .dkim_counter
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1;
+                    let id = format!("dk{counter}");
+                    let mut signature = value.clone();
+                    signature["id"] = json!(id);
+                    if signature.get("stage").is_none() {
+                        signature["stage"] = json!("active");
+                    }
+                    signature["createdAt"] = json!("2026-12-31T00:00:00Z");
+                    signatures.push(signature);
+                    created.insert(key.clone(), json!({ "id": id }));
+                }
+                drop(signatures);
+                refresh_fake_dkim_zone(&state);
+                json!({ "created": created })
+            } else if let Some(update) = arguments.get("update").and_then(Value::as_object) {
+                let mut signatures = state
+                    .dkim_signatures
+                    .lock()
+                    .expect("fake DKIM signatures lock");
+                let mut updated = serde_json::Map::new();
+                let mut not_updated = serde_json::Map::new();
+                for (id, patch) in update {
+                    let Some(signature) = signatures
+                        .iter_mut()
+                        .find(|item| item["id"].as_str() == Some(id.as_str()))
+                    else {
+                        not_updated.insert(
+                            id.clone(),
+                            json!({ "type": "notFound", "description": "DKIM signature not found." }),
+                        );
+                        continue;
+                    };
+                    if let (Some(signature), Some(patch)) =
+                        (signature.as_object_mut(), patch.as_object())
+                    {
+                        for (field, value) in patch {
+                            signature.insert(field.clone(), value.clone());
+                        }
+                    }
+                    updated.insert(id.clone(), Value::Null);
+                }
+                drop(signatures);
+                refresh_fake_dkim_zone(&state);
+                json!({ "updated": updated, "notUpdated": not_updated })
+            } else if let Some(destroy) = arguments.get("destroy").and_then(Value::as_array) {
+                let mut signatures = state
+                    .dkim_signatures
+                    .lock()
+                    .expect("fake DKIM signatures lock");
+                let mut destroyed = Vec::new();
+                let mut not_destroyed = serde_json::Map::new();
+                for id in destroy {
+                    let Some(id) = id.as_str() else {
+                        continue;
+                    };
+                    if let Some(position) = signatures
+                        .iter()
+                        .position(|item| item["id"].as_str() == Some(id))
+                    {
+                        signatures.remove(position);
+                        destroyed.push(json!(id));
+                    } else {
+                        not_destroyed.insert(
+                            id.to_owned(),
+                            json!({ "type": "notFound", "description": "DKIM signature not found." }),
+                        );
+                    }
+                }
+                drop(signatures);
+                refresh_fake_dkim_zone(&state);
+                json!({ "destroyed": destroyed, "notDestroyed": not_destroyed })
+            } else {
+                json!({})
+            }
+        }
         "x:MailingList/query" => {
             let lists = state.mailing_lists.lock().expect("fake lists lock");
             let ids: Vec<Value> = lists.iter().map(|list| list["id"].clone()).collect();
@@ -3464,6 +3629,194 @@ async fn domain_dns_check_reports_public_records_and_audits() {
         .send_csrf(
             Method::POST,
             "/api/v1/admin/domains/missing/dns-check",
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.json["code"], "domain_not_found");
+}
+
+#[tokio::test]
+async fn domain_dkim_rotation_replaces_active_keys_and_audits() {
+    let (stalwart_url, fake) = spawn_fake_stalwart_with_state().await;
+    let mut app = TestApp::with_stalwart(&stalwart_url).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    {
+        let mut signatures = fake
+            .dkim_signatures
+            .lock()
+            .expect("fake DKIM signatures lock");
+        signatures.extend([
+            json!({
+                "id": "old-rsa",
+                "selector": "old-rsa-selector",
+                "domainId": "d1",
+                "@type": "Dkim1RsaSha256",
+                "stage": "active",
+                "privateKey": { "@type": "Text", "secret": "old-secret" }
+            }),
+            json!({
+                "id": "old-ed",
+                "selector": "old-ed-selector",
+                "domainId": "d1",
+                "@type": "Dkim1Ed25519Sha256",
+                "stage": "active",
+                "privateKey": { "@type": "Text", "secret": "old-secret" }
+            }),
+            json!({
+                "id": "prior-ret",
+                "selector": "prior-ret-selector",
+                "domainId": "d1",
+                "@type": "Dkim1RsaSha256",
+                "stage": "retiring",
+                "privateKey": { "@type": "Text", "secret": "old-secret" }
+            }),
+            json!({
+                "id": "prior-gone",
+                "selector": "prior-gone-selector",
+                "domainId": "d1",
+                "@type": "Dkim1Ed25519Sha256",
+                "stage": "retired",
+                "privateKey": { "@type": "Text", "secret": "old-secret" }
+            }),
+        ]);
+    }
+    let reloads_before = fake.reload_count.load(std::sync::atomic::Ordering::SeqCst);
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/admin/domains/d1/dkim/rotate",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let rotated = app
+        .send_csrf(Method::POST, "/api/v1/admin/domains/d1/dkim/rotate", None)
+        .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{:?}", rotated.json);
+    assert_eq!(rotated.json["domain"]["id"], "d1");
+    assert_eq!(rotated.json["new_keys"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        rotated.json["retiring_keys"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(rotated.json["removed_keys"], 2);
+
+    let new_keys = rotated.json["new_keys"]
+        .as_array()
+        .expect("new DKIM keys array");
+    let mut key_types: Vec<&str> = new_keys
+        .iter()
+        .filter_map(|key| key["key_type"].as_str())
+        .collect();
+    key_types.sort_unstable();
+    assert_eq!(key_types, vec!["Dkim1Ed25519Sha256", "Dkim1RsaSha256"]);
+    let mut new_selectors: Vec<&str> = new_keys
+        .iter()
+        .filter_map(|key| key["selector"].as_str())
+        .collect();
+    new_selectors.sort_unstable();
+    assert_eq!(new_selectors.len(), 2);
+    assert!(new_selectors[0].starts_with("dmail-ed25519-"));
+    assert!(new_selectors[1].starts_with("dmail-rsa-"));
+    assert!(new_keys.iter().all(|key| key["stage"] == "active"));
+
+    let retiring = rotated.json["retiring_keys"]
+        .as_array()
+        .expect("retiring DKIM keys array");
+    assert_eq!(retiring.len(), 2);
+    assert!(retiring.iter().all(|key| key["stage"] == "retiring"));
+    let mut retiring_selectors: Vec<&str> = retiring
+        .iter()
+        .filter_map(|key| key["selector"].as_str())
+        .collect();
+    retiring_selectors.sort_unstable();
+    assert_eq!(
+        retiring_selectors,
+        vec!["old-ed-selector", "old-rsa-selector"]
+    );
+
+    let zone = rotated.json["domain"]["dns_zone_file"]
+        .as_str()
+        .expect("zone file");
+    for selector in &new_selectors {
+        assert!(zone.contains(*selector), "zone missing {selector}: {zone}");
+    }
+    assert!(zone.contains("old-ed-selector"));
+    assert!(zone.contains("old-rsa-selector"));
+    assert!(!zone.contains("prior-ret-selector"));
+    assert!(!zone.contains("prior-gone-selector"));
+    assert!(!rotated.json.to_string().contains("PRIVATE KEY"));
+    assert!(!rotated.json.to_string().contains("old-secret"));
+    assert_eq!(
+        fake.reload_count.load(std::sync::atomic::Ordering::SeqCst),
+        reloads_before + 1
+    );
+
+    {
+        let signatures = fake
+            .dkim_signatures
+            .lock()
+            .expect("fake DKIM signatures lock");
+        assert_eq!(signatures.len(), 4);
+        for selector in &new_selectors {
+            let stored = signatures
+                .iter()
+                .find(|signature| signature["selector"] == *selector)
+                .unwrap_or_else(|| panic!("missing stored DKIM key {selector}"));
+            assert_eq!(stored["stage"], "active");
+            assert!(
+                stored["privateKey"]["secret"]
+                    .as_str()
+                    .is_some_and(|secret| secret.contains("BEGIN PRIVATE KEY"))
+            );
+        }
+    }
+
+    let audit = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=dkim_rotated&limit=5",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert_eq!(audit.json["total"], 1);
+    let entry = &audit.json["items"][0];
+    assert_eq!(entry["action"], "domain.dkim_rotated");
+    assert_eq!(entry["actor_type"], "admin");
+    assert_eq!(entry["target_type"], "domain");
+    assert_eq!(entry["target_id"], "d1");
+    let metadata_text = entry["metadata"].as_str().expect("audit metadata");
+    assert!(!metadata_text.contains("PRIVATE KEY"));
+    assert!(!metadata_text.contains("old-secret"));
+    let metadata: Value = serde_json::from_str(metadata_text).expect("valid audit metadata");
+    assert_eq!(metadata["domain"], "example.com");
+    assert_eq!(metadata["key_types"].as_array().map(Vec::len), Some(2));
+    assert_eq!(metadata["retiring_count"], 2);
+    assert_eq!(metadata["removed_count"], 2);
+
+    let missing = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains/missing/dkim/rotate",
             None,
         )
         .await;
@@ -9560,7 +9913,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.15");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.16");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -10036,7 +10389,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.15");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.16");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -10589,7 +10942,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.15");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.16");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

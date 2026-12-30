@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.16] - 2026-12-31
+
+### Added
+
+- Add DKIM key rotation for domains:
+  - New admin endpoint `POST /api/v1/admin/domains/{id}/dkim/rotate` (verified admin + CSRF) loads the domain and its DKIM signatures from Stalwart, generates fresh Ed25519 and/or RSA-2048 PKCS#8 keys with `openssl genpkey` using the algorithms currently active (defaulting to both when none exist), creates new active `DkimSignature` objects through Stalwart's JMAP management API, moves previous active keys to `retiring`, deletes older `retiring`/`retired` keys, and calls `ReloadSettings`. Failures during key creation/stage update/reload clean up newly created keys and restore previous active stages where possible.
+  - Rotation is rollback-aware and secret-safe: Stalwart `x:DkimSignature/get` is called with a `properties` projection that never requests private keys, Dmail API responses/logs/audit metadata contain only selectors, key types, stages, and counts, and the API returns the refreshed domain DNS zone plus new/retiring key lists. Unsupported active key types return `409 dkim_rotation_blocked`; unknown domains return `404 domain_not_found`.
+  - Audit action `domain.dkim_rotated` records domain/new selectors/key types/retiring count/removed count without private material; UI action label/confirmation/result panel in `/admin` warns that new DNS TXT records must be published and retiring selector records kept during the overlap window.
+  - Add `StalwartClient::{list_dkim_signatures, create_dkim_signature, update_dkim_stage, destroy_dkim_signatures}`, `DkimSignatureInfo`, and fake-Stalwart JMAP support for `x:DkimSignature` including projected property responses and zone-file regeneration in tests.
+- Add unit tests for rotation key-type selection (defaults, active-only, deduplication, unsupported types) and selector generation, plus an integration test covering CSRF, rotating active keys, retiring old keys, deleting older retiring/retired keys, updated zone file, fake-stored key validity, reload count, audit metadata, secret-free responses/audit, and unknown domains. Rust suite is now 146 tests (86 unit, 48 auth integration, 7 HTTP/SPA, 5 setup); Python suite remains 45 tests.
+- Publish the `0.4.0-alpha.16` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.16-local-rootless.md` + `.json`): idle **162.36 MiB** mean total (Stalwart 136.09 + Dmail 26.27), load **155.72 MiB** mean total (Stalwart 127.21 + Dmail 28.51), peak 162.83 MiB, 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+- Update `README.md`, `docs/INSTALL.md`, `docs/architecture.md`, `docs/threat-model.md` (T8b DKIM key handling), and the landing page for DKIM key rotation and remaining key-material risks.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.16`.
+
 ## [0.4.0-alpha.15] - 2026-12-31
 
 ### Added

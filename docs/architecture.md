@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.15`). It complements the product requirements and the
+(`0.4.0-alpha.16`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -81,7 +81,9 @@ The Rust crate lives in `crates/dmail-server/`.
   mailing lists, outbound routing, antispam lists, limits, queue/logs, and
   health checks.
 - `stalwart.rs` is the client for Stalwart's JMAP management API. Dmail does
-  not read or write Stalwart's database directly.
+  not read or write Stalwart's database directly. DKIM rotation uses
+  `x:DkimSignature` create/update/destroy calls, requests only non-secret
+  signature properties, and reloads Stalwart settings through `ReloadSettings`.
 - `mail.rs`, `mail_labels.rs`, `mail_rules.rs`, `webmail.rs` implement mailbox
   self-service and the webmail BFF. Mailbox passwords are verified against
   Stalwart and not stored; each Dmail web session gets a short-lived encrypted
