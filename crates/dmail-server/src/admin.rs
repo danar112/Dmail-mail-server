@@ -917,7 +917,8 @@ pub(crate) async fn check_domain_dns(
         "status": summary.status,
         "ok": summary.ok,
         "warning": summary.warning,
-        "error": summary.error
+        "error": summary.error,
+        "skipped": summary.skipped
     })
     .to_string();
     let mut transaction = state.db.begin().await?;

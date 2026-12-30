@@ -31,10 +31,12 @@ use crate::{
 };
 
 const TYPE_A: u16 = 1;
+const TYPE_CNAME: u16 = 5;
 const TYPE_PTR: u16 = 12;
 const TYPE_MX: u16 = 15;
 const TYPE_TXT: u16 = 16;
 const TYPE_AAAA: u16 = 28;
+const TYPE_SRV: u16 = 33;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const PORT_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -433,14 +435,245 @@ pub fn summarize_checks(checks: &[DoctorCheck]) -> DoctorSummary {
     summary
 }
 
-/// Run the public-DNS checks (MX, SPF, DMARC, DKIM) for one domain using
-/// Doctor's resolver configuration and structured check format.
+/// Run the full public-DNS checklist for one domain using Doctor's resolver
+/// configuration: MX, SPF, DMARC, DKIM, mail host A/AAAA, IPv4/IPv6 PTR,
+/// autoconfig/autodiscover CNAMEs, and client SRV records.
 pub async fn check_domain_dns(
     domain: &Domain,
     settings: &DoctorSettings,
 ) -> Result<Vec<DoctorCheck>, String> {
     let dns = DnsClient::from_settings(settings)?;
-    Ok(run_domain_checks(&dns, domain, &settings.mail_hostname).await)
+    let mut checks = run_domain_checks(&dns, domain, &settings.mail_hostname).await;
+    let expected_host = settings
+        .mail_hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("mail.{}", domain.name));
+    checks.extend(run_domain_dns_checklist(&dns, domain, &expected_host).await);
+    Ok(checks)
+}
+
+async fn run_domain_dns_checklist(
+    dns: &DnsClient,
+    domain: &Domain,
+    expected_host: &str,
+) -> Vec<DoctorCheck> {
+    let (ips4, ips6, lookup_errors) = lookup_host_addresses(dns, expected_host).await;
+    let v4_ips: Vec<IpAddr> = ips4.iter().copied().map(IpAddr::V4).collect();
+    let v6_ips: Vec<IpAddr> = ips6.iter().copied().map(IpAddr::V6).collect();
+
+    let autoconfig_name = format!("autoconfig.{}", domain.name);
+    let autodiscover_name = format!("autodiscover.{}", domain.name);
+    let (autoconfig, autodiscover) = tokio::join!(
+        check_cname(dns, &autoconfig_name, expected_host, "autoconfig CNAME"),
+        check_cname(dns, &autodiscover_name, expected_host, "autodiscover CNAME")
+    );
+    let (imap, imaps, submission, submissions, smtps, autodiscover_srv) = tokio::join!(
+        check_srv(dns, &domain.name, "imap", "_imap._tcp", 143, expected_host),
+        check_srv(
+            dns,
+            &domain.name,
+            "imaps",
+            "_imaps._tcp",
+            993,
+            expected_host
+        ),
+        check_srv(
+            dns,
+            &domain.name,
+            "submission",
+            "_submission._tcp",
+            587,
+            expected_host,
+        ),
+        check_srv(
+            dns,
+            &domain.name,
+            "submissions",
+            "_submissions._tcp",
+            465,
+            expected_host,
+        ),
+        check_srv(
+            dns,
+            &domain.name,
+            "smtps",
+            "_smtps._tcp",
+            465,
+            expected_host,
+        ),
+        check_srv(
+            dns,
+            &domain.name,
+            "autodiscover",
+            "_autodiscover._tcp",
+            443,
+            expected_host,
+        )
+    );
+
+    vec![
+        host_address_check(expected_host, &ips4, &ips6, &lookup_errors),
+        check_ptr(dns, expected_host, &v4_ips, false).await,
+        check_ptr(dns, expected_host, &v6_ips, true).await,
+        autoconfig,
+        autodiscover,
+        imap,
+        imaps,
+        submission,
+        submissions,
+        smtps,
+        autodiscover_srv,
+    ]
+}
+
+async fn check_cname(
+    dns: &DnsClient,
+    name: &str,
+    expected_target: &str,
+    purpose: &str,
+) -> DoctorCheck {
+    let id = format!("dns.cname.{name}");
+    let title = format!("{purpose} for {name}");
+    match dns.lookup(name, TYPE_CNAME).await {
+        Ok(records) => {
+            let targets: Vec<String> = records
+                .iter()
+                .filter_map(|record| match record {
+                    DnsRecord::Cname(target) => {
+                        Some(target.trim_end_matches('.').to_ascii_lowercase())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if targets.is_empty() {
+                DoctorCheck::new(
+                    id,
+                    "DNS",
+                    title,
+                    CheckStatus::Warning,
+                    format!("No CNAME record was found for {name}."),
+                )
+                .remediation(format!(
+                    "Publish a CNAME record {name} -> {expected_target} (or use the equivalent path on {expected_target})."
+                ))
+            } else if targets
+                .iter()
+                .any(|target| target.eq_ignore_ascii_case(expected_target))
+            {
+                DoctorCheck::new(
+                    id,
+                    "DNS",
+                    title,
+                    CheckStatus::Ok,
+                    format!("CNAME points to {}.", targets.join(", ")),
+                )
+            } else {
+                DoctorCheck::new(
+                    id,
+                    "DNS",
+                    title,
+                    CheckStatus::Warning,
+                    format!(
+                        "CNAME points to {}, not the expected host {}.",
+                        targets.join(", "),
+                        expected_target
+                    ),
+                )
+                .remediation(format!(
+                    "Point {name} at {expected_target} with a DNS-only CNAME record."
+                ))
+            }
+        }
+        Err(error) => DoctorCheck::new(
+            id,
+            "DNS",
+            title,
+            CheckStatus::Warning,
+            "CNAME lookup failed.",
+        )
+        .detail(error)
+        .remediation("Check DNS resolution and the domain's public DNS zone."),
+    }
+}
+
+async fn check_srv(
+    dns: &DnsClient,
+    domain: &str,
+    service: &str,
+    owner: &str,
+    expected_port: u16,
+    expected_target: &str,
+) -> DoctorCheck {
+    let name = format!("{owner}.{domain}");
+    let id = format!("dns.srv.{service}.{domain}");
+    let title = format!("SRV record for {name}");
+    match dns.lookup(&name, TYPE_SRV).await {
+        Ok(records) => {
+            let entries: Vec<(u16, String)> = records
+                .iter()
+                .filter_map(|record| match record {
+                    DnsRecord::Srv { port, target, .. } => {
+                        Some((*port, target.trim_end_matches('.').to_ascii_lowercase()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if entries.is_empty() {
+                DoctorCheck::new(
+                    id,
+                    "DNS",
+                    title,
+                    CheckStatus::Warning,
+                    format!("No SRV record was found for {name}."),
+                )
+                .remediation(format!(
+                    "Optional but recommended: publish {name}. IN SRV 0 1 {expected_port} {expected_target}."
+                ))
+            } else if entries.iter().any(|(port, target)| {
+                *port == expected_port && target.eq_ignore_ascii_case(expected_target)
+            }) {
+                let summaries: Vec<String> = entries
+                    .iter()
+                    .map(|(port, target)| format!("{target}:{port}"))
+                    .collect();
+                DoctorCheck::new(
+                    id,
+                    "DNS",
+                    title,
+                    CheckStatus::Ok,
+                    format!("SRV points to {}.", summaries.join(", ")),
+                )
+            } else {
+                let summaries: Vec<String> = entries
+                    .iter()
+                    .map(|(port, target)| format!("{target}:{port}"))
+                    .collect();
+                DoctorCheck::new(
+                    id,
+                    "DNS",
+                    title,
+                    CheckStatus::Warning,
+                    format!(
+                        "SRV points to {}, not the expected {}:{}.",
+                        summaries.join(", "),
+                        expected_target,
+                        expected_port
+                    ),
+                )
+                .remediation(format!(
+                    "Publish {name}. IN SRV 0 1 {expected_port} {expected_target}."
+                ))
+            }
+        }
+        Err(error) => {
+            DoctorCheck::new(id, "DNS", title, CheckStatus::Warning, "SRV lookup failed.")
+                .detail(error)
+                .remediation("Check DNS resolution and the domain's public DNS zone.")
+        }
+    }
 }
 
 fn clock_skew_seconds(now: SystemTime, other: SystemTime) -> i64 {
@@ -688,7 +921,10 @@ async fn lookup_dkim_records(
     Ok(results)
 }
 
-async fn run_host_checks(dns: &DnsClient, host: &str) -> Vec<DoctorCheck> {
+async fn lookup_host_addresses(
+    dns: &DnsClient,
+    host: &str,
+) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>, Vec<String>) {
     let (a_result, aaaa_result) =
         tokio::join!(dns.lookup(host, TYPE_A), dns.lookup(host, TYPE_AAAA));
     let mut ips4 = Vec::new();
@@ -719,8 +955,16 @@ async fn run_host_checks(dns: &DnsClient, host: &str) -> Vec<DoctorCheck> {
     ips4.dedup();
     ips6.sort();
     ips6.dedup();
+    (ips4, ips6, lookup_errors)
+}
 
-    let host_check = if ips4.is_empty() && ips6.is_empty() {
+fn host_address_check(
+    host: &str,
+    ips4: &[Ipv4Addr],
+    ips6: &[Ipv6Addr],
+    lookup_errors: &[String],
+) -> DoctorCheck {
+    if ips4.is_empty() && ips6.is_empty() {
         if lookup_errors.len() == 2 {
             DoctorCheck::new(
                 format!("dns.host.{host}"),
@@ -776,7 +1020,12 @@ async fn run_host_checks(dns: &DnsClient, host: &str) -> Vec<DoctorCheck> {
             check = check.detail(lookup_errors.join("; "));
         }
         check
-    };
+    }
+}
+
+async fn run_host_checks(dns: &DnsClient, host: &str) -> Vec<DoctorCheck> {
+    let (ips4, ips6, lookup_errors) = lookup_host_addresses(dns, host).await;
+    let host_check = host_address_check(host, &ips4, &ips6, &lookup_errors);
 
     let (ports, tls) = tokio::join!(
         check_ports(host, &ips4, &ips6),
@@ -1602,10 +1851,19 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 enum DnsRecord {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
-    Mx { preference: u16, exchange: String },
+    Mx {
+        preference: u16,
+        exchange: String,
+    },
     Txt(String),
     Ptr(String),
     Cname(String),
+    Srv {
+        priority: u16,
+        weight: u16,
+        port: u16,
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1742,6 +2000,8 @@ impl DnsRecord {
                 | (Self::Mx { .. }, TYPE_MX)
                 | (Self::Txt(_), TYPE_TXT)
                 | (Self::Ptr(_), TYPE_PTR)
+                | (Self::Cname(_), TYPE_CNAME)
+                | (Self::Srv { .. }, TYPE_SRV)
         )
     }
 }
@@ -1862,10 +2122,23 @@ fn parse_dns_response(
                 let name = read_dns_name(packet, &mut position)?;
                 records.push(DnsRecord::Ptr(name));
             }
-            5 => {
+            TYPE_CNAME => {
                 let mut position = rdata_start;
                 let name = read_dns_name(packet, &mut position)?;
                 records.push(DnsRecord::Cname(name));
+            }
+            TYPE_SRV if rdlength >= 7 => {
+                let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
+                let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
+                let port = u16::from_be_bytes([rdata[4], rdata[5]]);
+                let mut position = rdata_start + 6;
+                let target = read_dns_name(packet, &mut position)?;
+                records.push(DnsRecord::Srv {
+                    priority,
+                    weight,
+                    port,
+                    target,
+                });
             }
             _ => {}
         }
@@ -2037,6 +2310,51 @@ mod tests {
         wrong_id[0] ^= 0xff;
         assert!(parse_dns_response(&wrong_id, id, TYPE_A).is_err());
         assert!(parse_dns_response(&response[..8], id, TYPE_A).is_err());
+    }
+
+    #[test]
+    fn parses_cname_and_srv_records() {
+        let id = [0x12, 0x34];
+        let mut response = Vec::new();
+        response.extend_from_slice(&id);
+        response.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
+        encode_dns_name("autoconfig.example.com", &mut response).unwrap();
+        response.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+        response.extend_from_slice(&1u16.to_be_bytes());
+        let mut cname_data = Vec::new();
+        encode_dns_name("mail.example.com", &mut cname_data).unwrap();
+        response.extend_from_slice(&[0xC0, 0x0C]);
+        response.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+        response.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        response.extend_from_slice(&(cname_data.len() as u16).to_be_bytes());
+        response.extend_from_slice(&cname_data);
+
+        encode_dns_name("_imaps._tcp.example.com", &mut response).unwrap();
+        response.extend_from_slice(&TYPE_SRV.to_be_bytes());
+        response.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+        let mut srv_data = Vec::new();
+        srv_data.extend_from_slice(&[0, 0]); // priority
+        srv_data.extend_from_slice(&[0, 1]); // weight
+        srv_data.extend_from_slice(&993u16.to_be_bytes());
+        encode_dns_name("mail.example.com", &mut srv_data).unwrap();
+        response.extend_from_slice(&(srv_data.len() as u16).to_be_bytes());
+        response.extend_from_slice(&srv_data);
+
+        let parsed = parse_dns_response(&response, id, TYPE_CNAME).unwrap();
+        assert_eq!(
+            parsed.records,
+            vec![
+                DnsRecord::Cname("mail.example.com".to_owned()),
+                DnsRecord::Srv {
+                    priority: 0,
+                    weight: 1,
+                    port: 993,
+                    target: "mail.example.com".to_owned(),
+                },
+            ]
+        );
+        assert!(parsed.records[0].matches(TYPE_CNAME));
+        assert!(parsed.records[1].matches(TYPE_SRV));
     }
 
     #[test]

@@ -64,7 +64,7 @@
 		{
 			title: 'Dmail Doctor',
 			description:
-				'Guided checks for DNS, ports, TLS, PTR, time sync, disk, memory, and relay connectivity, plus per-domain DNS verification, a searchable audit log, and a redacted diagnostics bundle.',
+				'Guided checks for DNS, ports, TLS, PTR, time sync, disk, memory, and relay connectivity, plus full per-domain DNS checklists, a searchable audit log, and a redacted diagnostics bundle.',
 			icon: 'M3 12h4l2-7 4 14 2-7h6'
 		},
 		{

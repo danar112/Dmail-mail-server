@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.17`). It complements the product requirements and the
+(`0.4.0-alpha.18`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -79,7 +79,9 @@ The Rust crate lives in `crates/dmail-server/`.
 - `admin.rs`, `outbound.rs`, `antispam.rs`, `antiabuse.rs`, `queue.rs`,
   `logs.rs`, `doctor.rs` manage domains, mailboxes, aliases, catch-all,
   mailing lists, outbound routing, antispam lists, limits, queue/logs, and
-  health checks.
+  health checks. The per-domain DNS verification endpoint reuses Doctor's DNS
+  client to check MX/SPF/DMARC/DKIM, host A/AAAA, IPv4/IPv6 PTR,
+  autoconfig/autodiscover CNAMEs, and client SRV records.
 - `stalwart.rs` is the client for Stalwart's JMAP management API. Dmail does
   not read or write Stalwart's database directly. DKIM rotation uses
   `x:DkimSignature` create/update/destroy calls, requests only non-secret

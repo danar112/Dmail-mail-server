@@ -3930,9 +3930,10 @@ async fn domain_dns_check_reports_public_records_and_audits() {
     assert_eq!(checked.json["domain_id"], "d1");
     assert_eq!(checked.json["domain"], "example.com");
     assert_eq!(checked.json["summary"]["status"], "ok");
-    assert_eq!(checked.json["summary"]["ok"], 4);
+    assert_eq!(checked.json["summary"]["ok"], 14);
     assert_eq!(checked.json["summary"]["warning"], 0);
     assert_eq!(checked.json["summary"]["error"], 0);
+    assert_eq!(checked.json["summary"]["skipped"], 1);
     assert!(
         checked.json["generated_at"]
             .as_str()
@@ -3944,6 +3945,16 @@ async fn domain_dns_check_reports_public_records_and_audits() {
         "dns.spf.example.com",
         "dns.dmarc.example.com",
         "dns.dkim.example.com",
+        "dns.host.mail.example.com",
+        "dns.ptr.v4.mail.example.com",
+        "dns.cname.autoconfig.example.com",
+        "dns.cname.autodiscover.example.com",
+        "dns.srv.imap.example.com",
+        "dns.srv.imaps.example.com",
+        "dns.srv.submission.example.com",
+        "dns.srv.submissions.example.com",
+        "dns.srv.smtps.example.com",
+        "dns.srv.autodiscover.example.com",
     ] {
         let check = checks
             .iter()
@@ -3951,6 +3962,11 @@ async fn domain_dns_check_reports_public_records_and_audits() {
             .unwrap_or_else(|| panic!("missing DNS check {id}"));
         assert_eq!(check["status"], "ok", "{check:?}");
     }
+    let ptr_v6 = checks
+        .iter()
+        .find(|check| check["id"] == "dns.ptr.v6.mail.example.com")
+        .expect("IPv6 PTR check");
+    assert_eq!(ptr_v6["status"], "skipped");
     assert!(!checked.json.to_string().contains("stalwart-test-token"));
 
     let audit = app
@@ -3972,9 +3988,10 @@ async fn domain_dns_check_reports_public_records_and_audits() {
         .expect("valid metadata JSON");
     assert_eq!(metadata["domain"], "example.com");
     assert_eq!(metadata["status"], "ok");
-    assert_eq!(metadata["ok"], 4);
+    assert_eq!(metadata["ok"], 14);
     assert_eq!(metadata["warning"], 0);
     assert_eq!(metadata["error"], 0);
+    assert_eq!(metadata["skipped"], 1);
 
     let missing = app
         .send_csrf(
@@ -4832,6 +4849,39 @@ async fn spawn_fake_dns() -> std::net::SocketAddr {
                 let text = b"v=DKIM1; k=ed25519; p=test";
                 rdata.push(text.len() as u8);
                 rdata.extend_from_slice(text);
+            }
+            ("autoconfig.example.com" | "autodiscover.example.com", 5) => {
+                rtype = 5;
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("_imap._tcp.example.com", 33) => {
+                rtype = 33;
+                rdata.extend_from_slice(&[0, 0, 0, 1, 0, 143]);
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("_imaps._tcp.example.com", 33) => {
+                rtype = 33;
+                rdata.extend_from_slice(&[0, 0, 0, 1]);
+                rdata.extend_from_slice(&993u16.to_be_bytes());
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("_submission._tcp.example.com", 33) => {
+                rtype = 33;
+                rdata.extend_from_slice(&[0, 0, 0, 1]);
+                rdata.extend_from_slice(&587u16.to_be_bytes());
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("_submissions._tcp.example.com" | "_smtps._tcp.example.com", 33) => {
+                rtype = 33;
+                rdata.extend_from_slice(&[0, 0, 0, 1]);
+                rdata.extend_from_slice(&465u16.to_be_bytes());
+                encode_name("mail.example.com", &mut rdata);
+            }
+            ("_autodiscover._tcp.example.com", 33) => {
+                rtype = 33;
+                rdata.extend_from_slice(&[0, 0, 0, 1]);
+                rdata.extend_from_slice(&443u16.to_be_bytes());
+                encode_name("mail.example.com", &mut rdata);
             }
             ("1.0.0.127.in-addr.arpa", 12) => {
                 rtype = 12;
@@ -10264,7 +10314,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.17");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.18");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -10740,7 +10790,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.17");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.18");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -11293,7 +11343,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.17");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.18");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

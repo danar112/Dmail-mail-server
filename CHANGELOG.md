@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.18] - 2026-12-31
+
+### Added
+
+- Complete the per-domain ADM-04 DNS checklist in `POST /api/v1/admin/domains/{id}/dns-check`:
+  - Added DNS record parsing/query support for CNAME and SRV records in Doctor's UDP DNS client (`TYPE_CNAME`, `TYPE_SRV`, `DnsRecord::Srv` with priority/weight/port/target, and CNAME matching/return).
+  - New checklist checks after MX/SPF/DMARC/DKIM: mail-host A/AAAA; IPv4 and IPv6 PTR (reusing extracted host-address/PTR helpers without changing Doctor's global report behavior); `autoconfig.<domain>` and `autodiscover.<domain>` CNAMEs pointing to the expected mail host; and SRV records for `_imap._tcp` (143), `_imaps._tcp` (993), `_submission._tcp` (587), `_submissions._tcp` (465), `_smtps._tcp` (465), and `_autodiscover._tcp` (443). Missing/mismatched records produce warnings with remediation hints; absent IPv6 yields skipped PTR, and the response summary includes skipped counts.
+  - `domain.dns_checked` audit metadata now includes `skipped` as well as status/ok/warning/error counts.
+  - Fake DNS server in tests now answers CNAME/SRV records; integration assertions cover 14 ok checks + 1 skipped IPv6 PTR check, plus audit metadata. Add unit test parsing CNAME/SRV wire records and checking type matching. Rust suite is now 150 tests (88 unit, 50 auth integration, 7 HTTP/SPA, 5 setup); Python suite remains 45 tests.
+- Publish the `0.4.0-alpha.18` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.18-local-rootless.md` + `.json`): idle **156.37 MiB** mean total (Stalwart 129.55 + Dmail 26.82), load **152.72 MiB** mean total (Stalwart 123.23 + Dmail 29.50), peak 158.77 MiB, 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+- Update `README.md`, `docs/INSTALL.md`, `docs/architecture.md`, and landing page for the full DNS checklist.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.18`.
+
 ## [0.4.0-alpha.17] - 2026-12-31
 
 ### Added
