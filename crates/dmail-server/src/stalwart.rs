@@ -1084,6 +1084,21 @@ impl StalwartClient {
         list.iter().map(parse_domain).collect()
     }
 
+    /// Fetch a single domain by its Stalwart id.
+    pub async fn get_domain(&self, domain_id: &str) -> Result<Option<Domain>, StalwartError> {
+        let get = self
+            .call("x:Domain/get", json!({ "ids": [domain_id] }))
+            .await?;
+        let list = get
+            .get("list")
+            .and_then(Value::as_array)
+            .ok_or_else(|| StalwartError::InvalidResponse("Domain/get has no list".to_owned()))?;
+        let Some(domain) = list.first() else {
+            return Ok(None);
+        };
+        parse_domain(domain).map(Some)
+    }
+
     /// Create a domain in Stalwart and return the stored object.
     pub async fn create_domain(&self, name: &str) -> Result<Domain, StalwartError> {
         let payload = self

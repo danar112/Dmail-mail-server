@@ -242,6 +242,10 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             get(admin::list_domains).post(admin::create_domain),
         )
         .route(
+            "/admin/domains/{id}/dns-check",
+            post(admin::check_domain_dns),
+        )
+        .route(
             "/admin/mailboxes",
             get(admin::list_mailboxes).post(admin::create_mailbox),
         )

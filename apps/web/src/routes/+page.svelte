@@ -64,7 +64,7 @@
 		{
 			title: 'Dmail Doctor',
 			description:
-				'Guided checks for DNS, ports, TLS, PTR, time sync, disk, memory, and relay connectivity, plus a redacted diagnostics bundle for bug reports.',
+				'Guided checks for DNS, ports, TLS, PTR, time sync, disk, memory, and relay connectivity, plus per-domain DNS verification, a searchable audit log, and a redacted diagnostics bundle.',
 			icon: 'M3 12h4l2-7 4 14 2-7h6'
 		},
 		{
@@ -325,8 +325,9 @@
 					<p class="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">Project status</p>
 					<h2 class="mt-3 text-2xl font-bold tracking-tight text-slate-950 dark:text-white">Pre-alpha, built in small steps</h2>
 					<p class="mt-3 max-w-2xl text-slate-600 dark:text-slate-300">
-						Pre-release builds are available on GitHub. The admin console covers domains, mailboxes,
-						aliases, outbound relay, queue/logs, and Dmail Doctor; mailbox users can sign in at
+						Pre-release builds are available on GitHub. The admin console covers domains with public
+						DNS verification, mailboxes, aliases, outbound relay, queue/logs, a searchable audit
+						log, and Dmail Doctor; mailbox users can sign in at
 						<code class="font-mono text-xs">/account</code> to manage security, preferences,
 						filters, and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
 						webmail MVP with rich-text compose, autosaved drafts, attachments, archive,

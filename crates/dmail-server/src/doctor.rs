@@ -399,6 +399,17 @@ pub async fn run_doctor(context: DoctorContext<'_>) -> DoctorReport {
     checks.push(check_disk().await);
     checks.push(check_memory());
 
+    let summary = summarize_checks(&checks);
+
+    DoctorReport {
+        generated_at: format_rfc3339(SystemTime::now()),
+        summary,
+        checks,
+    }
+}
+
+/// Summarize check statuses using the same severity ordering as Doctor.
+pub fn summarize_checks(checks: &[DoctorCheck]) -> DoctorSummary {
     let mut summary = DoctorSummary {
         status: "ok".to_owned(),
         ok: 0,
@@ -406,7 +417,7 @@ pub async fn run_doctor(context: DoctorContext<'_>) -> DoctorReport {
         error: 0,
         skipped: 0,
     };
-    for check in &checks {
+    for check in checks {
         match check.status {
             CheckStatus::Ok => summary.ok += 1,
             CheckStatus::Warning => summary.warning += 1,
@@ -419,12 +430,17 @@ pub async fn run_doctor(context: DoctorContext<'_>) -> DoctorReport {
     } else if summary.warning > 0 {
         summary.status = "warning".to_owned();
     }
+    summary
+}
 
-    DoctorReport {
-        generated_at: format_rfc3339(SystemTime::now()),
-        summary,
-        checks,
-    }
+/// Run the public-DNS checks (MX, SPF, DMARC, DKIM) for one domain using
+/// Doctor's resolver configuration and structured check format.
+pub async fn check_domain_dns(
+    domain: &Domain,
+    settings: &DoctorSettings,
+) -> Result<Vec<DoctorCheck>, String> {
+    let dns = DnsClient::from_settings(settings)?;
+    Ok(run_domain_checks(&dns, domain, &settings.mail_hostname).await)
 }
 
 fn clock_skew_seconds(now: SystemTime, other: SystemTime) -> i64 {

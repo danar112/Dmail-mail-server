@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.13`). It complements the product requirements and the
+(`0.4.0-alpha.14`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 

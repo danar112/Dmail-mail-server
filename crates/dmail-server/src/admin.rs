@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::JsonRejection},
@@ -5,12 +7,15 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 
 use crate::{
     AppState, BUILD_COMMIT, VERSION,
     auth::{AuditEntry, VerifiedAdmin, insert_audit, verify_csrf},
-    doctor::{DoctorContext, DoctorReport, run_doctor},
+    doctor::{
+        DoctorCheck, DoctorContext, DoctorReport, DoctorSummary,
+        check_domain_dns as run_domain_dns_checks, format_rfc3339, run_doctor, summarize_checks,
+    },
     error::ApiError,
     password::hash_password,
     setup::ValidatedAdmin,
@@ -23,6 +28,8 @@ use crate::{
 
 const DEFAULT_AUDIT_LIMIT: i64 = 25;
 const MAX_AUDIT_LIMIT: i64 = 100;
+const MAX_AUDIT_SEARCH_CHARS: usize = 128;
+const MAX_AUDIT_FILTER_CHARS: usize = 32;
 const DEFAULT_MAILBOX_QUOTA_MB: u64 = 1024;
 const MAX_MAILBOX_QUOTA_MB: u64 = 102_400;
 const MAX_MAILBOX_PASSWORD_LENGTH: usize = 128;
@@ -69,6 +76,9 @@ pub(crate) struct CreateAdminRequest {
 pub(crate) struct AuditQuery {
     limit: Option<i64>,
     offset: Option<i64>,
+    search: Option<String>,
+    result: Option<String>,
+    actor_type: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +110,15 @@ pub(crate) struct CreateDomainRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct DomainListResponse {
     items: Vec<Domain>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DomainDnsCheckResponse {
+    domain_id: String,
+    domain: String,
+    generated_at: String,
+    summary: DoctorSummary,
+    checks: Vec<DoctorCheck>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,20 +323,79 @@ pub(crate) async fn audit_logs(
         .clamp(1, MAX_AUDIT_LIMIT);
     let offset = query.offset.unwrap_or(0).max(0);
 
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs")
+    let mut conditions: Vec<AuditCondition> = Vec::new();
+
+    if let Some(search) = normalized_audit_filter(query.search.as_deref(), MAX_AUDIT_SEARCH_CHARS)?
+    {
+        let pattern = format!("%{}%", escape_like_pattern(&search.to_lowercase()));
+        conditions.push(AuditCondition {
+            sql: "(LOWER(action) LIKE ? ESCAPE '\\'
+                   OR LOWER(actor_type) LIKE ? ESCAPE '\\'
+                   OR LOWER(COALESCE(target_type, '')) LIKE ? ESCAPE '\\'
+                   OR LOWER(COALESCE(target_id, '')) LIKE ? ESCAPE '\\'
+                   OR LOWER(result) LIKE ? ESCAPE '\\'
+                   OR LOWER(COALESCE(metadata, '')) LIKE ? ESCAPE '\\')",
+            binds: vec![pattern; 6],
+        });
+    }
+
+    if let Some(result) = normalized_audit_filter(query.result.as_deref(), MAX_AUDIT_FILTER_CHARS)?
+    {
+        let result = result.to_ascii_lowercase();
+        match result.as_str() {
+            "failed" => conditions.push(AuditCondition {
+                sql: "result IN ('failed', 'failure')",
+                binds: Vec::new(),
+            }),
+            "success" | "failure" => conditions.push(AuditCondition {
+                sql: "result = ?",
+                binds: vec![result],
+            }),
+            other if is_valid_audit_identifier(other) => conditions.push(AuditCondition {
+                sql: "result = ?",
+                binds: vec![other.to_owned()],
+            }),
+            _ => {
+                return Err(ApiError::bad_request(
+                    "Audit result filter must be a short alphanumeric value.",
+                ));
+            }
+        }
+    }
+
+    if let Some(actor_type) =
+        normalized_audit_filter(query.actor_type.as_deref(), MAX_AUDIT_FILTER_CHARS)?
+    {
+        let actor_type = actor_type.to_ascii_lowercase();
+        if !is_valid_audit_identifier(&actor_type) {
+            return Err(ApiError::bad_request(
+                "Audit actor filter must be a short alphanumeric value.",
+            ));
+        }
+        conditions.push(AuditCondition {
+            sql: "actor_type = ?",
+            binds: vec![actor_type],
+        });
+    }
+
+    let mut count_builder = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM audit_logs");
+    apply_audit_conditions(&mut count_builder, &conditions);
+    let total: i64 = count_builder
+        .build_query_scalar::<i64>()
         .fetch_one(&state.db)
         .await?;
 
-    let rows = sqlx::query(
+    let mut list_builder = QueryBuilder::<Sqlite>::new(
         "SELECT id, actor_type, actor_id, action, target_type, target_id, result, metadata, created_at
-         FROM audit_logs
-         ORDER BY id DESC
-         LIMIT ? OFFSET ?",
-    )
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&state.db)
-    .await?;
+         FROM audit_logs",
+    );
+    apply_audit_conditions(&mut list_builder, &conditions);
+    list_builder
+        .push(" ORDER BY id DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows = list_builder.build().fetch_all(&state.db).await?;
 
     let items = rows
         .iter()
@@ -342,6 +420,62 @@ pub(crate) async fn audit_logs(
         limit,
         offset,
     }))
+}
+
+struct AuditCondition {
+    sql: &'static str,
+    binds: Vec<String>,
+}
+
+fn apply_audit_conditions(builder: &mut QueryBuilder<Sqlite>, conditions: &[AuditCondition]) {
+    if conditions.is_empty() {
+        return;
+    }
+    builder.push(" WHERE ");
+    for (index, condition) in conditions.iter().enumerate() {
+        if index > 0 {
+            builder.push(" AND ");
+        }
+        let parts: Vec<&str> = condition.sql.split('?').collect();
+        builder.push(parts[0]);
+        for (binding, suffix) in condition.binds.iter().zip(parts.iter().skip(1)) {
+            builder.push_bind(binding.clone());
+            builder.push(*suffix);
+        }
+    }
+}
+
+fn normalized_audit_filter(
+    value: Option<&str>,
+    max_chars: usize,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().count() > max_chars {
+        return Err(ApiError::bad_request(format!(
+            "Audit filter values must be at most {max_chars} characters."
+        )));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn is_valid_audit_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn escape_like_pattern(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 pub(crate) async fn list_domains(
@@ -389,6 +523,78 @@ pub(crate) async fn create_domain(
     tracing::info!(actor = admin.admin_id, domain_id = %domain.id, "domain created in Stalwart");
 
     Ok((StatusCode::CREATED, Json(domain)))
+}
+
+pub(crate) async fn check_domain_dns(
+    State(state): State<AppState>,
+    admin: VerifiedAdmin,
+    Path(domain_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<DomainDnsCheckResponse>, ApiError> {
+    verify_csrf(&headers)?;
+    let client = require_stalwart(&state)?;
+    let domain = client
+        .get_domain(&domain_id)
+        .await
+        .map_err(map_stalwart_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "domain_not_found",
+                "Domain not found.",
+            )
+        })?;
+
+    let checks = run_domain_dns_checks(&domain, &state.doctor_settings)
+        .await
+        .map_err(|message| {
+            tracing::warn!(%message, domain_id = %domain.id, "domain DNS verification failed to start");
+            ApiError::service_unavailable(
+                "dns_unavailable",
+                "DNS verification is not available because no usable resolver is configured.",
+            )
+        })?;
+    let summary = summarize_checks(&checks);
+    let generated_at = format_rfc3339(SystemTime::now());
+
+    let metadata = json!({
+        "domain": domain.name,
+        "status": summary.status,
+        "ok": summary.ok,
+        "warning": summary.warning,
+        "error": summary.error
+    })
+    .to_string();
+    let mut transaction = state.db.begin().await?;
+    insert_audit(
+        &mut transaction,
+        AuditEntry {
+            actor_type: "admin",
+            actor_id: Some(admin.admin_id),
+            action: "domain.dns_checked",
+            target_type: "domain",
+            target_id: &domain.id,
+            result: "success",
+            metadata: Some(&metadata),
+        },
+    )
+    .await?;
+    transaction.commit().await?;
+
+    tracing::info!(
+        actor = admin.admin_id,
+        domain_id = %domain.id,
+        status = %summary.status,
+        "domain DNS records verified"
+    );
+
+    Ok(Json(DomainDnsCheckResponse {
+        domain_id: domain.id,
+        domain: domain.name,
+        generated_at,
+        summary,
+        checks,
+    }))
 }
 
 pub(crate) async fn list_mailboxes(
@@ -1075,4 +1281,39 @@ fn admin_item_from_row(row: &SqliteRow) -> Result<AdminListItem, sqlx::Error> {
         created_at: row.try_get("created_at")?,
         last_login_at: row.try_get("last_login_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_like_wildcards_and_escape_character() {
+        assert_eq!(escape_like_pattern("100%_done\\ok"), "100\\%\\_done\\\\ok");
+        assert_eq!(
+            escape_like_pattern("alice@example.com"),
+            "alice@example.com"
+        );
+    }
+
+    #[test]
+    fn validates_audit_filter_identifiers() {
+        assert!(is_valid_audit_identifier("success"));
+        assert!(is_valid_audit_identifier("break_glass"));
+        assert!(is_valid_audit_identifier("mail-box"));
+        assert!(!is_valid_audit_identifier(""));
+        assert!(!is_valid_audit_identifier("bad value"));
+        assert!(!is_valid_audit_identifier("x; DROP TABLE audit_logs"));
+    }
+
+    #[test]
+    fn normalizes_and_bounds_audit_filters() {
+        assert_eq!(normalized_audit_filter(None, 8).unwrap(), None);
+        assert_eq!(normalized_audit_filter(Some("   "), 8).unwrap(), None);
+        assert_eq!(
+            normalized_audit_filter(Some("  alice "), 8).unwrap(),
+            Some("alice".to_owned())
+        );
+        assert!(normalized_audit_filter(Some("123456789"), 8).is_err());
+    }
 }

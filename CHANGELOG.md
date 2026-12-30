@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.14] - 2026-12-30
+
+### Added
+
+- Add searchable and filterable audit log support:
+  - `GET /api/v1/admin/audit-logs` now accepts `search` (case-insensitive match across action, actor type, target type/id, result, and metadata with SQL `LIKE` wildcard escaping), `result` (`success`, `failed` matching both `failed`/`failure`, `failure`, or validated short values), and `actor_type` (validated identifier) alongside existing bounded pagination.
+  - `/admin` → **Security audit log** adds a search form, result/actor selects, Apply/Clear controls, Previous/Next pagination showing the visible range and total, filtered totals, and target type/id display. Audit actor labels now distinguish `break_glass`, `anonymous`, and other actor types.
+  - Add `domain.dns_checked` audit action label and unit tests for LIKE escaping, filter identifier validation, and filter normalization/bounds.
+- Add per-domain public DNS verification:
+  - New admin endpoint `POST /api/v1/admin/domains/{id}/dns-check` (verified admin + CSRF, `503 stalwart_not_configured` without Stalwart) loads the domain from Stalwart, reuses Doctor's resolver configuration and MX/SPF/DMARC/DKIM checks, returns structured check results with summary and `generated_at`, writes a `domain.dns_checked` audit entry with status/count metadata, and returns `404 domain_not_found` for unknown ids.
+  - Extract `doctor::summarize_checks` and `doctor::check_domain_dns` for reuse without changing Doctor behavior; add `StalwartClient::get_domain`.
+  - Each domain row in `/admin` adds **Verify public DNS** with inline per-record status/result/remediation details and a note about `DMAIL_DOCTOR_DNS_SERVER`/`/etc/resolv.conf`.
+- Add integration tests for audit search/result/actor filters, literal `%` wildcard escaping, empty matches, invalid/long filters, and for DNS check CSRF enforcement, ok/warning statuses, audit metadata, unconfigured Stalwart, and unknown domains. Rust test suite is now 134 tests (77 unit, 47 integration, 5 HTTP/SPA, 5 setup); Python suite remains 44.
+- Update `README.md`, `docs/INSTALL.md`, and the landing feature list for audit log filters and per-domain DNS verification.
+- Publish the `0.4.0-alpha.14` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.14-local-rootless.md` + `.json`): idle **155.62 MiB** mean total (Stalwart 129.11 + Dmail 26.51), load **155.29 MiB** mean total (Stalwart 126.11 + Dmail 29.18), peak 159.72 MiB, 120 requests / 0 errors; all budgets and baseline checks passed and baseline updated.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.14`.
+
 ## [0.4.0-alpha.13] - 2026-12-29
 
 ### Added

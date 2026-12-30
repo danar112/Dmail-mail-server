@@ -43,7 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-UPDATER_VERSION = "0.4.0-alpha.13"
+UPDATER_VERSION = "0.4.0-alpha.14"
 UPDATER_PROTOCOL_VERSION = 1
 OFFICIAL_REPOSITORY = "danar112/Dmail-mail-server"
 DEFAULT_GITHUB_API_BASE = "https://api.github.com"

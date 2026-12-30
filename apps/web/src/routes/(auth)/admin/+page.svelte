@@ -10,6 +10,7 @@
 		createMailbox,
 		createMailboxAlias,
 		applyUpdate,
+		checkDomainDns,
 		checkUpdates,
 		createMailingList,
 		deleteMailbox,
@@ -57,6 +58,7 @@
 		type DoctorCheck,
 		type DoctorReport,
 		type Domain,
+		type DomainDnsCheckResponse,
 		type LogEntry,
 		type Mailbox,
 		type MailboxAlias,
@@ -77,6 +79,9 @@
 	let admins = $state<AdminListItem[]>([]);
 	let domains = $state<Domain[]>([]);
 	let domainsError = $state('');
+	let domainDnsChecks = $state<Record<string, DomainDnsCheckResponse>>({});
+	let domainDnsErrors = $state<Record<string, string>>({});
+	let domainDnsBusyId = $state<string | null>(null);
 	let newDomain = $state('');
 	let creatingDomain = $state(false);
 	let domainFormError = $state('');
@@ -265,8 +270,15 @@
 	let logsSearch = $state('');
 	let logsLevel = $state('');
 
+	const AUDIT_PAGE_SIZE = 20;
 	let auditLogs = $state<AuditLogItem[]>([]);
 	let auditTotal = $state(0);
+	let auditOffset = $state(0);
+	let auditSearch = $state('');
+	let auditResult = $state('');
+	let auditActor = $state('');
+	let auditLoading = $state(false);
+	let auditError = $state('');
 	let loading = $state(true);
 	let dashboardLoading = $state(false);
 	let loadError = $state('');
@@ -283,6 +295,12 @@
 	let formSuccess = $state('');
 
 	const isSuperadmin = $derived(admin?.role === 'superadmin');
+	const auditRangeStart = $derived(auditTotal === 0 ? 0 : auditOffset + 1);
+	const auditRangeEnd = $derived(
+		auditTotal === 0 ? 0 : Math.min(auditOffset + auditLogs.length, auditTotal)
+	);
+	const auditHasPrevious = $derived(auditOffset > 0);
+	const auditHasNext = $derived(auditOffset + auditLogs.length < auditTotal);
 
 	onMount(() => {
 		void initialise();
@@ -330,15 +348,13 @@
 		dashboardLoading = true;
 		actionError = '';
 		try {
-			const [nextOverview, nextAudit, nextAdmins] = await Promise.all([
+			const [nextOverview, nextAdmins] = await Promise.all([
 				fetchOverview(),
-				fetchAuditLogs(12, 0),
 				admin.role === 'superadmin' ? fetchAdmins() : Promise.resolve({ items: [] })
 			]);
 			overview = nextOverview;
-			auditLogs = nextAudit.items;
-			auditTotal = nextAudit.total;
 			admins = nextAdmins.items;
+			await loadAuditLogs();
 
 			try {
 				applyUpdates(await fetchUpdates());
@@ -534,6 +550,88 @@
 		} catch {
 			copiedDomainId = null;
 		}
+	}
+
+	async function verifyDomainDns(domain: Domain) {
+		domainDnsErrors = { ...domainDnsErrors, [domain.id]: '' };
+		domainDnsBusyId = domain.id;
+		try {
+			const result = await checkDomainDns(domain.id);
+			domainDnsChecks = { ...domainDnsChecks, [domain.id]: result };
+		} catch (error) {
+			domainDnsErrors = { ...domainDnsErrors, [domain.id]: messageFor(error) };
+		} finally {
+			if (domainDnsBusyId === domain.id) domainDnsBusyId = null;
+		}
+	}
+
+	function domainDnsCheckList(domainId: string): DomainDnsCheckResponse[] {
+		const check = domainDnsChecks[domainId];
+		return check ? [check] : [];
+	}
+
+	function auditQueryOptions() {
+		return {
+			limit: AUDIT_PAGE_SIZE,
+			offset: auditOffset,
+			search: auditSearch,
+			result: auditResult,
+			actor_type: auditActor
+		};
+	}
+
+	async function loadAuditLogs() {
+		auditLoading = true;
+		auditError = '';
+		try {
+			const next = await fetchAuditLogs(auditQueryOptions());
+			auditLogs = next.items;
+			auditTotal = next.total;
+			if (next.items.length === 0 && next.total > 0 && auditOffset >= next.total) {
+				auditOffset = Math.max(
+					0,
+					Math.floor((next.total - 1) / AUDIT_PAGE_SIZE) * AUDIT_PAGE_SIZE
+				);
+				const retry = await fetchAuditLogs(auditQueryOptions());
+				auditLogs = retry.items;
+				auditTotal = retry.total;
+			}
+		} catch (error) {
+			auditError = messageFor(error);
+		} finally {
+			auditLoading = false;
+		}
+	}
+
+	async function applyAuditFilters(event: SubmitEvent) {
+		event.preventDefault();
+		auditOffset = 0;
+		await loadAuditLogs();
+	}
+
+	async function clearAuditFilters() {
+		auditSearch = '';
+		auditResult = '';
+		auditActor = '';
+		auditOffset = 0;
+		await loadAuditLogs();
+	}
+
+	async function changeAuditResult(event: Event) {
+		auditResult = (event.currentTarget as HTMLSelectElement).value;
+		auditOffset = 0;
+		await loadAuditLogs();
+	}
+
+	async function changeAuditActor(event: Event) {
+		auditActor = (event.currentTarget as HTMLSelectElement).value;
+		auditOffset = 0;
+		await loadAuditLogs();
+	}
+
+	async function changeAuditPage(offset: number) {
+		auditOffset = Math.max(0, offset);
+		await loadAuditLogs();
 	}
 
 	async function saveCatchAll(event: SubmitEvent, domain: Domain) {
@@ -1822,6 +1920,7 @@
 		'admin.created': 'Administrator created',
 		'domain.created': 'Domain created',
 		'domain.catch_all_updated': 'Catch-all updated',
+		'domain.dns_checked': 'Domain DNS verified',
 		'mailbox.created': 'Mailbox created',
 		'mailbox.updated': 'Mailbox updated',
 		'mailbox.deleted': 'Mailbox deleted',
@@ -1875,7 +1974,9 @@
 		if (entry.actor_type === 'setup') return 'Initial setup';
 		if (entry.actor_type === 'system') return 'Dmail';
 		if (entry.actor_type === 'mailbox') return 'Mailbox user';
-		return 'Unauthenticated';
+		if (entry.actor_type === 'break_glass') return 'Break-glass CLI';
+		if (entry.actor_type === 'anonymous') return 'Unauthenticated';
+		return entry.actor_type;
 	}
 
 	function domainName(domainId: string): string {
@@ -2207,6 +2308,69 @@
 														</div>
 													</details>
 												{/if}
+												<div class="mt-2 flex flex-wrap items-center gap-2">
+													<button
+														type="button"
+														class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+														disabled={domainDnsBusyId === domain.id}
+														onclick={() => void verifyDomainDns(domain)}
+													>
+														{domainDnsBusyId === domain.id ? 'Checking DNS…' : 'Verify public DNS'}
+													</button>
+												</div>
+												{#if domainDnsErrors[domain.id]}
+													<p
+														role="alert"
+														class="mt-2 max-w-xl rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+													>
+														{domainDnsErrors[domain.id]}
+													</p>
+												{/if}
+												{#each domainDnsCheckList(domain.id) as dnsCheck (dnsCheck.domain_id)}
+													<div
+														class="mt-2 max-w-xl rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-900/60"
+													>
+														<div class="flex flex-wrap items-center gap-2">
+															<span
+																class={dnsCheck.summary.status === 'ok'
+																	? 'rounded-full bg-emerald-500/10 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300'
+																	: dnsCheck.summary.status === 'error'
+																		? 'rounded-full bg-red-500/10 px-2 py-0.5 font-semibold text-red-700 dark:text-red-300'
+																		: 'rounded-full bg-amber-500/10 px-2 py-0.5 font-semibold text-amber-700 dark:text-amber-300'}
+															>
+																{dnsCheck.summary.status}
+															</span>
+															<span class="text-slate-600 dark:text-slate-300">
+																{dnsCheck.summary.ok} ok · {dnsCheck.summary.warning} warning · {dnsCheck.summary.error} error
+															</span>
+															<span class="text-slate-500 dark:text-slate-400">
+																{formatDate(dnsCheck.generated_at)}
+															</span>
+														</div>
+														<ul class="mt-2 space-y-2">
+															{#each dnsCheck.checks as check (check.id)}
+																<li>
+																	<div class="flex flex-wrap items-center gap-2">
+																		<span class="font-semibold text-slate-800 dark:text-slate-100">
+																			{check.title}
+																		</span>
+																		<span class={doctorStatusClass(check.status)}>{check.status}</span>
+																	</div>
+																	<p class="mt-0.5 text-slate-600 dark:text-slate-300">{check.summary}</p>
+																	{#if check.remediation}
+																		<p class="mt-0.5 text-slate-500 dark:text-slate-400">
+																			{check.remediation}
+																		</p>
+																	{/if}
+																</li>
+															{/each}
+														</ul>
+														<p class="mt-2 text-slate-500 dark:text-slate-400">
+															Public DNS checks use the server's configured resolver
+															(DMAIL_DOCTOR_DNS_SERVER or /etc/resolv.conf).
+														</p>
+													</div>
+												{/each}
 											</td>
 											<td class="px-3 py-3">
 												<span
@@ -5391,41 +5555,154 @@
 			<section class="{cardClass} mt-5">
 				<div class="flex flex-wrap items-center justify-between gap-3">
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Recent security activity</h2>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Security audit log</h2>
 						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Showing the latest {auditLogs.length} of {auditTotal} audit events.
+							Search and filter sign-in, admin, mailbox, backup, update, and DNS verification
+							events.
 						</p>
 					</div>
 					<button
 						type="button"
 						class="{secondaryButtonClass} px-3 py-2 text-xs"
-						disabled={dashboardLoading}
-						onclick={() => void refreshDashboard()}
+						disabled={auditLoading || dashboardLoading}
+						onclick={() => void loadAuditLogs()}
 					>
-						Refresh
+						{auditLoading ? 'Refreshing…' : 'Refresh'}
 					</button>
 				</div>
-				<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
-					{#each auditLogs as entry (entry.id)}
-						<li class="flex flex-col gap-1 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-							<div class="min-w-0">
-								<p class="text-sm font-medium text-slate-900 dark:text-slate-100">
-									{actionLabel(entry.action)}
-								</p>
-								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-									{actorLabel(entry)} · {formatDate(entry.created_at)}
-								</p>
-							</div>
-							<span
-								class={entry.result === 'success'
-									? 'w-fit shrink-0 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
-									: 'w-fit shrink-0 rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300'}
-							>
-								{entry.result}
-							</span>
-						</li>
-					{/each}
-				</ul>
+				<form
+					class="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_10rem_11rem_auto] sm:items-end"
+					onsubmit={(event) => void applyAuditFilters(event)}
+				>
+					<div>
+						<label for="audit-search" class={labelClass}>Search</label>
+						<input
+							id="audit-search"
+							name="audit-search"
+							type="search"
+							autocomplete="off"
+							placeholder="Action, actor, target, or metadata"
+							bind:value={auditSearch}
+							disabled={auditLoading}
+							class={inputClass}
+						/>
+					</div>
+					<div>
+						<label for="audit-result" class={labelClass}>Result</label>
+						<select
+							id="audit-result"
+							value={auditResult}
+							onchange={(event) => void changeAuditResult(event)}
+							disabled={auditLoading}
+							class={inputClass}
+						>
+							<option value="">All results</option>
+							<option value="success">Success</option>
+							<option value="failed">Failed</option>
+							<option value="failure">Failure only</option>
+						</select>
+					</div>
+					<div>
+						<label for="audit-actor" class={labelClass}>Actor</label>
+						<select
+							id="audit-actor"
+							value={auditActor}
+							onchange={(event) => void changeAuditActor(event)}
+							disabled={auditLoading}
+							class={inputClass}
+						>
+							<option value="">All actors</option>
+							<option value="admin">Administrator</option>
+							<option value="mailbox">Mailbox user</option>
+							<option value="system">Dmail</option>
+							<option value="break_glass">Break-glass CLI</option>
+							<option value="anonymous">Unauthenticated</option>
+						</select>
+					</div>
+					<div class="flex gap-2">
+						<button
+							type="submit"
+							class="{primaryButtonClass} px-3 py-2 text-xs"
+							disabled={auditLoading}
+						>
+							Apply filters
+						</button>
+						<button
+							type="button"
+							class="{secondaryButtonClass} px-3 py-2 text-xs"
+							disabled={auditLoading}
+							onclick={() => void clearAuditFilters()}
+						>
+							Clear
+						</button>
+					</div>
+				</form>
+				{#if auditError}
+					<div
+						role="alert"
+						class="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+					>
+						{auditError}
+					</div>
+				{/if}
+				<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
+					<p class="text-xs text-slate-500 dark:text-slate-400">
+						Showing {auditRangeStart}–{auditRangeEnd} of {auditTotal} audit events
+						{#if auditSearch.trim() || auditResult || auditActor}
+							· filtered
+						{/if}
+					</p>
+					<div class="flex items-center gap-2">
+						<button
+							type="button"
+							class="{secondaryButtonClass} px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+							disabled={!auditHasPrevious || auditLoading}
+							onclick={() => void changeAuditPage(auditOffset - AUDIT_PAGE_SIZE)}
+						>
+							Previous
+						</button>
+						<button
+							type="button"
+							class="{secondaryButtonClass} px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
+							disabled={!auditHasNext || auditLoading}
+							onclick={() => void changeAuditPage(auditOffset + AUDIT_PAGE_SIZE)}
+						>
+							Next
+						</button>
+					</div>
+				</div>
+				{#if auditLogs.length === 0 && !auditLoading}
+					<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
+						No audit events match these filters.
+					</p>
+				{:else}
+					<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+						{#each auditLogs as entry (entry.id)}
+							<li class="flex flex-col gap-1 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+								<div class="min-w-0">
+									<p class="text-sm font-medium text-slate-900 dark:text-slate-100">
+										{actionLabel(entry.action)}
+										{#if entry.target_type}
+											<span class="font-normal text-slate-500 dark:text-slate-400">
+												· {entry.target_type}{#if entry.target_id} {entry.target_id}{/if}
+											</span>
+										{/if}
+									</p>
+									<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+										{actorLabel(entry)} · {formatDate(entry.created_at)}
+									</p>
+								</div>
+								<span
+									class={entry.result === 'success'
+										? 'w-fit shrink-0 rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
+										: 'w-fit shrink-0 rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300'}
+								>
+									{entry.result}
+								</span>
+							</li>
+						{/each}
+					</ul>
+				{/if}
 			</section>
 		{/if}
 	</main>

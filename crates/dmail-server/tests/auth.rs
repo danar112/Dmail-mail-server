@@ -937,6 +937,114 @@ async fn audit_logs_are_paginated_and_limits_are_clamped() {
     assert_eq!(invalid.json["code"], "validation_error");
 }
 
+#[tokio::test]
+async fn audit_logs_support_search_result_actor_filters_and_wildcard_escaping() {
+    let mut app = TestApp::new().await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    sqlx::query(
+        "INSERT INTO audit_logs
+         (actor_type, actor_id, action, target_type, target_id, result, metadata)
+         VALUES
+         ('admin', 1, 'mailbox.created', 'mailbox', 'alice', 'success', '{\"email\":\"alice@example.com\"}'),
+         ('admin', 1, 'backup.failed', 'backup', 'run1', 'failed', '{\"error\":\"disk full\"}'),
+         ('mailbox', NULL, 'mail.login_failed', 'mailbox', 'bob', 'failure', '{\"reason\":\"bad password\"}'),
+         ('system', NULL, 'test.percent', 'system', 'percent', 'success', '{\"note\":\"100% complete\"}')",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let by_search = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=alice%40example.com",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(by_search.status, StatusCode::OK);
+    assert_eq!(by_search.json["total"], 1);
+    assert_eq!(by_search.json["items"][0]["action"], "mailbox.created");
+
+    let escaped_wildcard = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=%25",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(escaped_wildcard.status, StatusCode::OK);
+    assert_eq!(escaped_wildcard.json["total"], 1);
+    assert_eq!(escaped_wildcard.json["items"][0]["action"], "test.percent");
+
+    let failed = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?result=failed",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(failed.status, StatusCode::OK);
+    assert_eq!(failed.json["total"], 2);
+    let failed_actions: Vec<&str> = failed.json["items"]
+        .as_array()
+        .expect("filtered audit rows")
+        .iter()
+        .filter_map(|item| item["action"].as_str())
+        .collect();
+    assert!(failed_actions.contains(&"backup.failed"));
+    assert!(failed_actions.contains(&"mail.login_failed"));
+
+    let actor_and_search = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?actor_type=mailbox&search=login",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(actor_and_search.status, StatusCode::OK);
+    assert_eq!(actor_and_search.json["total"], 1);
+    assert_eq!(actor_and_search.json["items"][0]["actor_type"], "mailbox");
+    assert_eq!(
+        actor_and_search.json["items"][0]["action"],
+        "mail.login_failed"
+    );
+
+    let no_match = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=no-such-audit-entry",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(no_match.status, StatusCode::OK);
+    assert_eq!(no_match.json["total"], 0);
+    assert_eq!(no_match.json["items"].as_array().map(Vec::len), Some(0));
+
+    let bad_result = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?result=not%20valid!",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(bad_result.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_result.json["code"], "validation_error");
+
+    let long_search = format!("/api/v1/admin/audit-logs?search={}", "a".repeat(129));
+    let too_long = app.send(Method::GET, &long_search, None, &[]).await;
+    assert_eq!(too_long.status, StatusCode::BAD_REQUEST);
+    assert_eq!(too_long.json["code"], "validation_error");
+}
+
 fn temp_test_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3173,6 +3281,12 @@ async fn domains_require_stalwart_configuration_and_are_created_through_the_engi
     assert_eq!(no_engine_create.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(no_engine_create.json["code"], "stalwart_not_configured");
 
+    let no_engine_dns = unconfigured
+        .send_csrf(Method::POST, "/api/v1/admin/domains/d1/dns-check", None)
+        .await;
+    assert_eq!(no_engine_dns.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(no_engine_dns.json["code"], "stalwart_not_configured");
+
     let stalwart_url = spawn_fake_stalwart().await;
     let mut app = TestApp::with_stalwart(&stalwart_url).await;
     app.setup_admin().await;
@@ -3258,6 +3372,103 @@ async fn domains_require_stalwart_configuration_and_are_created_through_the_engi
         audit.json["items"][0]["metadata"],
         r#"{"name":"example.com"}"#
     );
+}
+
+#[tokio::test]
+async fn domain_dns_check_reports_public_records_and_audits() {
+    let stalwart_url = spawn_fake_stalwart().await;
+    let dns_address = spawn_fake_dns().await;
+    let settings = DoctorSettings {
+        mail_hostname: Some("mail.example.com".to_owned()),
+        dns_server: Some(dns_address.to_string()),
+    };
+    let mut app = TestApp::with_stalwart_and_doctor(&stalwart_url, settings).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let created = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains",
+            Some(json!({ "name": "example.com" })),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    let missing_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/admin/domains/d1/dns-check",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(missing_csrf.json["code"], "invalid_csrf_token");
+
+    let checked = app
+        .send_csrf(Method::POST, "/api/v1/admin/domains/d1/dns-check", None)
+        .await;
+    assert_eq!(checked.status, StatusCode::OK, "{:?}", checked.json);
+    assert_eq!(checked.json["domain_id"], "d1");
+    assert_eq!(checked.json["domain"], "example.com");
+    assert_eq!(checked.json["summary"]["status"], "ok");
+    assert_eq!(checked.json["summary"]["ok"], 4);
+    assert_eq!(checked.json["summary"]["warning"], 0);
+    assert_eq!(checked.json["summary"]["error"], 0);
+    assert!(
+        checked.json["generated_at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    );
+    let checks = checked.json["checks"].as_array().expect("DNS checks array");
+    for id in [
+        "dns.mx.example.com",
+        "dns.spf.example.com",
+        "dns.dmarc.example.com",
+        "dns.dkim.example.com",
+    ] {
+        let check = checks
+            .iter()
+            .find(|check| check["id"] == id)
+            .unwrap_or_else(|| panic!("missing DNS check {id}"));
+        assert_eq!(check["status"], "ok", "{check:?}");
+    }
+    assert!(!checked.json.to_string().contains("stalwart-test-token"));
+
+    let audit = app
+        .send(
+            Method::GET,
+            "/api/v1/admin/audit-logs?search=dns_checked&limit=5",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(audit.status, StatusCode::OK);
+    assert_eq!(audit.json["total"], 1);
+    let entry = &audit.json["items"][0];
+    assert_eq!(entry["action"], "domain.dns_checked");
+    assert_eq!(entry["actor_type"], "admin");
+    assert_eq!(entry["target_type"], "domain");
+    assert_eq!(entry["target_id"], "d1");
+    let metadata: Value = serde_json::from_str(entry["metadata"].as_str().expect("audit metadata"))
+        .expect("valid metadata JSON");
+    assert_eq!(metadata["domain"], "example.com");
+    assert_eq!(metadata["status"], "ok");
+    assert_eq!(metadata["ok"], 4);
+    assert_eq!(metadata["warning"], 0);
+    assert_eq!(metadata["error"], 0);
+
+    let missing = app
+        .send_csrf(
+            Method::POST,
+            "/api/v1/admin/domains/missing/dns-check",
+            None,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.json["code"], "domain_not_found");
 }
 
 #[tokio::test]
@@ -9349,7 +9560,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.13");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.14");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -9825,7 +10036,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.13");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.14");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -10378,7 +10589,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.13");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.14");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

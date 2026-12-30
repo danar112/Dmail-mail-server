@@ -25,6 +25,20 @@ export type DomainListResponse = {
 	items: Domain[];
 };
 
+export type DomainDnsCheckResponse = {
+	domain_id: string;
+	domain: string;
+	generated_at: string;
+	summary: {
+		status: string;
+		ok: number;
+		warning: number;
+		error: number;
+		skipped: number;
+	};
+	checks: DoctorCheck[];
+};
+
 export type MailboxAlias = {
 	key: string;
 	name: string;
@@ -524,6 +538,15 @@ export function fetchDomains(): Promise<DomainListResponse> {
 	return apiRequest<DomainListResponse>('/api/v1/admin/domains');
 }
 
+export function checkDomainDns(id: string): Promise<DomainDnsCheckResponse> {
+	return apiRequest<DomainDnsCheckResponse>(
+		`/api/v1/admin/domains/${encodeURIComponent(id)}/dns-check`,
+		{
+			method: 'POST'
+		}
+	);
+}
+
 export function createDomain(name: string): Promise<Domain> {
 	return apiRequest<Domain>('/api/v1/admin/domains', {
 		method: 'POST',
@@ -775,8 +798,21 @@ export function deleteQueuedMessage(id: string): Promise<void> {
 	});
 }
 
-export function fetchAuditLogs(limit = 12, offset = 0): Promise<AuditLogResponse> {
-	return apiRequest<AuditLogResponse>(
-		`/api/v1/admin/audit-logs?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`
-	);
+export type AuditLogQueryOptions = {
+	limit?: number;
+	offset?: number;
+	search?: string;
+	result?: string;
+	actor_type?: string;
+};
+
+export function fetchAuditLogs(options: AuditLogQueryOptions = {}): Promise<AuditLogResponse> {
+	const params = new URLSearchParams();
+	if (options.limit !== undefined) params.set('limit', String(options.limit));
+	if (options.offset !== undefined) params.set('offset', String(options.offset));
+	if (options.search?.trim()) params.set('search', options.search.trim());
+	if (options.result) params.set('result', options.result);
+	if (options.actor_type) params.set('actor_type', options.actor_type);
+	const query = params.toString();
+	return apiRequest<AuditLogResponse>(`/api/v1/admin/audit-logs${query ? `?${query}` : ''}`);
 }
