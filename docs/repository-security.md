@@ -24,8 +24,12 @@ The repository `danar112/Dmail-mail-server` is expected to have:
 - **Branch protection** on `main` disallowing force pushes and branch
   deletion, and requiring the status checks listed below for non-admin
   changes. The repository owner keeps an emergency bypass for direct release
-  pushes so the release pipeline remains usable; everyday changes are still
-  validated by CI.
+  pushes so the release pipeline remains usable; everyday changes should use
+  pull requests, and the release workflow independently gates published
+  releases on the required checks of the tagged commit.
+- **Release environment protection** for the `publish` job (`release`
+  environment): add required reviewers so signed manifests and the production
+  signing secret cannot be published without human approval.
 
 Maintainers with repository administration access can verify or re-apply the
 API-managed settings with:
@@ -49,6 +53,8 @@ The intended required checks on `main` are:
 - `Analyze (rust)`
 - `Analyze (javascript-typescript)`
 - `Analyze (python)`
+- `Dependency audit` (cargo-deny + npm audit)
+- `History secret scan` (full git history)
 
 The checked-in settings and workflow files are the source of truth for future
 changes; repository settings are applied by a maintainer and documented here
@@ -58,21 +64,27 @@ rather than embedded in application code or CI secrets.
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| `.github/workflows/ci.yml` | push `main`, pull request | Rust fmt/clippy/tests, shell + Python tests, web check/build, changelog policy |
+| `.github/workflows/ci.yml` | push `main`, pull request | Rust fmt/clippy/tests, shell + actionlint + Python tests, npm audit, web check/build, changelog policy |
 | `.github/workflows/codeql.yml` | push `main`, pull request, weekly schedule | CodeQL static analysis for Rust, JavaScript/TypeScript, and Python with `build-mode: none` |
-| `.github/workflows/security.yml` | push `main`, pull request, weekly schedule | Dependency-free `scripts/secret_scan.py` check for provider tokens, private-key blocks, and forbidden key/database/`.env` paths |
-| `.github/workflows/release.yml` | release published | Verify tag/version/changelog, build multi-arch GHCR image with SBOM/provenance, generate and upload signed release manifest assets |
+| `.github/workflows/security.yml` | push `main`, pull request, weekly schedule | Working-tree and full-history `scripts/secret_scan.py` checks, cargo-deny advisories/licences/sources, and npm audit |
+| `.github/workflows/release.yml` | release published | Verify tag/version/changelog and 7-change cadence, wait for green checks, build and scan multi-arch GHCR images, smoke-test, generate and upload signed release manifest assets |
 
-Workflows use least-privilege `permissions` blocks. GitHub Actions workflow
-permissions default to read-only for repository contents; release publishing
-opts into `contents: write`, `packages: write`, and `id-token: write`.
+Workflows use least-privilege `permissions` blocks and pin third-party actions
+to full commit SHAs (Dependabot updates the pins with the version comment).
+Rust is pinned to `1.100.1` by `rust-toolchain.toml` and the Docker build stage,
+Node to `26` by `.nvmrc`/CI/Docker, and Python to `3.13` in CI. GitHub Actions
+workflow permissions default to read-only for repository contents; release
+publishing opts into `contents: write`, `packages: write`, and `id-token: write`.
 
 Each published GitHub Release, whether pre-release or stable, triggers exactly
 one release workflow run; pushes, tag creation, and release asset uploads do
-not trigger it again. Every run builds `linux/amd64` and `linux/arm64` in
-parallel and publishes the versioned image plus signed manifest assets. Because
-publishing an alpha release starts a full multi-architecture build, batch alpha
-changes into fewer releases when possible instead of publishing every commit.
+not trigger it again. Pre-release checkpoints are batched: a normal release
+requires at least **7 commits since the previous release tag** (`release_gate.py
+cadence`), reducing multi-arch builds and keeping release notes meaningful.
+Security/data-loss hotfixes may bypass the cadence by including `[hotfix]` in
+the release notes. The `prepare` job also waits (up to 20 minutes) for the
+required CI, security, and CodeQL checks on the tagged commit to be green
+before any image is built or signed.
 
 ## Dependabot
 
@@ -100,9 +112,13 @@ Run it locally with:
 
 ```bash
 python3 scripts/secret_scan.py
+python3 scripts/secret_scan.py --history
 ```
 
-It complements GitHub secret scanning and push protection; it does not replace
+The history scan covers all commits and forbidden paths; previously committed
+synthetic redaction fixtures that predate inline allow markers are recorded in
+`.secret-scan-history-baseline.json`. New history findings fail the check. It
+complements GitHub secret scanning and push protection; it does not replace
 them.
 
 ## Dependency and license notices
@@ -124,13 +140,18 @@ Each published release is built by `.github/workflows/release.yml` from the
 tagged commit:
 
 1. `Cargo.toml` workspace version and `CHANGELOG.md` entry must match the tag.
-2. The image is built for `linux/amd64` and `linux/arm64`, pushed to
+2. The cadence gate requires 7 commits since the previous release tag unless the
+   release notes contain `[hotfix]`, and the required checks on the tagged
+   commit must be green.
+3. The image is built for `linux/amd64` and `linux/arm64`, smoke-tested, scanned
+   for fixable `HIGH`/`CRITICAL` vulnerabilities with Trivy, pushed to
    `ghcr.io/danar112/dmail-mail-server`, and accompanied by OCI SBOM and
    provenance attestations.
-3. `scripts/release_manifest.py` writes `release.json`, its SHA-256, and a
+4. `scripts/release_manifest.py` writes `release.json`, its SHA-256, and a
    base64 Ed25519 signature using the Actions secret
-   `DMAIL_RELEASE_SIGNING_KEY`.
-4. Dmail and the host updater pin the matching public key and only treat a
+   `DMAIL_RELEASE_SIGNING_KEY`; the `publish` job is attached to the `release`
+   environment for reviewer approval.
+5. Dmail and the host updater pin the matching public key and only treat a
    signed, schema-valid, non-prerelease manifest as an automatic update
    candidate. Pre-release manifests are always manual-only.
 
@@ -140,20 +161,23 @@ updater flow.
 
 ## Local quality and security checks
 
-Before opening a pull request, contributors can run:
+Before opening a pull request, contributors can run the unified preflight:
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets --locked
-(cd apps/web && npm run check && npm run build)
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p '*_test.py' -v
-python3 scripts/secret_scan.py
-python3 scripts/generate_notice.py --check
+./scripts/check.sh
 ```
 
-ShellCheck and `bash -n` cover `scripts/*.sh`. CodeQL and secret scanning also
-run on every push and pull request, plus weekly schedules.
+It runs Rust fmt/clippy/tests, `cargo deny` when installed, `bash -n`,
+ShellCheck, actionlint, Python tests, working-tree and history secret scans,
+NOTICE verification, `npm ci`, `npm audit`, and the web check/build. Enable the
+tracked pre-push hook once per clone with:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+Set `SKIP_PREFLIGHT=1` only for an intentional emergency push. CodeQL,
+dependency audits, and secret scanning also run on weekly schedules.
 
 ## Reporting a vulnerability
 

@@ -35,6 +35,12 @@ REQUIRED_TRUST_FILES = (
     "deploy/dmail-cert-deploy.timer",
     "deploy/cloudpanel/README.md",
     "deploy/cloudpanel/nginx.conf",
+    "rust-toolchain.toml",
+    "deny.toml",
+    ".nvmrc",
+    ".githooks/pre-push",
+    ".secret-scan-history-baseline.json",
+    "scripts/release_gate.py",
 )
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -64,6 +70,8 @@ class RepositoryTrustTests(unittest.TestCase):
         self.assertIn("docs/architecture.md", contributing)
         self.assertIn("docs/repository-security.md", contributing)
         self.assertIn("scripts/secret_scan.py", contributing)
+        self.assertIn("./scripts/check.sh", contributing)
+        self.assertIn("git config core.hooksPath .githooks", contributing)
 
     def test_local_markdown_links_resolve(self):
         markdown_files = [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / "CONTRIBUTING.md"]
@@ -88,11 +96,26 @@ class RepositoryTrustTests(unittest.TestCase):
                     missing.append(f"{markdown.relative_to(ROOT)} -> {raw_target}")
         self.assertEqual(missing, [])
 
+    def test_actions_are_pinned_to_commit_shas(self):
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for line_number, line in enumerate(workflow.read_text().splitlines(), start=1):
+                if "uses:" not in line:
+                    continue
+                reference = line.split("uses:", 1)[1].strip().split()[0]
+                if reference.startswith("./"):
+                    continue
+                name, _, revision = reference.partition("@")
+                self.assertRegex(
+                    revision,
+                    r"^[0-9a-f]{40}$",
+                    f"{workflow.name}:{line_number} action {name} is not pinned to a commit SHA",
+                )
+
     def test_workflows_and_dependabot_cover_supply_chain(self):
         codeql = (ROOT / ".github/workflows/codeql.yml").read_text()
         for token in (
-            "github/codeql-action/init@v4",
-            "github/codeql-action/analyze@v4",
+            "github/codeql-action/init@",
+            "github/codeql-action/analyze@",
             "language: rust",
             "language: javascript-typescript",
             "language: python",
@@ -101,8 +124,14 @@ class RepositoryTrustTests(unittest.TestCase):
             self.assertIn(token, codeql)
 
         security = (ROOT / ".github/workflows/security.yml").read_text()
-        self.assertIn("scripts/secret_scan.py", security)
-        self.assertIn("contents: read", security)
+        for token in (
+            "scripts/secret_scan.py",
+            "scripts/secret_scan.py --history",
+            "EmbarkStudios/cargo-deny-action@",
+            "npm audit --audit-level=high",
+            "contents: read",
+        ):
+            self.assertIn(token, security)
 
         compose = (ROOT / "compose.yaml").read_text()
         for token in (
@@ -110,6 +139,9 @@ class RepositoryTrustTests(unittest.TestCase):
             "max-size: \"${DMAIL_LOG_MAX_SIZE:-10m}\"",
             "max-file: \"${DMAIL_LOG_MAX_FILES:-5}\"",
             "DMAIL_LOG_FORMAT: \"${DMAIL_LOG_FORMAT:-json}\"",
+            "no-new-privileges:true",
+            "cap_drop:",
+            "read_only: true",
         ):
             self.assertIn(token, compose)
         self.assertGreaterEqual(compose.count("driver: json-file"), 2)
@@ -135,6 +167,10 @@ class RepositoryTrustTests(unittest.TestCase):
             "provenance: mode=max",
             "DMAIL_RELEASE_SIGNING_KEY",
             "scripts/release_manifest.py",
+            "scripts/release_gate.py cadence",
+            "scripts/release_gate.py checks",
+            "aquasecurity/trivy-action@",
+            "environment: release",
             "imagetools create",
         ):
             self.assertIn(token, release)

@@ -29,12 +29,15 @@ Current prerequisites:
 - Docker Engine 24+ and Docker Compose v2 (for container and integration work)
 - Node.js 26+ and npm for the SvelteKit frontend
 - Python 3.11+ for the standard-library scripts and tests
-- ShellCheck for the shell script checks
+- ShellCheck and actionlint (or Docker for the actionlint fallback)
+- `cargo-deny` for local dependency audits (installed in CI)
 
-Run the full local preflight before pushing:
+Run the full local preflight before pushing, and optionally enable the tracked
+pre-push hook:
 
 ```bash
 ./scripts/check.sh
+git config core.hooksPath .githooks
 ```
 
 The individual commands are:
@@ -43,20 +46,29 @@ The individual commands are:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets --locked
+cargo deny --config deny.toml check
 
-bash -n scripts/*.sh
-shellcheck scripts/*.sh
+bash -n scripts/*.sh .githooks/pre-push
+shellcheck scripts/*.sh .githooks/pre-push
+actionlint
 
 cd apps/web
 npm ci
+npm audit --audit-level=high
 npm run check
 npm run build
 cd ../..
 
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p '*_test.py' -v
 python3 scripts/secret_scan.py
+python3 scripts/secret_scan.py --history
 python3 scripts/generate_notice.py --check
 ```
+
+Release checkpoints are batched to at least 7 commits/alpha milestones since
+the previous release tag; security or data-loss hotfixes may bypass the cadence
+with `[hotfix]` in the release notes. See
+[`docs/repository-security.md`](docs/repository-security.md).
 
 The HTTP server can be started locally:
 
@@ -69,7 +81,9 @@ When dependencies change, regenerate the third-party notice with
 `python3 scripts/generate_notice.py` and commit the updated `NOTICE`. Use the
 inline `secret-scan: allow` marker only for clearly synthetic test fixtures.
 Never commit real credentials, private keys, `.env` files, database files, or
-mail data. Use the examples or test fixtures instead.
+mail data. Use the examples or test fixtures instead. Historical synthetic
+test fixtures listed in `.secret-scan-history-baseline.json` are the only
+accepted history-scan baseline entries.
 
 ## Pull request process
 

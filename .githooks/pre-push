@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Run the local CI preflight before pushing unless SKIP_PREFLIGHT=1.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ "${SKIP_PREFLIGHT:-0}" == "1" ]]; then
+  printf 'Skipping pre-push preflight because SKIP_PREFLIGHT=1.\n'
+  exit 0
+fi
+
+exec "$ROOT_DIR/scripts/check.sh"

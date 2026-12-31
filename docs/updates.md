@@ -200,7 +200,9 @@ refuses non-stable or downgrade targets.
 ## Release pipeline (signing, registry, SBOM, provenance)
 
 `.github/workflows/release.yml` runs when a GitHub Release is published
-(prerelease or stable):
+(prerelease or stable). Normal checkpoints are batched to at least 7 commits
+since the previous release tag; hotfix releases include `[hotfix]` in the
+release notes and still wait for green required checks on the tagged commit:
 
 1. Checks out the release tag and verifies the tag format, `Cargo.toml` version,
    and matching `## [VERSION]` entry in `CHANGELOG.md`.

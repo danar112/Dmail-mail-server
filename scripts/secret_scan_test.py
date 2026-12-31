@@ -1,5 +1,7 @@
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -57,6 +59,48 @@ class SecretScanTests(unittest.TestCase):
     def test_repository_has_no_findings(self):
         root = pathlib.Path(__file__).resolve().parent.parent
         self.assertEqual(secret_scan.scan_repository(root), [])
+
+    def test_history_scan_detects_added_secret_and_respects_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.test",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.test",
+            }
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True, env=env, capture_output=True)
+            git("init", "-q")
+            token = "ghp_" + "z" * 36
+            (root / "leak.txt").write_text(f"token = {token}\n")
+            git("add", "leak.txt")
+            git("commit", "-qm", "add leak")
+            findings = secret_scan.history_findings(root)
+            self.assertEqual(len(findings), 1)
+            self.assertIn("possible GitHub token", findings[0])
+            (root / "leak.txt").write_text(f"token = {token} secret-scan: allow\n")
+            git("commit", "-qam", "allow fixture")
+            findings = secret_scan.history_findings(root)
+            self.assertEqual(len(findings), 1)
+
+    def test_history_scan_detects_forbidden_history_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            env = {
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.test",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.test",
+            }
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True, env=env, capture_output=True)
+            git("init", "-q")
+            (root / ".env").write_text("DMAIL_MASTER_KEY=not-a-real-key\n")
+            git("add", "-f", ".env")
+            git("commit", "-qm", "commit env")
+            findings = secret_scan.history_findings(root)
+            self.assertTrue(any("forbidden" in finding for finding in findings), findings)
 
 
 if __name__ == "__main__":

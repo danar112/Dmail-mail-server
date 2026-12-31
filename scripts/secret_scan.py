@@ -9,6 +9,7 @@ values; only the file, line number, and pattern name are reported.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -109,6 +110,78 @@ def scan_repository(root: pathlib.Path) -> list[str]:
     return findings
 
 
+def history_findings(root: pathlib.Path) -> list[str]:
+    """Scan added lines and forbidden paths across the full Git history."""
+    result = subprocess.run(
+        [
+            "git",
+            "log",
+            "--all",
+            "--patch",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "--format=commit %H",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=True,
+    )
+    findings: list[str] = []
+    commit = "unknown"
+    path = ""
+    new_line = 0
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+    for line in result.stdout.splitlines():
+        if line.startswith("commit "):
+            commit = line.split(" ", 1)[1].strip()
+            path = ""
+            continue
+        if line.startswith("diff --git "):
+            parts = line.split(" b/", 1)
+            candidate = parts[1] if len(parts) == 2 else ""
+            if candidate and path_is_forbidden(candidate):
+                findings.append(
+                    f"{commit[:12]}: {candidate}: forbidden key, database, or .env path"
+                )
+            path = ""
+            continue
+        if line.startswith("+++ b/"):
+            path = line[6:]
+            continue
+        if line.startswith("+++ /dev/null"):
+            path = ""
+            continue
+        match = hunk_re.match(line)
+        if match:
+            new_line = int(match.group(1))
+            continue
+        if not path or not line.startswith("+"):
+            continue
+        content = line[1:]
+        if ALLOW_MARKER not in content:
+            for name, pattern in SECRET_PATTERNS:
+                if pattern.search(content):
+                    findings.append(
+                        f"{commit[:12]}:{path}:{new_line}: possible {name}"
+                    )
+        new_line += 1
+    return findings
+
+
+def apply_history_baseline(findings: list[str], root: pathlib.Path) -> list[str]:
+    """Drop known historical synthetic-fixture findings listed in the baseline."""
+    baseline_path = root / ".secret-scan-history-baseline.json"
+    if not baseline_path.is_file():
+        return findings
+    raw = json.loads(baseline_path.read_text())
+    ignored = set(raw.get("findings", []))
+    return [finding for finding in findings if finding not in ignored]
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -117,10 +190,18 @@ def main(argv: Iterable[str] | None = None) -> int:
         default=pathlib.Path(__file__).resolve().parent.parent,
         help="Git repository root to scan (default: repository containing this script)",
     )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="scan added lines and paths across the full git history",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
-        findings = scan_repository(root)
+        if args.history:
+            findings = apply_history_baseline(history_findings(root), root)
+        else:
+            findings = scan_repository(root)
     except (OSError, subprocess.CalledProcessError) as error:
         print(f"secret scan failed to enumerate repository files: {error}", file=sys.stderr)
         return 2

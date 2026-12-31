@@ -40,6 +40,13 @@ services:
     image: "${DMAIL_IMAGE:-dmail-mail-server:local}"
     init: true
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     logging:
       driver: json-file
       options:

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Add **CI and release supply-chain hardening**:
+  - Release checkpoints now require 7 commits since the previous release tag unless the release notes include `[hotfix]`; the release workflow waits for green required checks on the tagged commit, smoke-tests each platform image, and scans it with Trivy before publishing signed manifests.
+  - CI/Security add `cargo-deny`, `npm audit`, full-history `scripts/secret_scan.py --history`, actionlint, pinned Rust 1.100.1 / Node 26 / Python 3.13 toolchains, SHA-pinned GitHub Actions, a tracked pre-push hook, and Dmail-only Compose hardening (`no-new-privileges`, `cap_drop: ALL`, read-only rootfs with `/tmp` tmpfs).
 - Add **low-resource installation defaults**:
   - `scripts/setup.sh` now pulls the versioned GHCR image (`ghcr.io/danar112/dmail-mail-server:<version>`) by default instead of building Rust/Node on the VPS, persists `DMAIL_IMAGE` in `.env`, preserves pinned `image@sha256:...`/custom references, refreshes unpinned official tags to the checked-out version, and keeps existing local images usable without rebuilding.
   - Source builds are opt-in via `scripts/setup.sh --build` or `DMAIL_BUILD_FROM_SOURCE=1`. On hosts with 6 or fewer CPU cores, `DMAIL_BUILD_JOBS` is auto-limited (1 job on 1–2 cores or <2 GB RAM, 2 on 3–4 cores, 3 on 5–6 cores); hosts with more than 6 cores keep full Cargo parallelism. `DMAIL_BUILD_JOBS` overrides the automatic limit.
