@@ -15,6 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.30] - 2026-12-31
+
+### Added
+
+- Complete **U2 local validation** for admin setup and mailbox provisioning:
+  - Add `scripts/u2_validation.py` (stdlib-only CLI) for a fresh loopback Compose stack: loads the Dmail env file, verifies `/healthz` and fresh setup state, creates a superadmin through the one-time setup token, logs in and enrolls TOTP using an in-script SHA-1 TOTP implementation (10 recovery codes), creates the `u2.<primary-domain>` test domain, rotates DKIM keys, validates the generated DNS zone (MX, SPF, DMARC, DKIM selectors, autoconfig/autodiscover CNAMEs, secure SRV records), creates a test mailbox + alias, verifies webmail login/session/account/folders/logout, authenticates to Stalwart IMAP and SMTP submission with STARTTLS (checking the SMTP banner hostname), and confirms the admin/domain/mailbox audit trail. Generated passwords, TOTP secrets, cookies, and recovery codes stay in memory and are never printed; non-loopback targets require explicit `--allow-non-loopback`. Supports `--json`, port/host/domain overrides.
+  - Add `docs/validation/u2-local.md` with the recorded local U2 run (26/26 checks on Dmail `0.4.0-alpha.30` + Stalwart `1.3.2`) and findings, including that Stalwart's zone provides implicit-TLS/JMAP SRV records while STARTTLS/autodiscover SRV names remain a public-DNS operator addition.
+  - Add 4 Python tests in `scripts/u2_validation_test.py` covering env parsing, RFC 6238 TOTP vectors/base32 decoding, complete/incomplete DNS zone validation, and missing-env CLI handling. Python suite is now 70 tests; Rust suite remains 166 tests.
+  - Document the repeatable local validation command in `docs/INSTALL.md` Verification and link it from `README.md`. CPU/source-build limits remain unchanged.
+- Live validation: on the built `0.4.0-alpha.30` image, `scripts/u2_validation.py` passed **26/26** checks against a fresh local stack (superadmin + TOTP, domain `u2.example.test`, DKIM rotation, DNS zone records, mailbox, alias, webmail login/session/logout, IMAP/SMTP STARTTLS login with expected banner, and audit entries).
+- Publish the `0.4.0-alpha.30` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.30-local-rootless.{md,json}`): idle **106.95 MiB** mean total (Stalwart 101.25 + Dmail 5.70), load **105.47 MiB** mean total (Stalwart 97.50 + Dmail 7.97), peak 109.41 MiB, 120 requests / 0 errors; an initial run landed above the documented Stalwart active-cache variance range without server runtime changes, and a clean restart settled within range; budgets and checks passed and baseline updated. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.30`.
+
 ## [0.4.0-alpha.29] - 2026-12-31
 
 ### Added
