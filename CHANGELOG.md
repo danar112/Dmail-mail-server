@@ -15,6 +15,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.24] - 2026-12-31
+
+### Added
+
+- Expand **Dmail Doctor** with operational diagnostics (ADM-15):
+  - `backup.health`: reports scheduled backup toggle/target/interval, latest failed run with sanitized error (Error when scheduled backups are enabled, Warning when disabled), last successful backup age against the schedule (+1 hour grace), missing successful backups, and currently running runs, with actionable remediation.
+  - `dmail.database.integrity`: runs SQLite `PRAGMA quick_check` and reports corruption issues or query failures without touching data.
+  - `stalwart.queue`: reports queued outbound message count using the configured notification queue warning threshold (default 100), WARN at/above threshold, OK below, and readable errors when the API fails.
+  - `dmail.updates`: reports the last update check time/status, available release, and WARN on failed/rate-limited or unexpected states without making network calls.
+  - All checks are non-destructive, respect optional database/Stalwart context (skip cleanly in CLI contexts without them), and never include secrets. The existing web Doctor table displays the new checks automatically.
+- Add 2 unit tests in `doctor` covering backup freshness/failure/disabled/grace behaviors, SQLite integrity, and update status outcomes, plus integration assertions for the new checks in the Doctor report. Rust suite is now 164 tests (99 unit, 52 auth integration, 8 HTTP/SPA, 5 setup); Python suite remains 59 tests.
+- Publish the `0.4.0-alpha.24` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.24-local-rootless.{md,json}`): idle **94.69 MiB** mean total (Stalwart 89.34 + Dmail 5.34), load **99.33 MiB** mean total (Stalwart 91.42 + Dmail 7.91), peak 101.44 MiB, 120 requests / 0 errors; all budgets and checks passed and baseline updated.
+- Live validation: `docker compose exec dmail dmail doctor --json` on the built image returned the new `backup.health` (Ok after first backup), `dmail.database.integrity` (Ok), `stalwart.queue` (Ok, empty), and `dmail.updates` (Ok/up_to_date) checks with no secrets. CPU/source-build limits remain unchanged.
+- Update README, `docs/INSTALL.md` verification guidance, architecture, threat model version, and CHANGELOG.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.24`.
+
 ## [0.4.0-alpha.23] - 2026-12-31
 
 ### Added

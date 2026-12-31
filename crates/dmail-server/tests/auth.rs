@@ -5003,6 +5003,16 @@ async fn doctor_reports_dns_mail_and_core_checks_without_leaking_secrets() {
     assert!(checks.iter().any(|check| check["id"] == "host.disk"));
     assert!(checks.iter().any(|check| check["id"] == "host.memory"));
     assert_eq!(check("relay.connectivity")["status"], "skipped");
+    assert_eq!(check("backup.health")["status"], "warning");
+    assert!(
+        check("backup.health")["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("No successful backup"))
+    );
+    assert_eq!(check("dmail.database.integrity")["status"], "ok");
+    assert_eq!(check("stalwart.queue")["status"], "ok");
+    assert_eq!(check("stalwart.queue")["summary"], "Mail queue is empty.");
+    assert_eq!(check("dmail.updates")["status"], "skipped");
 
     let body = report.json.to_string();
     assert!(!body.contains("stalwart-test-token"));
@@ -10632,7 +10642,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.23");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.24");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -11108,7 +11118,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.23");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.24");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -11661,7 +11671,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.23");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.24");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

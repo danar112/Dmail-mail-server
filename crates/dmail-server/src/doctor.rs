@@ -14,7 +14,7 @@ use std::{
 };
 
 use serde::Serialize;
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpStream, UdpSocket},
@@ -400,6 +400,10 @@ pub async fn run_doctor(context: DoctorContext<'_>) -> DoctorReport {
     checks.push(check_relay(context).await);
     checks.push(check_disk().await);
     checks.push(check_memory());
+    checks.push(check_backup_health(context.db).await);
+    checks.push(check_database_integrity(context.db).await);
+    checks.push(check_queue(context.stalwart, context.db).await);
+    checks.push(check_update_status(context.db).await);
 
     let summary = summarize_checks(&checks);
 
@@ -1781,6 +1785,440 @@ fn check_memory() -> DoctorCheck {
     }
 }
 
+async fn check_backup_health(db: Option<&SqlitePool>) -> DoctorCheck {
+    let id = "backup.health";
+    let category = "Backup";
+    let title = "Backup health";
+    let Some(db) = db else {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Skipped,
+            "Database check was skipped.",
+        );
+    };
+    let settings =
+        sqlx::query("SELECT enabled, target, schedule_hours FROM backup_settings WHERE id = 1")
+            .fetch_optional(db)
+            .await;
+    let settings = match settings {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Skipped,
+                "Backup settings were not found.",
+            );
+        }
+        Err(error) => {
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Warning,
+                "Could not inspect backup settings.",
+            )
+            .detail(error.to_string())
+            .remediation("Check the Dmail SQLite database and migrations.");
+        }
+    };
+    let enabled = settings.try_get::<i64, _>("enabled").unwrap_or(0) != 0;
+    let target = settings
+        .try_get::<String, _>("target")
+        .unwrap_or_else(|_| "local".to_owned());
+    let schedule_hours = settings
+        .try_get::<i64, _>("schedule_hours")
+        .unwrap_or(6)
+        .max(1);
+
+    let latest_run = match sqlx::query(
+        "SELECT id, status, error, target FROM backup_runs ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Warning,
+                "Could not inspect backup history.",
+            )
+            .detail(error.to_string())
+            .remediation("Check the Dmail SQLite database and backup tables.");
+        }
+    };
+    let latest_success = match sqlx::query(
+        "SELECT id, target,
+                CAST((julianday('now') - julianday(finished_at)) * 24.0 AS REAL) AS age_hours
+         FROM backup_runs
+         WHERE status = 'success' AND finished_at IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Warning,
+                "Could not inspect successful backup history.",
+            )
+            .detail(error.to_string())
+            .remediation("Check the Dmail SQLite database and backup tables.");
+        }
+    };
+
+    let last_success_text = latest_success
+        .as_ref()
+        .map(|row| {
+            let run_id: i64 = row.try_get("id").unwrap_or_default();
+            let age = row
+                .try_get::<Option<f64>, _>("age_hours")
+                .ok()
+                .flatten()
+                .unwrap_or(0.0)
+                .max(0.0);
+            format!("Last successful backup was {age:.1}h ago (run #{run_id}).")
+        })
+        .unwrap_or_else(|| "No successful backup has been recorded yet.".to_owned());
+
+    if let Some(run) = latest_run.as_ref() {
+        let status: String = run.try_get("status").unwrap_or_default();
+        if status == "running" {
+            let run_id: i64 = run.try_get("id").unwrap_or_default();
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Ok,
+                format!("Backup run #{run_id} is currently running."),
+            );
+        }
+        if status == "failed" {
+            let run_id: i64 = run.try_get("id").unwrap_or_default();
+            let error: Option<String> = run.try_get("error").ok().flatten();
+            let reason = error
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.chars().take(160).collect::<String>())
+                .unwrap_or_else(|| "unknown error".to_owned());
+            let severity = if enabled {
+                CheckStatus::Error
+            } else {
+                CheckStatus::Warning
+            };
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                severity,
+                format!("Latest backup run #{run_id} failed: {reason}"),
+            )
+            .detail(last_success_text)
+            .remediation(
+                "Check the error in Backup & restore, verify disk space and S3/network connectivity, then run Backup now.",
+            );
+        }
+    }
+
+    let Some(success) = latest_success.as_ref() else {
+        let summary = if enabled {
+            format!(
+                "No successful backup has been recorded yet (scheduled every {schedule_hours}h to {target})."
+            )
+        } else {
+            "Scheduled backups are disabled and no successful backup exists.".to_owned()
+        };
+        return DoctorCheck::new(id, category, title, CheckStatus::Warning, summary)
+            .remediation(
+                "Open Backup & restore, confirm the target settings, and run Backup now; enable scheduled backups for automatic protection.",
+            );
+    };
+
+    let run_id: i64 = success.try_get("id").unwrap_or_default();
+    let success_target: String = success.try_get("target").unwrap_or_else(|_| target.clone());
+    let age_hours = success
+        .try_get::<Option<f64>, _>("age_hours")
+        .ok()
+        .flatten()
+        .unwrap_or(0.0)
+        .max(0.0);
+    if !enabled {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Warning,
+            format!(
+                "Scheduled backups are disabled; last successful backup was {age_hours:.1}h ago (run #{run_id}, {success_target})."
+            ),
+        )
+        .remediation(
+            "Enable scheduled backups in Backup & restore if this server should back up automatically.",
+        );
+    }
+    let age_limit = (schedule_hours + 1) as f64;
+    if age_hours > age_limit {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Warning,
+            format!(
+                "Last successful backup was {age_hours:.1}h ago, older than the {schedule_hours}h schedule + 1h grace."
+            ),
+        )
+        .detail(format!(
+            "Last successful run #{run_id} targeted {success_target}."
+        ))
+        .remediation(
+            "Check Backup & restore history and errors, confirm the Dmail container is running, and run Backup now.",
+        );
+    }
+    DoctorCheck::new(
+        id,
+        category,
+        title,
+        CheckStatus::Ok,
+        format!(
+            "Last successful backup was {age_hours:.1}h ago (run #{run_id}, {success_target}); schedule is every {schedule_hours}h."
+        ),
+    )
+}
+
+async fn check_database_integrity(db: Option<&SqlitePool>) -> DoctorCheck {
+    let id = "dmail.database.integrity";
+    let category = "Dmail";
+    let title = "SQLite integrity";
+    let Some(db) = db else {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Skipped,
+            "Database check was skipped.",
+        );
+    };
+    match sqlx::query_scalar::<_, String>("PRAGMA quick_check")
+        .fetch_all(db)
+        .await
+    {
+        Ok(results) if results.len() == 1 && results[0].eq_ignore_ascii_case("ok") => {
+            DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Ok,
+                "SQLite quick_check passed.",
+            )
+        }
+        Ok(results) => {
+            let detail: String = results.join("; ").chars().take(300).collect();
+            DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Error,
+                "SQLite quick_check reported database issues.",
+            )
+            .detail(detail)
+            .remediation(
+                "Restore the latest verified Dmail SQLite snapshot and investigate disk or corruption causes.",
+            )
+        }
+        Err(error) => DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Error,
+            "Could not run SQLite integrity check.",
+        )
+        .detail(error.to_string())
+        .remediation("Check the Dmail database path, permissions, and disk health."),
+    }
+}
+
+async fn check_queue(stalwart: Option<&StalwartClient>, db: Option<&SqlitePool>) -> DoctorCheck {
+    let id = "stalwart.queue";
+    let category = "Stalwart";
+    let title = "Mail queue";
+    let Some(client) = stalwart else {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Skipped,
+            "Stalwart management API is not configured.",
+        );
+    };
+    let threshold = match db {
+        Some(db) => sqlx::query_scalar::<_, i64>(
+            "SELECT queue_high_threshold FROM notification_settings WHERE id = 1",
+        )
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(100)
+        .clamp(1, 100_000) as usize,
+        None => 100,
+    };
+    match client.list_queued_messages(None, 0, 0).await {
+        Ok(page) if page.total == 0 => DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Ok,
+            "Mail queue is empty.",
+        ),
+        Ok(page) if page.total >= threshold => DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Warning,
+            format!(
+                "Mail queue has {} message(s), at or above the warning threshold {threshold}.",
+                page.total
+            ),
+        )
+        .remediation(
+            "Inspect Mail queue errors, retry or delete stuck messages, and check outbound/relay connectivity.",
+        ),
+        Ok(page) => DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Ok,
+            format!(
+                "Mail queue has {} message(s) (warning threshold {threshold}).",
+                page.total
+            ),
+        ),
+        Err(error) => DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Warning,
+            "Could not inspect the Stalwart mail queue.",
+        )
+        .detail(error.to_string())
+        .remediation("Verify the Stalwart management API token and that Stalwart is running."),
+    }
+}
+
+async fn check_update_status(db: Option<&SqlitePool>) -> DoctorCheck {
+    let id = "dmail.updates";
+    let category = "Dmail";
+    let title = "Update check";
+    let Some(db) = db else {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Skipped,
+            "Database check was skipped.",
+        );
+    };
+    let state = sqlx::query(
+        "SELECT last_checked_at, last_check_status, last_check_error,
+                latest_version, latest_eligible
+         FROM update_state WHERE id = 1",
+    )
+    .fetch_optional(db)
+    .await;
+    let row = match state {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Skipped,
+                "No update check has run yet.",
+            )
+            .remediation("Run Check for updates now in Updates or `dmail update check`.");
+        }
+        Err(error) => {
+            return DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Warning,
+                "Could not inspect update state.",
+            )
+            .detail(error.to_string())
+            .remediation("Check the Dmail SQLite database and update state tables.");
+        }
+    };
+    let checked_at: Option<String> = row.try_get("last_checked_at").ok().flatten();
+    let status: Option<String> = row.try_get("last_check_status").ok().flatten();
+    let error: Option<String> = row.try_get("last_check_error").ok().flatten();
+    let latest_version: Option<String> = row.try_get("latest_version").ok().flatten();
+    let latest_eligible = row.try_get::<i64, _>("latest_eligible").unwrap_or(0) != 0;
+    let Some(checked_at) = checked_at else {
+        return DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Skipped,
+            "No update check has run yet.",
+        )
+        .remediation("Run Check for updates now in Updates or `dmail update check`.");
+    };
+    let status_text = status.unwrap_or_else(|| "unknown".to_owned());
+    match status_text.as_str() {
+        "success" | "up_to_date" => {
+            let summary = if latest_eligible {
+                match latest_version {
+                    Some(version) => {
+                        format!("Last update check at {checked_at}: Dmail {version} is available.")
+                    }
+                    None => format!("Last update check at {checked_at}: update available."),
+                }
+            } else {
+                format!("Last update check at {checked_at}: up to date.")
+            };
+            DoctorCheck::new(id, category, title, CheckStatus::Ok, summary)
+        }
+        "error" | "rate_limited" => {
+            let reason = error
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!(": {}", value.chars().take(200).collect::<String>()))
+                .unwrap_or_default();
+            DoctorCheck::new(
+                id,
+                category,
+                title,
+                CheckStatus::Warning,
+                format!("Last update check at {checked_at} failed ({status_text}){reason}"),
+            )
+            .remediation(
+                "Check GitHub connectivity or API rate limits and run Check for updates now later.",
+            )
+        }
+        _ => DoctorCheck::new(
+            id,
+            category,
+            title,
+            CheckStatus::Warning,
+            format!("Last update check at {checked_at} has an unexpected status `{status_text}`."),
+        )
+        .remediation("Run Check for updates now in Updates to refresh state."),
+    }
+}
+
 /// Render a report for the `dmail doctor` CLI.
 pub fn render_doctor_text(report: &DoctorReport) -> String {
     let mut output = String::new();
@@ -2437,5 +2875,144 @@ mod tests {
         assert!(build_dns_query("", TYPE_A).is_err());
         assert!(build_dns_query("bad..name", TYPE_A).is_err());
         assert!(build_dns_query("a".repeat(64).as_str(), TYPE_A).is_err());
+    }
+
+    #[tokio::test]
+    async fn backup_health_reports_fresh_ok_stale_failed_and_disabled() {
+        let db = crate::connect_in_memory_database().await.unwrap();
+        let fresh = check_backup_health(Some(&db)).await;
+        assert_eq!(fresh.status, CheckStatus::Warning);
+        assert!(fresh.summary.contains("No successful backup"));
+        assert!(fresh.remediation.is_some());
+
+        sqlx::query(
+            "INSERT INTO backup_runs (trigger, target, status, started_at, finished_at)
+             VALUES ('schedule', 'local', 'success',
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours'))",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let ok = check_backup_health(Some(&db)).await;
+        assert_eq!(ok.status, CheckStatus::Ok, "{ok:?}");
+        assert!(ok.summary.contains("schedule is every 6h"));
+
+        sqlx::query("UPDATE backup_settings SET schedule_hours = 1 WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE backup_runs
+             SET finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-4 hours')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let stale = check_backup_health(Some(&db)).await;
+        assert_eq!(stale.status, CheckStatus::Warning);
+        assert!(stale.summary.contains("older than the 1h schedule"));
+
+        sqlx::query(
+            "INSERT INTO backup_runs (trigger, target, status, started_at, error)
+             VALUES ('manual', 's3', 'failed',
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'S3 upload failed')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let failed = check_backup_health(Some(&db)).await;
+        assert_eq!(failed.status, CheckStatus::Error);
+        assert!(failed.summary.contains("S3 upload failed"));
+        assert!(
+            failed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Last successful backup"))
+        );
+
+        sqlx::query("UPDATE backup_settings SET enabled = 0 WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        let disabled_failed = check_backup_health(Some(&db)).await;
+        assert_eq!(disabled_failed.status, CheckStatus::Warning);
+
+        sqlx::query("DELETE FROM backup_runs WHERE status = 'failed'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let disabled = check_backup_health(Some(&db)).await;
+        assert_eq!(disabled.status, CheckStatus::Warning);
+        assert!(disabled.summary.contains("Scheduled backups are disabled"));
+
+        let skipped = check_backup_health(None).await;
+        assert_eq!(skipped.status, CheckStatus::Skipped);
+    }
+
+    #[tokio::test]
+    async fn database_integrity_and_update_status_checks() {
+        let db = crate::connect_in_memory_database().await.unwrap();
+        let integrity = check_database_integrity(Some(&db)).await;
+        assert_eq!(integrity.status, CheckStatus::Ok);
+        assert!(integrity.summary.contains("quick_check passed"));
+        assert_eq!(
+            check_database_integrity(None).await.status,
+            CheckStatus::Skipped
+        );
+
+        let never = check_update_status(Some(&db)).await;
+        assert_eq!(never.status, CheckStatus::Skipped);
+        sqlx::query(
+            "UPDATE update_state
+             SET last_checked_at = '2026-12-31T08:00:00Z',
+                 last_check_status = 'up_to_date'
+             WHERE id = 1",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let current = check_update_status(Some(&db)).await;
+        assert_eq!(current.status, CheckStatus::Ok);
+        assert!(current.summary.contains("up to date"));
+
+        sqlx::query(
+            "UPDATE update_state
+             SET last_check_status = 'success', latest_version = '1.0.0',
+                 latest_eligible = 1
+             WHERE id = 1",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let available = check_update_status(Some(&db)).await;
+        assert_eq!(available.status, CheckStatus::Ok);
+        assert!(available.summary.contains("Dmail 1.0.0 is available"));
+
+        sqlx::query(
+            "UPDATE update_state
+             SET last_check_status = 'error',
+                 last_check_error = 'GitHub API returned HTTP 503.'
+             WHERE id = 1",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let failed = check_update_status(Some(&db)).await;
+        assert_eq!(failed.status, CheckStatus::Warning);
+        assert!(failed.summary.contains("HTTP 503"));
+
+        sqlx::query(
+            "UPDATE update_state
+             SET last_check_status = 'rate_limited', last_check_error = NULL
+             WHERE id = 1",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let limited = check_update_status(Some(&db)).await;
+        assert_eq!(limited.status, CheckStatus::Warning);
+        assert!(limited.summary.contains("rate_limited"));
+        assert_eq!(check_update_status(None).await.status, CheckStatus::Skipped);
     }
 }
