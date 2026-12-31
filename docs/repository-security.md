@@ -67,6 +67,13 @@ Workflows use least-privilege `permissions` blocks. GitHub Actions workflow
 permissions default to read-only for repository contents; release publishing
 opts into `contents: write`, `packages: write`, and `id-token: write`.
 
+Each published GitHub Release, whether pre-release or stable, triggers exactly
+one release workflow run; pushes, tag creation, and release asset uploads do
+not trigger it again. Every run builds `linux/amd64` and `linux/arm64` in
+parallel and publishes the versioned image plus signed manifest assets. Because
+publishing an alpha release starts a full multi-architecture build, batch alpha
+changes into fewer releases when possible instead of publishing every commit.
+
 ## Dependabot
 
 `.github/dependabot.yml` monitors:
