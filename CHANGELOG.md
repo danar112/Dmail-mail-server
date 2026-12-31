@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.26] - 2026-12-31
+
+### Added
+
+- Add **read-only stable-release dry run verifier** `scripts/verify_release.py` (UPD hardening):
+  - `--tag vX.Y.Z` fetches the official GitHub release and signed manifest assets, validates SHA-256 and Ed25519 signature with the pinned production key (building/manifest helpers shared with `dmail-updater`), validates manifest shape/version/tag, and by default enforces non-draft/non-prerelease, `auto_update_safe`, `migration_reversible`, supported Stalwart version, and `min_updater_version` against the updater version.
+  - Checks GHCR tag resolution: requests a pull token, fetches the OCI image index with the manifest digest, requires `Docker-Content-Digest == manifest.image_digest`, and requires both `linux/amd64` and `linux/arm64` platforms. It never pulls images or touches `.env`/containers. `--allow-prerelease` supports manual-only prerelease artifact checks; `--json` prints structured output.
+- Harden release manifest validation in both Rust (`updates.rs`) and `scripts/dmail-updater.py`: manifest `image` must equal `ghcr.io/danar112/dmail-mail-server` and `stalwart.image` must equal `stalwartlabs/stalwart:v1.3.2`, rejecting manifests that point at different repositories even before digest checks.
+- Add 3 Python tests in `verify_release_test.py` covering successful stable dry run, prerelease gating/`--allow-prerelease`, tampered checksum, stale updater version, registry digest mismatch, and missing arm64 platform; extend updater manifest validation tests with non-official image cases. Python suite is now 62 tests; Rust suite remains 165 tests (100 unit, 52 auth, 8 HTTP/SPA, 5 setup).
+- Publish the `0.4.0-alpha.26` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.26-local-rootless.{md,json}`): idle **118.99 MiB** mean total (Stalwart 110.87 + Dmail 8.13), load **123.30 MiB** mean total (Stalwart 114.17 + Dmail 9.12), peak 124.13 MiB, 120 requests / 0 errors; all budgets and checks passed after review of documented active-cache variance; baseline updated.
+- Live validation: `./scripts/verify_release.py --tag v0.4.0-alpha.25 --allow-prerelease --json` verified the published signed manifest, checksum, GHCR digest, and amd64/arm64 platforms; default stable mode correctly rejected the pre-release.
+- Document the dry-run commands and guarantees in `docs/updates.md`, README, and threat model T8. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.26`.
+
 ## [0.4.0-alpha.25] - 2026-12-31
 
 ### Added

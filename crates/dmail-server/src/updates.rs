@@ -43,6 +43,10 @@ use crate::{
 pub const OFFICIAL_REPOSITORY: &str = "danar112/Dmail-mail-server";
 /// Stalwart engine version this Dmail build is tested with and can update alongside.
 pub const SUPPORTED_STALWART_VERSION: &str = "1.3.2";
+/// Official Dmail image repository required by signed release manifests.
+pub const OFFICIAL_IMAGE: &str = "ghcr.io/danar112/dmail-mail-server";
+/// Stalwart image supported alongside this Dmail release.
+pub const OFFICIAL_STALWART_IMAGE: &str = "stalwartlabs/stalwart:v1.3.2";
 /// Compose file/schema generation understood by this Dmail build.
 pub const COMPOSE_SCHEMA_VERSION: u32 = 1;
 /// Release manifest schema understood by this Dmail build.
@@ -1327,6 +1331,9 @@ fn validate_manifest_shape(manifest: &ReleaseManifest) -> Result<(), String> {
     if !valid_image_reference(&manifest.image) {
         return Err("Release manifest has an invalid image reference.".to_owned());
     }
+    if manifest.image != OFFICIAL_IMAGE {
+        return Err("Release manifest image must be the official Dmail image.".to_owned());
+    }
     if !valid_sha256_digest(&manifest.image_digest) {
         return Err("Release manifest has an invalid image digest.".to_owned());
     }
@@ -1344,6 +1351,9 @@ fn validate_manifest_shape(manifest: &ReleaseManifest) -> Result<(), String> {
     }
     if !valid_image_reference(&manifest.stalwart.image) {
         return Err("Release manifest has an invalid Stalwart image reference.".to_owned());
+    }
+    if manifest.stalwart.image != OFFICIAL_STALWART_IMAGE {
+        return Err("Release manifest Stalwart image is not supported.".to_owned());
     }
     if !valid_sha256_digest(&manifest.stalwart.digest) {
         return Err("Release manifest has an invalid Stalwart image digest.".to_owned());
@@ -2732,7 +2742,7 @@ mod tests {
     fn validates_manifest_shape_and_compatibility() {
         let manifest = sample_manifest("0.4.0");
         assert!(validate_manifest_shape(&manifest).is_ok());
-        let mut pre = sample_manifest("0.4.0-alpha.25");
+        let mut pre = sample_manifest("0.4.0-alpha.26");
         assert!(validate_manifest_shape(&pre).is_ok());
         pre.commit = "a".repeat(64);
         assert!(validate_manifest_shape(&pre).is_ok());
@@ -2763,6 +2773,14 @@ mod tests {
         let mut bad_digest = sample_manifest("0.4.0");
         bad_digest.image_digest = "sha256:xyz".to_owned();
         assert!(validate_manifest_shape(&bad_digest).is_err());
+
+        let mut bad_image = sample_manifest("0.4.0");
+        bad_image.image = "evil.example/other/image".to_owned();
+        assert!(validate_manifest_shape(&bad_image).is_err());
+
+        let mut bad_stalwart_image = sample_manifest("0.4.0");
+        bad_stalwart_image.stalwart.image = "evil.example/stalwart:v1".to_owned();
+        assert!(validate_manifest_shape(&bad_stalwart_image).is_err());
 
         let mut bad_stalwart = sample_manifest("0.4.0");
         bad_stalwart.stalwart.version = "1.4.0".to_owned();

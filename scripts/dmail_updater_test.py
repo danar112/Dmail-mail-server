@@ -395,6 +395,13 @@ class EnvAndManifestTests(unittest.TestCase):
         bad = dict(valid)
         bad["tag"] = "v0.4.1"
         bad_cases.append(bad)
+        bad = dict(valid)
+        bad["image"] = "evil.example/other/image"
+        bad_cases.append(bad)
+        bad = dict(valid)
+        bad["stalwart"] = dict(valid["stalwart"])
+        bad["stalwart"]["image"] = "evil.example/stalwart:v1"
+        bad_cases.append(bad)
         for bad in bad_cases:
             with self.assertRaises(updater.UpdaterError):
                 updater.validate_manifest_shape(bad)

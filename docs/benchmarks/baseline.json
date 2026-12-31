@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-31T08:56:53Z",
-  "dmail_version": "0.4.0-alpha.25",
+  "updated_at": "2026-12-31T09:24:08Z",
+  "dmail_version": "0.4.0-alpha.26",
   "environment_label": "local-rootless",
-  "source_report": "docs/benchmarks/0.4.0-alpha.25-local-rootless.json",
+  "source_report": "docs/benchmarks/0.4.0-alpha.26-local-rootless.json",
   "images": {
     "stalwart": {
       "image": "stalwartlabs/stalwart:v1.3.2",
@@ -13,23 +13,23 @@
     },
     "dmail": {
       "image": "dmail-mail-server:local",
-      "image_id": "sha256:70a8d79d672c59a5fd884c73d7fc405c9dbe5ac45f2ba346db458e86b66e69ca",
+      "image_id": "sha256:f897d1d699ed903443f67404bce0eeeebe48c28f386ac64fb403f6f0fffb97b8",
       "image_digests": [],
       "health": "healthy"
     }
   },
   "metrics": {
-    "idle.stalwart.mean_mib": 90.05,
-    "idle.stalwart.peak_mib": 90.64,
-    "idle.dmail.mean_mib": 8.22,
-    "idle.dmail.peak_mib": 8.23,
-    "idle.total.mean_mib": 98.27,
-    "idle.total.peak_mib": 98.87,
-    "load.stalwart.mean_mib": 90.71,
-    "load.stalwart.peak_mib": 91.12,
-    "load.dmail.mean_mib": 8.94,
-    "load.dmail.peak_mib": 9.56,
-    "load.total.mean_mib": 99.65,
-    "load.total.peak_mib": 100.68
+    "idle.stalwart.mean_mib": 110.87,
+    "idle.stalwart.peak_mib": 112.1,
+    "idle.dmail.mean_mib": 8.13,
+    "idle.dmail.peak_mib": 8.98,
+    "idle.total.mean_mib": 118.99,
+    "idle.total.peak_mib": 121.08,
+    "load.stalwart.mean_mib": 114.17,
+    "load.stalwart.peak_mib": 114.6,
+    "load.dmail.mean_mib": 9.12,
+    "load.dmail.peak_mib": 9.53,
+    "load.total.mean_mib": 123.3,
+    "load.total.peak_mib": 124.13
   }
 }

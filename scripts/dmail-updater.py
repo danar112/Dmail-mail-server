@@ -43,9 +43,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-UPDATER_VERSION = "0.4.0-alpha.25"
+UPDATER_VERSION = "0.4.0-alpha.26"
 UPDATER_PROTOCOL_VERSION = 1
 OFFICIAL_REPOSITORY = "danar112/Dmail-mail-server"
+OFFICIAL_IMAGE = "ghcr.io/danar112/dmail-mail-server"
+OFFICIAL_STALWART_IMAGE = "stalwartlabs/stalwart:v1.3.2"
 DEFAULT_GITHUB_API_BASE = "https://api.github.com"
 DEFAULT_PUBLIC_KEY_HEX = (
     "aacef9351e16cb937435fb0789908013960ce4b740fca2afdab3182ba900dd64"
@@ -361,6 +363,8 @@ def validate_manifest_shape(manifest: dict[str, Any]) -> None:
         or not _IMAGE_RE.match(image)
     ):
         raise UpdaterError("Release manifest has an invalid image reference.")
+    if image != OFFICIAL_IMAGE:
+        raise UpdaterError("Release manifest image must be the official Dmail image.")
     if not isinstance(manifest["image_digest"], str) or not _SHA256_RE.match(
         manifest["image_digest"]
     ):
@@ -387,6 +391,8 @@ def validate_manifest_shape(manifest: dict[str, Any]) -> None:
         or not _IMAGE_RE.match(stalwart["image"])
     ):
         raise UpdaterError("Release manifest has an invalid Stalwart image.")
+    if stalwart["image"] != OFFICIAL_STALWART_IMAGE:
+        raise UpdaterError("Release manifest Stalwart image must be the supported image.")
     if not isinstance(stalwart["digest"], str) or not _SHA256_RE.match(stalwart["digest"]):
         raise UpdaterError("Release manifest has an invalid Stalwart digest.")
 
