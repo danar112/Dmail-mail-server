@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.21] - 2026-12-31
+
+### Added
+
+- Add automated **Stalwart TLS certificate deployment hook** (OPS-03):
+  - `scripts/deploy-stalwart-cert.sh` wrapper and `scripts/deploy_stalwart_cert.py` helper validate the supplied certificate/key pair locally with OpenSSL: PEM blocks only, exactly one unencrypted private key, public-key match, expiry, hostname coverage via SAN/CN including one-label wildcards, and the 256 KiB management API limit. Errors never include key material or tokens.
+  - Deploy finds an existing Stalwart `x:Certificate` object covering `DMAIL_MAIL_HOSTNAME` (or creates one), updates only `certificate`/`privateKey`, sets `SystemSettings.defaultCertificateId` (disable with `--no-set-default`), and triggers the `ReloadTlsCertificates` action over the loopback management API so SMTP/IMAP pick up renewals without restarting containers. Existing wildcard certificates are updated rather than duplicated.
+  - Credentials come from `DMAIL_STALWART_TOKEN` in the env file with automatic fallback to `secrets/stalwart-admin.json` when the token is missing or rejected; `--env-file`, `--hostname`, `--stalwart-url`, `--admin-credentials`, and `--json` are supported. `--if-changed --state-file PATH` stores only a SHA-256 certificate fingerprint (mode `0600`) so periodic timers skip unchanged certificates without API calls.
+  - Add `deploy/certbot-deploy-hook.sh` (Certbot `RENEWED_LINEAGE`/`RENEWED_DOMAINS` deploy hook) and `deploy/dmail-cert-deploy.service`/`.timer` examples for generic ACME or CloudPanel renewal paths, plus verification instructions in `deploy/README.md`.
+  - Update `docs/INSTALL.md` CloudPanel step 7 and generic Docker path with concrete deploy commands, renewal hooks, and OpenSSL/Doctor verification; update README, architecture, threat model (T18), and deployment docs. CloudPanel real-server validation remains pending.
+- Publish the `0.4.0-alpha.21` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.21-local-rootless.md` + `.json`): idle **123.61 MiB** mean total (Stalwart 115.67 + Dmail 7.93), load **121.82 MiB** mean total (Stalwart 112.10 + Dmail 9.72), peak 127.65 MiB, 120 requests / 0 errors; all budgets and checks passed. Baseline review noted that alpha.21 changed no server runtime code and that alpha.20's 99.87 MiB Stalwart / 5.25 MiB Dmail were at the low end of documented Docker active-cache variance (observed alpha.21 range ~100–117 MiB Stalwart, ~5–9 MiB idle Dmail); final report accepted as baseline and variance documented.
+- Add 7 Python tests in `deploy_stalwart_cert_test.py` covering create/update/default/reload behavior, wildcard matching, `--if-changed` state permissions and network skip, hostname/key-match/encrypted-key/input validation, admin-credential fallback, reload failure handling, env parsing, and shell wrapper. Python suite is now 52 tests; Rust suite remains 156 tests.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.21`.
+
 ## [0.4.0-alpha.20] - 2026-12-31
 
 ### Added

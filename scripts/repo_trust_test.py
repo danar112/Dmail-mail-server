@@ -30,6 +30,9 @@ REQUIRED_TRUST_FILES = (
     "deploy/README.md",
     "deploy/nginx/dmail.conf",
     "deploy/Caddyfile",
+    "deploy/certbot-deploy-hook.sh",
+    "deploy/dmail-cert-deploy.service",
+    "deploy/dmail-cert-deploy.timer",
 )
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -158,6 +161,10 @@ class RepositoryTrustTests(unittest.TestCase):
             "/autodiscover/autodiscover.xml",
             "DMAIL_MAIL_HOSTNAME",
             "certificate",
+            "deploy-stalwart-cert.sh",
+            "ReloadTlsCertificates",
+            "certbot-deploy-hook.sh",
+            "dmail-cert-deploy.timer",
         ):
             self.assertIn(token, deploy_doc)
 

@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.20`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.21`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention, optional client-side encryption and restore CLI, automated Stalwart TLS certificate deploy hook, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -160,7 +160,16 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
    ```
    Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, starts Stalwart, bootstraps it, creates a Dmail API key, creates the Stalwart `submission` (587) and `imap` (143) listeners, configures a persistent `Log` tracer in the Stalwart data volume, and builds and starts the Dmail container. Install the optional host-side updater separately with `sudo ./scripts/install-updater.sh` (see Section 11).
 6. In CloudPanel, create a reverse-proxy site for `mail.example.com` that forwards HTTPS traffic to the Dmail upstream on loopback (`127.0.0.1:8080` by default). Issue a Let's Encrypt certificate for `mail.example.com`.
-7. **Planned:** install the certificate deploy hook so the same certificate is copied, read-only, into the Stalwart container and both services reload when the certificate renews. Do not run a second ACME client inside Stalwart. Until this hook is provided, configure TLS certificates for Stalwart manually and verify with Dmail Doctor.
+7. Deploy the same certificate to Stalwart and configure automatic renewal (do not run a second ACME client inside Stalwart). Run the hook once after issuance, then wire it to renewal through your ACME deploy hook or the provided systemd timer:
+   ```bash
+   cd /opt/dmail
+   sudo ./scripts/deploy-stalwart-cert.sh \
+     --cert /path/to/live/fullchain.pem \
+     --key /path/to/live/privkey.pem \
+     --hostname mail.example.com \
+     --env-file /opt/dmail/.env
+   ```
+   The script validates the PEM/key pair and hostname with OpenSSL, stores the certificate in Stalwart via the loopback management API, sets it as the default certificate, and runs `ReloadTlsCertificates` without restarting containers. It never prints the private key or token. For Certbot, install `deploy/certbot-deploy-hook.sh` as `/etc/letsencrypt/renewal-hooks/deploy/dmail-stalwart-cert.sh` (adjust `DMAIL_DIR` if the repo is not at `/opt/dmail`). CloudPanel versions differ in certificate paths and hook support; locate the live certificate paths in the CloudPanel reverse-proxy configuration, run the script once, then install `deploy/dmail-cert-deploy.service` and `.timer` (replace hostname/certificate paths and enable the timer) so renewals deploy automatically with `--if-changed`. See [`deploy/README.md`](../deploy/README.md) for details. Verify the served certificate and Dmail Doctor after renewal.
 8. Open only the required ports in the firewall. Docker-published ports bypass UFW, so add explicit rules in the `DOCKER-USER` chain or your provider's firewall.
 9. Continue with [First-run setup](#6-first-run-setup).
 
@@ -169,7 +178,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.20` and have been validated locally. Ready-to-adapt Nginx and Caddy reverse-proxy examples are in [`deploy/`](../deploy/README.md); automated Stalwart certificate deploy hooks are still planned.
+> The Compose stack and setup script have been validated locally. Ready-to-adapt Nginx and Caddy reverse-proxy examples plus the Stalwart certificate deploy hook/service/timer are in [`deploy/`](../deploy/README.md).
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -191,7 +200,16 @@ This path is for a VPS that does not use CloudPanel. It uses Docker Compose and 
    # Replace mail.example.com in /etc/caddy/Caddyfile first, then:
    sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
    ```
-5. Obtain a TLS certificate for `mail.example.com` and configure Stalwart's SMTP/IMAP TLS with it (the reverse proxy `deploy/` examples cover the HTTPS web certificate; automated Stalwart certificate deploy hooks are still planned). The certificate must be trusted by mail clients and by other mail servers. If you use `autoconfig`/`autodiscover` CNAMEs, include those names in the certificate SANs.
+5. Obtain a TLS certificate for `mail.example.com` and deploy it to Stalwart so SMTP/IMAP use the same trusted certificate (the reverse proxy `deploy/` examples cover the HTTPS web certificate; include `autoconfig`/`autodiscover` CNAME names in the SANs if you use them):
+   ```bash
+   cd /opt/dmail
+   sudo ./scripts/deploy-stalwart-cert.sh \
+     --cert /etc/letsencrypt/live/mail.example.com/fullchain.pem \
+     --key /etc/letsencrypt/live/mail.example.com/privkey.pem \
+     --hostname mail.example.com \
+     --env-file /opt/dmail/.env
+   ```
+   For automatic renewal, install the Certbot deploy hook (`deploy/certbot-deploy-hook.sh` -> `/etc/letsencrypt/renewal-hooks/deploy/dmail-stalwart-cert.sh`) or use the example systemd service/timer in `deploy/README.md`. The script validates the pair/hostname, sets Stalwart's default certificate, and reloads TLS certificates without printing secrets. Confirm with `openssl s_client -connect mail.example.com:993 -servername mail.example.com` and Dmail Doctor.
 6. Open ports 25, 465, 587, 143, and 993 in your firewall. Keep ports 80/443 for the reverse proxy.
 7. Continue with [First-run setup](#6-first-run-setup).
 
@@ -443,7 +461,7 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> `0.4.0-alpha.20` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
+> `0.4.0-alpha.21` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
 
 ### Update Center
 
@@ -516,7 +534,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.20-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.21-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 

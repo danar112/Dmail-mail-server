@@ -1,0 +1,18 @@
+[Unit]
+Description=Deploy renewed TLS certificate to Stalwart (Dmail)
+Documentation=https://github.com/danar112/Dmail-mail-server/blob/main/docs/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Replace mail.example.com and certificate paths with your deployment values.
+ExecStart=/opt/dmail/scripts/deploy-stalwart-cert.sh \
+  --cert /etc/letsencrypt/live/mail.example.com/fullchain.pem \
+  --key /etc/letsencrypt/live/mail.example.com/privkey.pem \
+  --hostname mail.example.com \
+  --env-file /opt/dmail/.env \
+  --if-changed \
+  --state-file /var/lib/dmail-cert-deploy/mail.example.com.sha256
+StateDirectory=dmail-cert-deploy
+StateDirectoryMode=0700

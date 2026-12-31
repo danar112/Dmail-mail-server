@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.20`). It complements the product requirements and the
+(`0.4.0-alpha.21`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -169,6 +169,19 @@ images are blocked until the user opts to load them.
   directory decryption via `dmail backup decrypt-stalwart --from DIR --output
   DIR --key-file PATH`, Stalwart restore with its native backup flags, and
   optionally downloading artifacts from S3.
+
+### Certificate deployment
+
+- `scripts/deploy-stalwart-cert.sh` (backed by `scripts/deploy_stalwart_cert.py`)
+  is a host-side renewal hook. It reads the certificate/key PEM files locally,
+  validates them with OpenSSL and the configured `DMAIL_MAIL_HOSTNAME`, and calls
+  Stalwart's management API over loopback to create/update an `x:Certificate`
+  object, set `SystemSettings.defaultCertificateId`, and run the
+  `ReloadTlsCertificates` action. No Docker socket is needed and the private key
+  is never printed or stored in Dmail's database or audit log.
+- `deploy/certbot-deploy-hook.sh`, `deploy/dmail-cert-deploy.service`, and
+  `deploy/dmail-cert-deploy.timer` provide Certbot and timer/CloudPanel examples;
+  `--if-changed` stores only a certificate SHA-256 fingerprint.
 
 ### Update flow
 

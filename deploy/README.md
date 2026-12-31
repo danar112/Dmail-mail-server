@@ -45,6 +45,80 @@ If you use `autoconfig.example.com`/`autodiscover.example.com`, add additional
 site addresses or a certificate SAN configuration in Caddy (or proxy them via
 CNAME to the mail host with a matching certificate).
 
+## Stalwart TLS certificate deploy hook
+
+Mail protocols on port 465/993/143/587 use Stalwart's own certificate, not just the
+reverse-proxy HTTPS certificate. `scripts/deploy-stalwart-cert.sh` validates a
+renewed certificate/key pair with OpenSSL (PEM blocks, unencrypted key, key match,
+hostname coverage via SAN/CN including one-label wildcards, expiry, and the 256 KiB
+management API limit), updates an existing `x:Certificate` object covering the mail
+hostname or creates one, sets `SystemSettings.defaultCertificateId`, and triggers
+`ReloadTlsCertificates` through the loopback management API. It never prints the
+private key or API token.
+
+```bash
+cd /opt/dmail
+sudo ./scripts/deploy-stalwart-cert.sh \
+  --cert /etc/letsencrypt/live/mail.example.com/fullchain.pem \
+  --key /etc/letsencrypt/live/mail.example.com/privkey.pem \
+  --hostname mail.example.com \
+  --env-file /opt/dmail/.env
+```
+
+Use `--json` for machine-readable output (certificate id, issuer, expiry, SANs,
+action `created`/`updated`, reload state). Add `--if-changed --state-file
+/var/lib/dmail-cert-deploy/mail.example.com.sha256 --json` for periodic timers;
+only a public SHA-256 certificate fingerprint is stored (mode `0600`), and an
+unchanged certificate skips API calls. Credentials come from `DMAIL_STALWART_TOKEN`
+in the env file, falling back to `secrets/stalwart-admin.json` if needed. The
+script requires `DMAIL_MAIL_HOSTNAME` (or `--hostname`) and `STALWART_HTTP_PORT`
+(default `8081`); `--stalwart-url` overrides the loopback URL.
+
+### Certbot deploy hook
+
+Certbot exports `RENEWED_LINEAGE` and `RENEWED_DOMAINS` to deploy hooks. Install
+the example hook and adjust `DMAIL_DIR` inside it if the repository is not at
+`/opt/dmail`:
+
+```bash
+sudo install -m 0755 deploy/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/dmail-stalwart-cert.sh
+sudo certbot renew --dry-run
+```
+
+### Timer / CloudPanel renewal hook
+
+If your ACME client does not provide a per-certificate deploy hook (including many
+CloudPanel versions), run the script from a root systemd timer. Copy and edit
+[`dmail-cert-deploy.service`](dmail-cert-deploy.service) (replace
+`mail.example.com` and the certificate paths with the live paths from your
+CloudPanel/Nginx vhost), install [`dmail-cert-deploy.timer`](dmail-cert-deploy.timer),
+and enable it:
+
+```bash
+sudo cp deploy/dmail-cert-deploy.service /etc/systemd/system/
+sudo cp deploy/dmail-cert-deploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now dmail-cert-deploy.timer
+sudo systemctl start dmail-cert-deploy.service
+journalctl -u dmail-cert-deploy.service -n 20 --no-pager
+```
+
+The unit uses `--if-changed` and a state file under `/var/lib/dmail-cert-deploy`,
+so unchanged certificates do not trigger repeated API updates or reloads. Ensure
+the certificate is issued for the same hostname configured in
+`DMAIL_MAIL_HOSTNAME`; a hostname mismatch fails fast before any API call.
+
+### Verify the deployed certificate
+
+```bash
+echo | openssl s_client -connect mail.example.com:993 -servername mail.example.com 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+```
+
+Then run Dmail Doctor (it checks the certificate expiry and ports) and send a test
+message with a client that validates TLS. The deploy script stores the key only in
+Stalwart's configuration; it is not written to the repository, logs, or state file.
+
 ## Client autoconfiguration endpoints
 
 Dmail serves these public endpoints itself (no separate static files needed):
