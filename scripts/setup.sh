@@ -361,14 +361,17 @@ fi
 [[ "$DMAIL_LOG_MAX_FILES" =~ ^[1-9][0-9]*$ ]] || die "DMAIL_LOG_MAX_FILES must be a positive integer."
 [[ "$DMAIL_LOG_MAX_SIZE" =~ ^[1-9][0-9]*[kmgKMG]?$ ]] || die "DMAIL_LOG_MAX_SIZE must look like 10m, 1g, or a byte count."
 for port_value in "$DMAIL_HTTP_PORT" "$STALWART_HTTP_PORT" "$STALWART_SMTP_PORT" "$STALWART_SUBMISSION_PORT" "$STALWART_SUBMISSIONS_PORT" "$STALWART_IMAP_PORT" "$STALWART_IMAPS_PORT" "$STALWART_POP3S_PORT" "$STALWART_SIEVE_PORT"; do
-  [[ "$port_value" =~ ^[0-9]+$ ]] && (( 10#$port_value >= 1 && 10#$port_value <= 65535 )) || die "Port values must be integers between 1 and 65535 (got '$port_value')."
+  if ! [[ "$port_value" =~ ^[0-9]+$ ]] || (( 10#$port_value < 1 || 10#$port_value > 65535 )); then
+    die "Port values must be integers between 1 and 65535 (got '$port_value')."
+  fi
 done
 for bind_value in "$STALWART_POP3S_BIND" "$STALWART_SIEVE_BIND"; do
   [[ "$bind_value" == "127.0.0.1" || "$bind_value" == "0.0.0.0" ]] || die "Optional mail port bind must be 127.0.0.1 (default) or 0.0.0.0 (public); got '$bind_value'."
 done
 
 STACK_RUNNING=0
-if docker ps -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" --filter "label=com.docker.compose.service=stalwart" 2>/dev/null | grep -q .; then
+running_stalwart="$(docker ps -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" --filter "label=com.docker.compose.service=stalwart" 2>/dev/null || true)"
+if [[ -n "$running_stalwart" ]]; then
   STACK_RUNNING=1
 fi
 if (( ! STACK_RUNNING )); then
