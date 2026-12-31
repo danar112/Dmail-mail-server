@@ -111,9 +111,9 @@ class ReleaseManifestTests(unittest.TestCase):
             args = manifest.build_parser().parse_args(
                 [
                     "--version",
-                    "0.4.0-alpha.30",
+                    "0.4.0-alpha.31",
                     "--tag",
-                    "v0.4.0-alpha.30",
+                    "v0.4.0-alpha.31",
                     "--commit",
                     "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
                     "--image-digest",
@@ -129,8 +129,8 @@ class ReleaseManifestTests(unittest.TestCase):
             self.assertFalse(summary["auto_update_safe"])
             parsed = json.loads((output / "release.json").read_text())
             updater.validate_manifest_shape(parsed)
-            self.assertEqual(parsed["tag"], "v0.4.0-alpha.30")
-            self.assertEqual(parsed["min_updater_version"], "0.4.0-alpha.30")
+            self.assertEqual(parsed["tag"], "v0.4.0-alpha.31")
+            self.assertEqual(parsed["min_updater_version"], "0.4.0-alpha.31")
             manifest_bytes = (output / "release.json").read_bytes()
             signature = base64.b64decode((output / "release.json.sig").read_text().strip())
             updater.verify_ed25519_signature(
@@ -143,8 +143,8 @@ class ReleaseManifestTests(unittest.TestCase):
 
     def test_rejects_prerelease_auto_update_and_bad_inputs(self) -> None:
         base_args = {
-            "version": "0.4.0-alpha.30",
-            "tag": "v0.4.0-alpha.30",
+            "version": "0.4.0-alpha.31",
+            "tag": "v0.4.0-alpha.31",
             "commit": "0123456789abcdef0123456789abcdef01234567",
             "image": manifest.DEFAULT_IMAGE,
             "image_digest": "sha256:" + "ab" * 32,

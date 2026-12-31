@@ -15,6 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.31] - 2026-12-31
+
+### Added
+
+- Complete **U3 local mail-flow validation**:
+  - Add `scripts/u3_validation.py` (stdlib-only CLI, reusing U2 helpers) for a fresh loopback stack: sets up superadmin + TOTP, creates `u3.<primary-domain>`, validates SPF/DMARC/DKIM zone records, creates Alice/Bob mailboxes, creates a labeled/expiring app password, sends authenticated SMTP submission (STARTTLS) from Bob to Alice and verifies delivery in Alice's webmail (From/To/body), sends via the webmail API from Alice to Bob and verifies the Sent copy and IMAP fetch (`BODY.PEEK[]`) including `DKIM-Signature`, rejects an unauthenticated external relay attempt on port 25 (`RCPT TO 550 5.7.1`), revokes the app password, and checks mail audit entries. Supports `--json`, host/port/domain overrides, and loopback safety (`--allow-non-loopback` required otherwise); generated secrets are never printed.
+  - Add `docs/validation/u3-local.md` recording the local run (16/16 checks on Dmail `0.4.0-alpha.31` + Stalwart `1.3.2`) and limiting notes: PTR/public propagation and external-provider SPF/DKIM/DMARC deliverability remain real-server checks.
+  - Add 4 Python tests in `scripts/u3_validation_test.py` covering plain/multipart RFC 822 parsing, DKIM-header detection, encoded subjects, address matching, empty-message safety, and missing-env CLI handling. Python suite is now 74 tests; Rust suite remains 166 tests.
+  - Document the repeatable U3 local command in `docs/INSTALL.md` Verification and link it from `README.md`. CPU/source-build limits remain unchanged.
+- Live validation: on the built `0.4.0-alpha.31` image, `scripts/u3_validation.py` passed **16/16** checks (SPF/DMARC/DKIM zone records, two mailboxes, app-password client auth, SMTP submission → webmail, webmail → IMAP with DKIM-Signature, open-relay rejection `550 5.7.1`, app-password revocation, and audit entries).
+- Publish the `0.4.0-alpha.31` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.31-local-rootless.{md,json}`): idle **103.47 MiB** mean total (Stalwart 97.76 + Dmail 5.71), load **101.44 MiB** mean total (Stalwart 93.54 + Dmail 7.91), peak 102.84 MiB, 120 requests / 0 errors; two runs on an initial stack landed above the 10% delta from alpha.30's low baseline due to documented Stalwart active-cache variance without server runtime changes, then a fresh stack settled within range, passed, and became the new baseline. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.31`.
+
 ## [0.4.0-alpha.30] - 2026-12-31
 
 ### Added

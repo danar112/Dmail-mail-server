@@ -574,6 +574,12 @@ Before handing the server to users:
    PYTHONDONTWRITEBYTECODE=1 ./scripts/u2_validation.py --env-file .env --json
    ```
    It requires a fresh (uninitialized) setup state and uses `DMAIL_SETUP_TOKEN`, `DMAIL_HTTP_PORT`, `STALWART_IMAP_PORT`, and `STALWART_SUBMISSION_PORT` from the env file. See [`docs/validation/u2-local.md`](validation/u2-local.md) for the recorded local run and findings.
+   For the local **U3 mail-flow** validation (SMTP submission -> webmail, webmail -> IMAP with an app password, DKIM-Signature, SPF/DMARC/DKIM zone records, and unauthenticated open-relay rejection on the SMTP port; PTR/external provider checks remain real-server steps), run against another fresh local stack:
+   ```bash
+   PYTHONDONTWRITEBYTECODE=1 ./scripts/u3_validation.py --env-file .env
+   PYTHONDONTWRITEBYTECODE=1 ./scripts/u3_validation.py --env-file .env --json
+   ```
+   It also reads `STALWART_SMTP_PORT` for the open-relay check. See [`docs/validation/u3-local.md`](validation/u3-local.md).
 2. Sign in to `/account/login` with a test mailbox, enable TOTP if desired, create and test an app password, and change the mailbox display name/password once to verify the portal.
 3. Run Dmail Doctor and resolve every error (and review warnings).
 4. Sign in to `/mail`, send a test message (with and without an attachment) to a local mailbox and to an external provider (for example Gmail or Outlook), read it, and reply.
