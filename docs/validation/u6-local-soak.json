@@ -1,0 +1,724 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-31T14:47:15Z",
+  "dmail_version": "0.4.0-alpha.35",
+  "label": "local",
+  "environment": {
+    "os": "Linux Mint 27",
+    "kernel": "7.0.0-56-generic",
+    "architecture": "x86_64",
+    "cpu_count": 12,
+    "cpu_model": "12th Gen Intel(R) Core(TM) i3-1220P",
+    "memory_total_mib": 15722.9,
+    "cgroup_version": 2,
+    "docker_version": "29.1.3",
+    "compose_version": "5.8.1",
+    "docker_rootless": true,
+    "images": {
+      "stalwart": {
+        "image": "stalwartlabs/stalwart:v1.3.2",
+        "image_id": "sha256:387e8b7a1ff8b51356c67b7f9df2e4832d6f9015ed17237324a5d0207619028a",
+        "image_digests": [],
+        "health": "healthy"
+      },
+      "dmail": {
+        "image": "dmail-mail-server:local",
+        "image_id": "sha256:39ba8ea000f43224b09797d6ed2919de335a2902d0e3dee042e8e4fdf315fc44",
+        "image_digests": [],
+        "health": "healthy"
+      }
+    }
+  },
+  "thresholds": {
+    "max_memory_growth_percent": 20.0,
+    "max_memory_growth_mib": 24.0,
+    "min_disk_free_percent": 5.0
+  },
+  "scenario": {
+    "requested_duration_seconds": 120.0,
+    "measured_duration_seconds": 120.326,
+    "sample_interval_seconds": 5.0,
+    "disk_interval_seconds": 30.0,
+    "workers": 4,
+    "think_time_ms": 1000.0,
+    "mail_probe_interval_seconds": 30.0,
+    "mailboxes": 3
+  },
+  "summary": {
+    "memory_mib": {
+      "stalwart": {
+        "count": 18,
+        "min": 108.4,
+        "median": 145.45,
+        "mean": 147.19,
+        "peak": 168.2
+      },
+      "dmail": {
+        "count": 18,
+        "min": 27.88,
+        "median": 29.32,
+        "mean": 29.12,
+        "peak": 29.97
+      },
+      "total": {
+        "count": 18,
+        "min": 137.83,
+        "median": 174.91,
+        "mean": 176.31,
+        "peak": 196.41
+      }
+    },
+    "cpu_percent": {
+      "stalwart": {
+        "count": 18,
+        "min": 0.1,
+        "median": 0.31,
+        "mean": 0.96,
+        "peak": 4.41
+      },
+      "dmail": {
+        "count": 18,
+        "min": 0.78,
+        "median": 1.1,
+        "mean": 1.33,
+        "peak": 4.82
+      }
+    },
+    "pids": {
+      "stalwart": {
+        "count": 18,
+        "min": 47.0,
+        "median": 47.0,
+        "mean": 47.0,
+        "peak": 47.0
+      },
+      "dmail": {
+        "count": 18,
+        "min": 19.0,
+        "median": 19.0,
+        "mean": 19.33,
+        "peak": 21.0
+      }
+    }
+  },
+  "memory_growth": {
+    "stalwart": {
+      "first_mean": 155.82,
+      "last_mean": 128.85,
+      "delta": -26.97,
+      "percent": -17.31
+    },
+    "dmail": {
+      "first_mean": 28.35,
+      "last_mean": 29.54,
+      "delta": 1.19,
+      "percent": 4.21
+    },
+    "total": {
+      "first_mean": 184.17,
+      "last_mean": 158.39,
+      "delta": -25.78,
+      "percent": -14.0
+    }
+  },
+  "samples": [
+    {
+      "offset_seconds": 0.0,
+      "memory_mib": {
+        "stalwart": 142.1,
+        "dmail": 29.2,
+        "total": 171.3
+      },
+      "cpu_percent": {
+        "stalwart": 4.41,
+        "dmail": 1.09
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 20
+      }
+    },
+    {
+      "offset_seconds": 7.05,
+      "memory_mib": {
+        "stalwart": 145.4,
+        "dmail": 27.88,
+        "total": 173.28
+      },
+      "cpu_percent": {
+        "stalwart": 3.66,
+        "dmail": 0.78
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 20
+      }
+    },
+    {
+      "offset_seconds": 14.09,
+      "memory_mib": {
+        "stalwart": 168.2,
+        "dmail": 27.95,
+        "total": 196.15
+      },
+      "cpu_percent": {
+        "stalwart": 3.34,
+        "dmail": 1.0
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 21.15,
+      "memory_mib": {
+        "stalwart": 167.6,
+        "dmail": 28.36,
+        "total": 195.96
+      },
+      "cpu_percent": {
+        "stalwart": 0.39,
+        "dmail": 1.65
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 20
+      }
+    },
+    {
+      "offset_seconds": 28.21,
+      "memory_mib": {
+        "stalwart": 166.9,
+        "dmail": 28.41,
+        "total": 195.31
+      },
+      "cpu_percent": {
+        "stalwart": 0.29,
+        "dmail": 1.22
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 20
+      }
+    },
+    {
+      "offset_seconds": 35.27,
+      "memory_mib": {
+        "stalwart": 167.0,
+        "dmail": 28.21,
+        "total": 195.21
+      },
+      "cpu_percent": {
+        "stalwart": 0.35,
+        "dmail": 1.0
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 42.33,
+      "memory_mib": {
+        "stalwart": 167.0,
+        "dmail": 29.41,
+        "total": 196.41
+      },
+      "cpu_percent": {
+        "stalwart": 0.28,
+        "dmail": 1.06
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 49.38,
+      "memory_mib": {
+        "stalwart": 146.7,
+        "dmail": 29.22,
+        "total": 175.92
+      },
+      "cpu_percent": {
+        "stalwart": 0.13,
+        "dmail": 1.35
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 56.46,
+      "memory_mib": {
+        "stalwart": 145.5,
+        "dmail": 29.9,
+        "total": 175.4
+      },
+      "cpu_percent": {
+        "stalwart": 0.33,
+        "dmail": 4.82
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 63.52,
+      "memory_mib": {
+        "stalwart": 145.6,
+        "dmail": 29.77,
+        "total": 175.37
+      },
+      "cpu_percent": {
+        "stalwart": 0.26,
+        "dmail": 0.92
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 70.58,
+      "memory_mib": {
+        "stalwart": 144.9,
+        "dmail": 29.97,
+        "total": 174.87
+      },
+      "cpu_percent": {
+        "stalwart": 0.25,
+        "dmail": 0.88
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 76.65,
+      "memory_mib": {
+        "stalwart": 145.9,
+        "dmail": 29.04,
+        "total": 174.94
+      },
+      "cpu_percent": {
+        "stalwart": 0.38,
+        "dmail": 1.25
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 83.84,
+      "memory_mib": {
+        "stalwart": 144.9,
+        "dmail": 29.27,
+        "total": 174.17
+      },
+      "cpu_percent": {
+        "stalwart": 0.17,
+        "dmail": 0.94
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 91.09,
+      "memory_mib": {
+        "stalwart": 136.3,
+        "dmail": 29.38,
+        "total": 165.68
+      },
+      "cpu_percent": {
+        "stalwart": 1.98,
+        "dmail": 1.64
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 98.15,
+      "memory_mib": {
+        "stalwart": 135.9,
+        "dmail": 29.57,
+        "total": 165.47
+      },
+      "cpu_percent": {
+        "stalwart": 0.41,
+        "dmail": 1.19
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 105.19,
+      "memory_mib": {
+        "stalwart": 135.5,
+        "dmail": 29.52,
+        "total": 165.02
+      },
+      "cpu_percent": {
+        "stalwart": 0.23,
+        "dmail": 1.1
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    },
+    {
+      "offset_seconds": 111.25,
+      "memory_mib": {
+        "stalwart": 135.6,
+        "dmail": 29.64,
+        "total": 165.24
+      },
+      "cpu_percent": {
+        "stalwart": 0.27,
+        "dmail": 1.25
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 21
+      }
+    },
+    {
+      "offset_seconds": 118.29,
+      "memory_mib": {
+        "stalwart": 108.4,
+        "dmail": 29.43,
+        "total": 137.83
+      },
+      "cpu_percent": {
+        "stalwart": 0.1,
+        "dmail": 0.78
+      },
+      "pids": {
+        "stalwart": 47,
+        "dmail": 19
+      }
+    }
+  ],
+  "disk": {
+    "volumes": {
+      "dmail_data": {
+        "start_bytes": 1392376,
+        "end_bytes": 3304056,
+        "start_mib": 1.33,
+        "end_mib": 3.15,
+        "delta_mib": 1.82
+      },
+      "stalwart_data": {
+        "start_bytes": 2537423,
+        "end_bytes": 2567803,
+        "start_mib": 2.42,
+        "end_mib": 2.45,
+        "delta_mib": 0.03
+      },
+      "backups": {
+        "start_bytes": 1298146,
+        "end_bytes": 1298146,
+        "start_mib": 1.24,
+        "end_mib": 1.24,
+        "delta_mib": 0.0
+      }
+    },
+    "host_free": {
+      "start_mib": 170524.43,
+      "min_mib": 170456.52,
+      "end_mib": 170456.52,
+      "start_percent": 35.59,
+      "min_percent": 35.58,
+      "end_percent": 35.58,
+      "total_mib": 479118.93,
+      "samples": 5
+    },
+    "samples": [
+      {
+        "offset_seconds": 0.0,
+        "volumes_bytes": {
+          "dmail_data": 1392376,
+          "stalwart_data": 2537423,
+          "backups": 1298146
+        },
+        "host_free_mib": 170524.43,
+        "host_free_percent": 35.59,
+        "host_total_mib": 479118.93
+      },
+      {
+        "offset_seconds": 35.27,
+        "volumes_bytes": {
+          "dmail_data": 1965056,
+          "stalwart_data": 2548332,
+          "backups": 1298146
+        },
+        "host_free_mib": 170523.8,
+        "host_free_percent": 35.59,
+        "host_total_mib": 479118.93
+      },
+      {
+        "offset_seconds": 70.58,
+        "volumes_bytes": {
+          "dmail_data": 2537736,
+          "stalwart_data": 2557981,
+          "backups": 1298146
+        },
+        "host_free_mib": 170523.21,
+        "host_free_percent": 35.59,
+        "host_total_mib": 479118.93
+      },
+      {
+        "offset_seconds": 105.19,
+        "volumes_bytes": {
+          "dmail_data": 3073336,
+          "stalwart_data": 2567665,
+          "backups": 1298146
+        },
+        "host_free_mib": 170523.48,
+        "host_free_percent": 35.59,
+        "host_total_mib": 479118.93
+      },
+      {
+        "offset_seconds": 120.33,
+        "volumes_bytes": {
+          "dmail_data": 3304056,
+          "stalwart_data": 2567803,
+          "backups": 1298146
+        },
+        "host_free_mib": 170456.52,
+        "host_free_percent": 35.58,
+        "host_total_mib": 479118.93
+      }
+    ]
+  },
+  "workload": {
+    "duration_seconds": 120.326,
+    "total": 466,
+    "errors": 0,
+    "requests_per_second": 3.87,
+    "latency_ms": {
+      "p50_ms": 22.67,
+      "p95_ms": 161.78,
+      "p99_ms": 308.58,
+      "max_ms": 684.72
+    },
+    "endpoints": {
+      "account": {
+        "requests": 25,
+        "errors": 0,
+        "mean_ms": 56.96,
+        "p95_ms": 199.21,
+        "max_ms": 518.74
+      },
+      "folders": {
+        "requests": 53,
+        "errors": 0,
+        "mean_ms": 32.04,
+        "p95_ms": 150.89,
+        "max_ms": 367.83
+      },
+      "healthz": {
+        "requests": 26,
+        "errors": 0,
+        "mean_ms": 2.51,
+        "p95_ms": 3.89,
+        "max_ms": 4.11
+      },
+      "message_detail": {
+        "requests": 84,
+        "errors": 0,
+        "mean_ms": 39.25,
+        "p95_ms": 168.06,
+        "max_ms": 195.09
+      },
+      "messages_grouped": {
+        "requests": 112,
+        "errors": 0,
+        "mean_ms": 26.59,
+        "p95_ms": 76.1,
+        "max_ms": 511.1
+      },
+      "messages_search": {
+        "requests": 28,
+        "errors": 0,
+        "mean_ms": 39.59,
+        "p95_ms": 162.71,
+        "max_ms": 308.58
+      },
+      "messages_ungrouped": {
+        "requests": 56,
+        "errors": 0,
+        "mean_ms": 43.02,
+        "p95_ms": 152.92,
+        "max_ms": 684.72
+      },
+      "preferences": {
+        "requests": 27,
+        "errors": 0,
+        "mean_ms": 50.63,
+        "p95_ms": 241.62,
+        "max_ms": 281.85
+      },
+      "thread_detail": {
+        "requests": 55,
+        "errors": 0,
+        "mean_ms": 43.33,
+        "p95_ms": 180.09,
+        "max_ms": 207.58
+      }
+    },
+    "error_samples": [],
+    "mode": "webmail-pilot"
+  },
+  "health": {
+    "total": 18,
+    "errors": 0,
+    "error_samples": []
+  },
+  "pilot": {
+    "seeded_messages": 3,
+    "seed_failures": 0,
+    "probes_total": 4,
+    "probes_succeeded": 4,
+    "probes_failed": 0,
+    "error_samples": []
+  },
+  "containers": {
+    "stable": true,
+    "services": {
+      "stalwart": {
+        "start": {
+          "id": "eda4d9431741",
+          "running": true,
+          "status": "running",
+          "restart_count": 0,
+          "oom_killed": false,
+          "health": "healthy"
+        },
+        "end": {
+          "id": "eda4d9431741",
+          "running": true,
+          "status": "running",
+          "restart_count": 0,
+          "oom_killed": false,
+          "health": "healthy"
+        },
+        "reasons": []
+      },
+      "dmail": {
+        "start": {
+          "id": "4240f9b157b3",
+          "running": true,
+          "status": "running",
+          "restart_count": 0,
+          "oom_killed": false,
+          "health": "healthy"
+        },
+        "end": {
+          "id": "4240f9b157b3",
+          "running": true,
+          "status": "running",
+          "restart_count": 0,
+          "oom_killed": false,
+          "health": "healthy"
+        },
+        "reasons": []
+      }
+    }
+  },
+  "notes": [
+    "Local validation only: a real 24-72 hour VPS soak, real limited-team pilot, and MX cutover remain real-server U6 steps requiring access/permission.",
+    "Resource figures are Docker working-set/CPU/PID/volume measurements on the local host; Stalwart active file cache can affect working-set memory. No hard RAM ceiling is enforced; soft load budgets from docs/benchmarks/budgets.json and growth thresholds are reported.",
+    "No external network traffic, public DNS/PTR verification, TLS certificate trust validation, or destructive disk-full testing is performed by this script."
+  ],
+  "checks": [
+    {
+      "name": "admin_setup",
+      "ok": true,
+      "detail": "fresh setup, TOTP, and recovery codes created"
+    },
+    {
+      "name": "stalwart_ready",
+      "ok": true,
+      "detail": "Stalwart management API reachable through Dmail"
+    },
+    {
+      "name": "pilot_domain",
+      "ok": true,
+      "detail": "test domain created for the local pilot"
+    },
+    {
+      "name": "pilot_mailboxes",
+      "ok": true,
+      "detail": "3 pilot mailboxes created for concurrent team simulation"
+    },
+    {
+      "name": "pilot_sessions",
+      "ok": true,
+      "detail": "3 concurrent webmail password sessions established"
+    },
+    {
+      "name": "pilot_seed_delivery",
+      "ok": true,
+      "detail": "3 initial local pilot messages delivered and verified between team mailboxes"
+    },
+    {
+      "name": "soak_duration",
+      "ok": true,
+      "detail": "soak ran 120.3s of requested 120.0s"
+    },
+    {
+      "name": "soak_samples",
+      "ok": true,
+      "detail": "collected 18 container resource sample(s)"
+    },
+    {
+      "name": "workload_requests",
+      "ok": true,
+      "detail": "466 concurrent webmail/pilot requests with 0 error(s)"
+    },
+    {
+      "name": "health_probes",
+      "ok": true,
+      "detail": "18 health/admin probes with 0 error(s)"
+    },
+    {
+      "name": "pilot_mail_probes",
+      "ok": true,
+      "detail": "4 periodic pilot mail send/delivery probe(s), 0 failed"
+    },
+    {
+      "name": "container_stability",
+      "ok": true,
+      "detail": "both containers kept the same IDs, stayed running, had no restarts/OOM, and stayed healthy"
+    },
+    {
+      "name": "ram_budgets",
+      "ok": true,
+      "detail": "all 6 soak memory mean/peak values within soft load budgets"
+    },
+    {
+      "name": "memory_growth",
+      "ok": true,
+      "detail": "total memory first/last quarter delta -25.78 MiB (-14.00%)"
+    },
+    {
+      "name": "disk_free",
+      "ok": true,
+      "detail": "host filesystem minimum free space 35.58% (threshold 5.00%)"
+    }
+  ],
+  "passed": true
+}

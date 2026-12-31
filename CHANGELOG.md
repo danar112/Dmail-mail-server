@@ -18,6 +18,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.35] - 2026-12-31
+
+### Added
+
+- Complete **U6 local soak and limited-team pilot simulation**:
+  - Add `scripts/u6_validation.py` (stdlib-only, reusing U2/U3/U4/U5 and benchmark helpers) for a fresh local Compose stack: creates a test domain and configurable pilot mailboxes (default 3), establishes concurrent webmail sessions, seeds and verifies local mail delivery, runs paced concurrent webmail workers (default 4) plus periodic real pilot send/delivery probes, and samples container memory/CPU/PIDs via `docker stats`, named-volume disk usage, and host free space. It verifies health/admin probes, unchanged container IDs, zero restarts/OOM, healthy containers, soft load RAM budgets, first/last-quarter memory growth, and disk-free thresholds. It writes JSON + Markdown reports, supports `--duration 120s|24h`, intervals/workers/mailboxes/thresholds, `--output`, and `--json`; reports contain no credentials, cookies, or mailbox content.
+  - Add `scripts/u6_validation_test.py` (8 tests) covering duration units, percentage/Docker stats parsing, recursive directory sizing with symlink exclusion, quarter-growth analysis, container stability detection, soak pass/fail check evaluation, Markdown rendering without secrets, and missing-env CLI handling. Python suite is now 105 tests; Rust suite remains 167 tests.
+  - Add `docs/validation/u6-local.md` and generated `docs/validation/u6-local-soak.{md,json}`: local 120.3 s soak against Dmail `0.4.0-alpha.35` + Stalwart `1.3.2` passed **15/15** checks (3 pilot mailboxes, 4 webmail workers, 466 requests / 0 errors, 18 resource samples, 4/4 periodic pilot mail probes, 18 health/admin probes / 0 errors, stable healthy containers, RAM mean/peak 176.31/196.41 MiB total within soft load budgets, total memory growth -14.00%, host free space minimum 35.58%). Document the U6 local command in `docs/INSTALL.md` and `README.md`, with explicit notes that a real 24–72 hour VPS soak, real team pilot, and MX cutover remain real-server steps. CPU/source-build limits remain unchanged.
+- Publish the `0.4.0-alpha.35` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.35-local-rootless.{md,json}`): idle **120.69 MiB** mean total (Stalwart 115.04 + Dmail 5.65), load **116.34 MiB** mean total (Stalwart 108.59 + Dmail 7.75), peak **123.82 MiB**, 120 requests / 0 errors; all budgets, load, and baseline checks passed, and the report became the new baseline. Verification passed the 105-test Python suite, 167-test Rust suite, web check/build, secret scan working-tree + history, npm audit, actionlint, and ShellCheck.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.35`.
+
 ## [0.4.0-alpha.34] - 2026-12-31
 
 ### Added

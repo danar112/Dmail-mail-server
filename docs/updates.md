@@ -1,7 +1,7 @@
 # Dmail Update Center and verified updates
 
 > [!NOTE]
-> `0.4.0-alpha.34` includes the host-side **`dmail-updater`** service
+> `0.4.0-alpha.35` includes the host-side **`dmail-updater`** service
 > (`scripts/dmail-updater.py`, installer `scripts/install-updater.sh`, example
 > unit `deploy/dmail-updater.service`) alongside the Update Center: signed
 > release verification, pre-update SQLite/config backup, pinned image pull,
@@ -25,7 +25,7 @@ Before announcing or installing a candidate stable release, run the read-only ve
 It fetches the official GitHub release and its `release.json`, checksum, and Ed25519 signature, rejects drafts/pre-releases by default, verifies SHA-256 and the pinned production signature, validates the manifest schema/version/tag/compatibility (`auto_update_safe`, `migration_reversible`, supported Stalwart version, minimum updater version, official Dmail/Stalwart images), checks that the GHCR tag resolves to the manifest image digest, and confirms `linux/amd64` + `linux/arm64` platforms are present. It never pulls the image, modifies `.env`, or starts/restarts any container. Add `--json` for machine-readable output. To validate a manual-only pre-release artifact, use:
 
 ```bash
-./scripts/verify_release.py --tag v0.4.0-alpha.34 --allow-prerelease
+./scripts/verify_release.py --tag v0.4.0-alpha.35 --allow-prerelease
 ```
 
 Override `--github-api-base`/`--registry-url`/`--public-key-hex` only for local test fixtures. The verifier shares manifest validation with `dmail-updater`; a stable dry-run passing means the release is auto-update eligible, while the actual host update still requires the signed updater service and opt-in policy.
@@ -155,7 +155,7 @@ Example `release.json`:
   "commit": "0123456789abcdef0123456789abcdef01234567",
   "image": "ghcr.io/danar112/dmail-mail-server",
   "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "min_updater_version": "0.4.0-alpha.34",
+  "min_updater_version": "0.4.0-alpha.35",
   "compose_schema": 1,
   "stalwart": {
     "version": "1.3.2",
@@ -247,7 +247,7 @@ The host updater listens on a narrow Unix socket (default
      "ok": true,
      "service": "dmail-updater",
      "protocol": 1,
-     "version": "0.4.0-alpha.34",
+     "version": "0.4.0-alpha.35",
      "busy": false,
      "active_run": null
    }
