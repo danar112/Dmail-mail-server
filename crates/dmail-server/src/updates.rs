@@ -2742,7 +2742,7 @@ mod tests {
     fn validates_manifest_shape_and_compatibility() {
         let manifest = sample_manifest("0.4.0");
         assert!(validate_manifest_shape(&manifest).is_ok());
-        let mut pre = sample_manifest("0.4.0-alpha.33");
+        let mut pre = sample_manifest("0.4.0-alpha.34");
         assert!(validate_manifest_shape(&pre).is_ok());
         pre.commit = "a".repeat(64);
         assert!(validate_manifest_shape(&pre).is_ok());

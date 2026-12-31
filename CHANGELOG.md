@@ -18,6 +18,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.34] - 2026-12-31
+
+### Added
+
+- Complete **U5 local backup, restore, update, and certificate validation**:
+  - Add `scripts/u5_validation.py` (stdlib-only, reusing U2/U4 helpers) for a fresh local stack with `--project` (destructive only to the disposable test stack): verifies default local backup settings and schedule configuration, runs three manual backup cycles with retention=2 and confirms oldest artifact pruning, checks backup audit entries, runs `dmail backup verify --json` for SQLite and Stalwart artifacts, restores SQLite into a clean `/tmp` path and verifies the admin account, launches the real host-side `dmail-updater.py` service to verify Unix socket status, Update Center detection, in-container `dmail update status --json`, and unavailable fallback after stop, tests `deploy-stalwart-cert.sh` create/default/reload with `--if-changed` 0600 state and the Certbot deploy hook renewal against live IMAPS TLS fingerprints, and performs a clean full restore from the latest backup into fresh Stalwart/Dmail data volumes with recovery-code admin login and domain/mailbox verification.
+  - Add `scripts/u5_validation_test.py` (4 tests) covering Docker mount extraction, certificate DER/SHA-256 fingerprinting, updater JSON response parsing, and missing-env CLI handling. Python suite is now 97 tests; Rust suite remains 167 tests.
+  - Add `docs/validation/u5-local.md` with the U5 local run (20/20 checks on Dmail `0.4.0-alpha.34` + Stalwart `1.3.2`) and notes about non-destructive/S3/encrypted/update-rollback coverage. Document the local U5 command in `docs/INSTALL.md` and `README.md`. CPU/source-build limits remain unchanged.
+- Live validation: on the built `0.4.0-alpha.34` image, `scripts/u5_validation.py` passed **20/20** checks (admin setup + Stalwart readiness, backup defaults/schedule config, three manual backups + retention pruning/audit, CLI verify, clean SQLite restore, real updater socket/Update Center/CLI status + unavailable fallback, certificate deploy/if-changed/Certbot renewal hook against live IMAPS TLS, and clean full restore into fresh Stalwart/Dmail volumes with recovery-code login and marker domain/mailbox).
+- Publish the `0.4.0-alpha.34` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.34-local-rootless.{md,json}`): idle **119.68 MiB** mean total (Stalwart 113.94 + Dmail 5.74), load **129.24 MiB** mean total (Stalwart 120.89 + Dmail 8.35), peak 131.50 MiB, 120 requests / 0 errors; fresh/restarted runs stayed within the documented Stalwart active-cache envelope without server runtime changes, all budgets/load checks passed, and the report became the new baseline after review. Verification passed the 97-test Python suite, 167-test Rust suite, web check/build, secret scan working-tree + history, npm audit, actionlint, and ShellCheck. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.34`.
+
 ## [0.4.0-alpha.33] - 2026-12-31
 
 ### Added
