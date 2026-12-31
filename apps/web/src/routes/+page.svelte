@@ -329,7 +329,7 @@
 						DNS verification and DKIM key rotation, mailboxes, aliases, outbound relay, queue/logs, a
 						searchable/exportable audit log with configurable retention, and Dmail Doctor; mailbox users can sign in at
 						<code class="font-mono text-xs">/account</code> to manage security, preferences,
-						filters, and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
+						filters (including label actions), and vacation replies, and open the <code class="font-mono text-xs">/mail</code>
 						webmail MVP with rich-text compose, autosaved drafts, attachments, archive,
 						spam/not-spam feedback, bulk actions, custom labels, live refresh, optional
 						browser notifications, conversation-thread panels, conversation grouping in

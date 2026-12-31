@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.19] - 2026-12-31
+
+### Added
+
+- Add **Add label** action to per-mailbox Sieve filters (USR-05):
+  - Migration `20261231000002_mail_filter_labels.sql` rebuilds `mailbox_filters` with `action` allowed to be `label` and adds `target_label_id` plus an `(account_id, target_label_id)` index while preserving existing rows.
+  - Create/update filter APIs accept `target_label_id` for `action=label`, validate that the label exists and belongs to the mailbox (`400` for missing/unknown labels), clear target labels for non-label actions, and return `target_label_id` in filter items. Label keywords are loaded through a mailbox-scoped join and never serialized in API responses.
+  - Sieve compiler emits `addflag "<dmail-label-keyword>";` for label filters (plus `stop;` only when a valid action applies), so incoming mail receives the same Stalwart keyword used by webmail label filtering.
+  - Deleting a label referenced by any mailbox filter returns `409 label_in_use` and asks the user to update/delete those filters first, preventing stale filter references.
+  - `/account` filter form adds an **Add label** action with label selector (created labels only; prompts to create one below if none), validation, human-readable filter summary, and submit enablement rules; `mail.ts` types accept `label`/`target_label_id`.
+- Extend filter unit tests for label action validation and Sieve output with escaped keyword, and integration coverage for missing/unknown label target rejection, creating a label filter, Sieve keyword output, label-in-use deletion protection, filter deletion, and subsequent label deletion. Rust suite remains 150 tests (88 unit, 50 auth integration, 7 HTTP/SPA, 5 setup); Python suite remains 45 tests.
+- Publish the `0.4.0-alpha.19` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.19-local-rootless.md` + `.json`): idle **130.35 MiB** mean total (Stalwart 122.11 + Dmail 8.24), load **127.18 MiB** mean total (Stalwart 117.74 + Dmail 9.44), peak 130.72 MiB, 110 requests / 0 errors; all budgets and baseline checks passed and baseline updated. Note Stalwart active-cache variance required a post-restart settling window before measurement.
+- Update `README.md`, `docs/INSTALL.md`, and landing page for label filter actions and label deletion constraints.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.19`.
+
 ## [0.4.0-alpha.18] - 2026-12-31
 
 ### Added

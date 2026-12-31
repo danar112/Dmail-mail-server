@@ -102,6 +102,7 @@
 	let filterValue = $state('');
 	let filterAction = $state<MailFilterAction>('move');
 	let filterTarget = $state('');
+	let filterLabelId = $state('');
 	let creatingFilter = $state(false);
 	let filterBusyId = $state<number | null>(null);
 	let pendingDeleteFilterId = $state<number | null>(null);
@@ -288,6 +289,10 @@
 			filterFormError = 'Choose a destination folder.';
 			return;
 		}
+		if (filterAction === 'label' && !filterLabelId) {
+			filterFormError = 'Choose a label.';
+			return;
+		}
 		creatingFilter = true;
 		try {
 			const condition = filterValue.trim();
@@ -298,7 +303,8 @@
 				to_contains: filterField === 'to' ? condition : undefined,
 				subject_contains: filterField === 'subject' ? condition : undefined,
 				body_contains: filterField === 'body' ? condition : undefined,
-				target_mailbox: filterAction === 'move' ? filterTarget : undefined
+				target_mailbox: filterAction === 'move' ? filterTarget : undefined,
+				target_label_id: filterAction === 'label' ? Number(filterLabelId) : undefined
 			});
 			filters = [...filters, created];
 			filterName = '';
@@ -383,14 +389,20 @@
 		if (filter.subject_contains) conditions.push(`Subject contains “${filter.subject_contains}”`);
 		if (filter.body_contains) conditions.push(`Body contains “${filter.body_contains}”`);
 		const condition = conditions.join(' and ') || 'No condition';
+		const labelName =
+			filter.target_label_id === null
+				? null
+				: labels.find((label) => label.id === filter.target_label_id)?.name;
 		const action =
 			filter.action === 'move'
 				? `move to “${filter.target_mailbox ?? 'folder'}”`
-				: filter.action === 'mark_read'
-					? 'mark as read'
-					: filter.action === 'star'
-						? 'star'
-						: 'delete';
+				: filter.action === 'label'
+					? `add label “${labelName ?? `#${filter.target_label_id ?? '?'}`}”`
+					: filter.action === 'mark_read'
+						? 'mark as read'
+						: filter.action === 'star'
+							? 'star'
+							: 'delete';
 		return `${condition} → ${action}`;
 	}
 
@@ -956,6 +968,7 @@
 										<option value="mark_read">Mark as read</option>
 										<option value="star">Star</option>
 										<option value="delete">Delete</option>
+										<option value="label">Add label</option>
 									</select>
 								</div>
 								{#if filterAction === 'move'}
@@ -968,8 +981,28 @@
 										</select>
 									</div>
 								{/if}
+								{#if filterAction === 'label'}
+									<div class="sm:col-span-2">
+										<label for="filter-label" class={labelClass}>Label to add</label>
+										<select id="filter-label" bind:value={filterLabelId} class={inputClass} disabled={creatingFilter || labels.length === 0}>
+											<option value="">Choose a label</option>
+											{#each labels as label (label.id)}
+												<option value={String(label.id)}>{label.name}</option>
+											{/each}
+										</select>
+										{#if labels.length === 0}
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+												Create a label in Mail labels below before adding a label filter.
+											</p>
+										{/if}
+									</div>
+								{/if}
 							</div>
-							<button type="submit" class="{primaryButtonClass} mt-3 px-4 py-2 text-xs" disabled={creatingFilter || folders.length === 0}>
+							<button
+								type="submit"
+								class="{primaryButtonClass} mt-3 px-4 py-2 text-xs"
+								disabled={creatingFilter || (filterAction === 'move' && folders.length === 0) || (filterAction === 'label' && labels.length === 0)}
+							>
 								{creatingFilter ? 'Adding…' : 'Add filter'}
 							</button>
 						</form>

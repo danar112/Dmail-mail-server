@@ -149,6 +149,19 @@ pub(crate) async fn delete_label(
         return Err(label_not_found());
     };
     let label = label_from_row(&row)?;
+    let filters_using_label: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mailbox_filters WHERE account_id = ? AND target_label_id = ?",
+    )
+    .bind(&mailbox.account_id)
+    .bind(label_id)
+    .fetch_one(&state.db)
+    .await?;
+    if filters_using_label > 0 {
+        return Err(ApiError::conflict(
+            "label_in_use",
+            "This label is used by one or more mail filters. Update or delete those filters first.",
+        ));
+    }
     let deleted = sqlx::query("DELETE FROM mailbox_labels WHERE id = ? AND account_id = ?")
         .bind(label_id)
         .bind(&mailbox.account_id)

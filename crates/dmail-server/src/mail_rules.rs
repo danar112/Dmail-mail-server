@@ -37,6 +37,9 @@ pub(crate) struct FilterItem {
     body_contains: Option<String>,
     action: String,
     target_mailbox: Option<String>,
+    target_label_id: Option<i64>,
+    #[serde(skip_serializing)]
+    target_label_keyword: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +58,7 @@ pub(crate) struct CreateFilterRequest {
     body_contains: Option<String>,
     action: String,
     target_mailbox: Option<String>,
+    target_label_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +71,7 @@ pub(crate) struct UpdateFilterRequest {
     body_contains: Option<String>,
     action: Option<String>,
     target_mailbox: Option<String>,
+    target_label_id: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,11 +124,19 @@ pub(crate) async fn create_filter(
     }
 
     let action = normalize_action(&payload.action)?;
+    let action_name = action.as_deref().unwrap_or(&payload.action);
     let target_mailbox = normalize_target(
-        action.as_deref().unwrap_or(&payload.action),
+        action_name,
         payload.target_mailbox.as_deref(),
         &folder_names,
     )?;
+    let target_label_id = resolve_label_target(
+        &state.db,
+        &mailbox.account_id,
+        action_name,
+        payload.target_label_id,
+    )
+    .await?;
     let from = normalize_condition(payload.from_contains.as_deref())?;
     let to = normalize_condition(payload.to_contains.as_deref())?;
     let subject = normalize_condition(payload.subject_contains.as_deref())?;
@@ -140,8 +153,8 @@ pub(crate) async fn create_filter(
     let mut transaction = state.db.begin().await?;
     let result = sqlx::query(
         "INSERT INTO mailbox_filters
-         (account_id, name, enabled, from_contains, to_contains, subject_contains, body_contains, action, target_mailbox)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (account_id, name, enabled, from_contains, to_contains, subject_contains, body_contains, action, target_mailbox, target_label_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&mailbox.account_id)
     .bind(&name)
@@ -152,6 +165,7 @@ pub(crate) async fn create_filter(
     .bind(&body)
     .bind(action.as_deref().unwrap_or(&payload.action))
     .bind(&target_mailbox)
+    .bind(target_label_id)
     .execute(&mut *transaction)
     .await?;
     let filter_id = result.last_insert_rowid();
@@ -190,6 +204,7 @@ pub(crate) async fn update_filter(
         && payload.body_contains.is_none()
         && payload.action.is_none()
         && payload.target_mailbox.is_none()
+        && payload.target_label_id.is_none()
     {
         return Err(ApiError::bad_request(
             "Choose at least one filter setting to update.",
@@ -228,7 +243,7 @@ pub(crate) async fn update_filter(
     }
     let action = match payload.action {
         Some(action) => normalize_action(&action)?.ok_or_else(|| {
-            ApiError::bad_request("Filter action must be move, mark_read, star, or delete.")
+            ApiError::bad_request("Filter action must be move, mark_read, star, delete, or label.")
         })?,
         None => current.action,
     };
@@ -246,6 +261,12 @@ pub(crate) async fn update_filter(
             }
         }
     };
+    let target_label_id = if action == "label" {
+        let label_id = payload.target_label_id.or(current.target_label_id);
+        resolve_label_target(&state.db, &mailbox.account_id, "label", label_id).await?
+    } else {
+        None
+    };
 
     let vacation = load_vacation(&state.db, &mailbox.account_id).await?;
     let mut transaction = state.db.begin().await?;
@@ -253,6 +274,7 @@ pub(crate) async fn update_filter(
         "UPDATE mailbox_filters
          SET name = ?, enabled = ?, from_contains = ?, to_contains = ?,
              subject_contains = ?, body_contains = ?, action = ?, target_mailbox = ?,
+             target_label_id = ?,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = ? AND account_id = ?",
     )
@@ -264,6 +286,7 @@ pub(crate) async fn update_filter(
     .bind(&body)
     .bind(&action)
     .bind(&target_mailbox)
+    .bind(target_label_id)
     .bind(filter_id)
     .bind(&mailbox.account_id)
     .execute(&mut *transaction)
@@ -414,9 +437,13 @@ pub(crate) async fn update_vacation(
 
 async fn load_filters(db: &SqlitePool, account_id: &str) -> Result<Vec<FilterItem>, ApiError> {
     let rows = sqlx::query(
-        "SELECT id, name, enabled, from_contains, to_contains, subject_contains,
-                body_contains, action, target_mailbox
-         FROM mailbox_filters WHERE account_id = ? ORDER BY id ASC",
+        "SELECT f.id, f.name, f.enabled, f.from_contains, f.to_contains,
+                f.subject_contains, f.body_contains, f.action, f.target_mailbox,
+                f.target_label_id, l.keyword AS target_label_keyword
+         FROM mailbox_filters f
+         LEFT JOIN mailbox_labels l
+           ON l.id = f.target_label_id AND l.account_id = f.account_id
+         WHERE f.account_id = ? ORDER BY f.id ASC",
     )
     .bind(account_id)
     .fetch_all(db)
@@ -434,9 +461,13 @@ async fn load_filter(
     filter_id: i64,
 ) -> Result<Option<FilterItem>, ApiError> {
     let row = sqlx::query(
-        "SELECT id, name, enabled, from_contains, to_contains, subject_contains,
-                body_contains, action, target_mailbox
-         FROM mailbox_filters WHERE id = ? AND account_id = ?",
+        "SELECT f.id, f.name, f.enabled, f.from_contains, f.to_contains,
+                f.subject_contains, f.body_contains, f.action, f.target_mailbox,
+                f.target_label_id, l.keyword AS target_label_keyword
+         FROM mailbox_filters f
+         LEFT JOIN mailbox_labels l
+           ON l.id = f.target_label_id AND l.account_id = f.account_id
+         WHERE f.id = ? AND f.account_id = ?",
     )
     .bind(filter_id)
     .bind(account_id)
@@ -450,9 +481,13 @@ async fn load_filters_tx(
     account_id: &str,
 ) -> Result<Vec<FilterItem>, ApiError> {
     let rows = sqlx::query(
-        "SELECT id, name, enabled, from_contains, to_contains, subject_contains,
-                body_contains, action, target_mailbox
-         FROM mailbox_filters WHERE account_id = ? ORDER BY id ASC",
+        "SELECT f.id, f.name, f.enabled, f.from_contains, f.to_contains,
+                f.subject_contains, f.body_contains, f.action, f.target_mailbox,
+                f.target_label_id, l.keyword AS target_label_keyword
+         FROM mailbox_filters f
+         LEFT JOIN mailbox_labels l
+           ON l.id = f.target_label_id AND l.account_id = f.account_id
+         WHERE f.account_id = ? ORDER BY f.id ASC",
     )
     .bind(account_id)
     .fetch_all(&mut **transaction)
@@ -475,6 +510,8 @@ fn filter_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<FilterItem, sqlx::Er
         body_contains: row.try_get("body_contains")?,
         action: row.try_get("action")?,
         target_mailbox: row.try_get("target_mailbox")?,
+        target_label_id: row.try_get("target_label_id")?,
+        target_label_keyword: row.try_get("target_label_keyword")?,
     })
 }
 
@@ -651,6 +688,7 @@ fn build_sieve_script(rules: &[FilterItem], vacation: &VacationSettings) -> Stri
             format!("allof ({})", tests.join(", "))
         };
         script.push_str(&format!("if {condition} {{\n"));
+        let mut applied = true;
         match rule.action.as_str() {
             "move" => {
                 let target = rule.target_mailbox.as_deref().unwrap_or("INBOX");
@@ -659,9 +697,21 @@ fn build_sieve_script(rules: &[FilterItem], vacation: &VacationSettings) -> Stri
             "mark_read" => script.push_str("    addflag \"\\\\Seen\";\n"),
             "star" => script.push_str("    addflag \"\\\\Flagged\";\n"),
             "delete" => script.push_str("    discard;\n"),
-            _ => {}
+            "label" => {
+                if let Some(keyword) = rule.target_label_keyword.as_deref() {
+                    script.push_str(&format!("    addflag \"{}\";\n", sieve_escape(keyword)));
+                } else {
+                    applied = false;
+                }
+            }
+            _ => {
+                applied = false;
+            }
         }
-        script.push_str("    stop;\n}\n\n");
+        if applied {
+            script.push_str("    stop;\n");
+        }
+        script.push_str("}\n\n");
     }
     script
 }
@@ -672,11 +722,34 @@ fn sieve_escape(value: &str) -> String {
 
 fn normalize_action(raw: &str) -> Result<Option<String>, ApiError> {
     match raw.trim() {
-        "move" | "mark_read" | "star" | "delete" => Ok(Some(raw.trim().to_owned())),
+        "move" | "mark_read" | "star" | "delete" | "label" => Ok(Some(raw.trim().to_owned())),
         _ => Err(ApiError::bad_request(
-            "Filter action must be move, mark_read, star, or delete.",
+            "Filter action must be move, mark_read, star, delete, or label.",
         )),
     }
+}
+
+async fn resolve_label_target(
+    db: &SqlitePool,
+    account_id: &str,
+    action: &str,
+    raw_label_id: Option<i64>,
+) -> Result<Option<i64>, ApiError> {
+    if action != "label" {
+        return Ok(None);
+    }
+    let label_id = raw_label_id
+        .ok_or_else(|| ApiError::bad_request("Choose a label for the label action."))?;
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM mailbox_labels WHERE id = ? AND account_id = ?")
+            .bind(label_id)
+            .bind(account_id)
+            .fetch_optional(db)
+            .await?;
+    if exists.is_none() {
+        return Err(ApiError::bad_request("Label not found in this mailbox."));
+    }
+    Ok(Some(label_id))
 }
 
 fn normalize_target(
@@ -881,6 +954,8 @@ mod tests {
             body_contains: None,
             action: "move".to_owned(),
             target_mailbox: Some("Junk Mail".to_owned()),
+            target_label_id: None,
+            target_label_keyword: None,
         };
         overrides(&mut rule);
         rule
@@ -912,6 +987,16 @@ mod tests {
                     item.enabled = false;
                     item.action = "delete".to_owned();
                 }),
+                rule(|item| {
+                    item.id = 4;
+                    item.name = "Label".to_owned();
+                    item.from_contains = None;
+                    item.subject_contains = Some("Invoice".to_owned());
+                    item.action = "label".to_owned();
+                    item.target_mailbox = None;
+                    item.target_label_id = Some(7);
+                    item.target_label_keyword = Some("dmail-label-0123456789abcdef".to_owned());
+                }),
             ],
             &no_vacation,
         );
@@ -920,6 +1005,7 @@ mod tests {
         assert!(script.contains("fileinto \"Junk Mail\";"));
         assert!(script.contains("body :contains \"keyword\""));
         assert!(script.contains("addflag \"\\\\Seen\";"));
+        assert!(script.contains("addflag \"dmail-label-0123456789abcdef\";"));
         assert!(!script.contains("discard;"));
         assert!(script.contains("stop;"));
 
@@ -945,6 +1031,7 @@ mod tests {
     #[test]
     fn validates_actions_targets_conditions_and_names() {
         assert_eq!(normalize_action("move").unwrap().as_deref(), Some("move"));
+        assert_eq!(normalize_action("label").unwrap().as_deref(), Some("label"));
         assert!(normalize_action("forward").is_err());
         assert!(normalize_target("move", None, &["Inbox".to_owned()]).is_err());
         assert!(normalize_target("move", Some("Missing"), &["Inbox".to_owned()]).is_err());

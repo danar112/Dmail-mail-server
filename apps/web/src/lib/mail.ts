@@ -82,7 +82,7 @@ export type UpdateMailPreferencesInput = {
 	group_threads?: boolean;
 };
 
-export type MailFilterAction = 'move' | 'mark_read' | 'star' | 'delete';
+export type MailFilterAction = 'move' | 'mark_read' | 'star' | 'delete' | 'label';
 
 export type MailFilter = {
 	id: number;
@@ -94,6 +94,7 @@ export type MailFilter = {
 	body_contains: string | null;
 	action: MailFilterAction;
 	target_mailbox: string | null;
+	target_label_id: number | null;
 };
 
 export type MailFilterListResponse = {
@@ -110,6 +111,7 @@ export type CreateMailFilterInput = {
 	body_contains?: string;
 	action: MailFilterAction;
 	target_mailbox?: string;
+	target_label_id?: number;
 };
 
 export type UpdateMailFilterInput = {
@@ -121,6 +123,7 @@ export type UpdateMailFilterInput = {
 	body_contains?: string;
 	action?: MailFilterAction;
 	target_mailbox?: string;
+	target_label_id?: number;
 };
 
 export type MailVacationSettings = {

@@ -8578,6 +8578,98 @@ async fn mailbox_filters_and_vacation_manage_sieve_script_and_vacation_response(
         assert!(content.contains("fileinto \"Archive\";"));
     }
 
+    let label = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/labels",
+            Some(json!({ "name": "Filtered" })),
+        )
+        .await;
+    assert_eq!(label.status, StatusCode::CREATED, "{:?}", label.json);
+    let label_id = label.json["id"].as_i64().unwrap();
+    let label_keyword = label.json["keyword"].as_str().unwrap().to_owned();
+    assert!(label_keyword.starts_with("dmail-label-"));
+
+    let missing_label_target = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({ "from_contains": "alerts@example.com", "action": "label" })),
+        )
+        .await;
+    assert_eq!(missing_label_target.status, StatusCode::BAD_REQUEST);
+    let unknown_label = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({
+                "from_contains": "alerts@example.com",
+                "action": "label",
+                "target_label_id": 9999
+            })),
+        )
+        .await;
+    assert_eq!(unknown_label.status, StatusCode::BAD_REQUEST);
+    let label_filter = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/filters",
+            Some(json!({
+                "name": "Alert labels",
+                "from_contains": "alerts@example.com",
+                "action": "label",
+                "target_label_id": label_id
+            })),
+        )
+        .await;
+    assert_eq!(
+        label_filter.status,
+        StatusCode::CREATED,
+        "{:?}",
+        label_filter.json
+    );
+    assert_eq!(label_filter.json["action"], "label");
+    assert_eq!(label_filter.json["target_label_id"], label_id);
+    assert!(label_filter.json.get("target_label_keyword").is_none());
+    let label_filter_id = label_filter.json["id"].as_i64().unwrap();
+    {
+        let scripts = fake.sieve_scripts.lock().expect("fake sieve scripts lock");
+        let blob_id = scripts[0]["blobId"].as_str().unwrap().to_owned();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let content = blobs
+            .iter()
+            .find(|(id, _)| id == &blob_id)
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(content.contains(&format!("addflag \"{label_keyword}\";")));
+        assert!(content.contains("header :contains \"From\" \"alerts@example.com\""));
+    }
+    let label_in_use = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/labels/{label_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(label_in_use.status, StatusCode::CONFLICT);
+    assert_eq!(label_in_use.json["code"], "label_in_use");
+    let deleted_label_filter = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/filters/{label_filter_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted_label_filter.status, StatusCode::NO_CONTENT);
+    let deleted_label = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/labels/{label_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted_label.status, StatusCode::NO_CONTENT);
+
     let disabled = app
         .send_mail_csrf(
             Method::PATCH,
@@ -10314,7 +10406,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.18");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.19");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -10790,7 +10882,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.18");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.19");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -11343,7 +11435,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.18");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.19");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");
