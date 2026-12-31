@@ -13,6 +13,7 @@ use dmail_server::{
     restore_sqlite_snapshot_with_key, snapshot_sqlite_database,
     stalwart::StalwartClient,
     updates::{UpdateCheckOutcome, cli_apply, cli_check, cli_status, render_status_text},
+    verify_backup_path,
 };
 
 const USAGE: &str = "\
@@ -25,6 +26,7 @@ Usage:
   dmail admin disable-2fa --email EMAIL
   dmail admin unlock --email EMAIL
   dmail backup restore-sqlite --from PATH [--database PATH] [--force] [--key-file PATH]
+  dmail backup verify --from PATH [--key-file PATH] [--json]
   dmail backup decrypt-stalwart --from DIR --output DIR [--key-file PATH]
   dmail backup snapshot-sqlite --output PATH [--database PATH]
   dmail update status [--json]
@@ -49,6 +51,9 @@ Commands:
                              target database. Refuses to overwrite an existing database
                              unless --force is supplied. --database defaults to
                              DMAIL_DATABASE_PATH, or data/dmail.db.
+            verify           Validate a Dmail SQLite snapshot file or Stalwart backup
+                             directory (including encrypted DMENC1 artifacts) without
+                             touching live data. --json prints a machine-readable result.
             decrypt-stalwart Decrypt a Stalwart backup directory whose files were encrypted
                              by Dmail into an empty --output directory.
             snapshot-sqlite  Create a consistent VACUUM INTO snapshot of the Dmail
@@ -347,7 +352,7 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
     }
     if !matches!(
         subcommand,
-        "restore-sqlite" | "snapshot-sqlite" | "decrypt-stalwart"
+        "restore-sqlite" | "snapshot-sqlite" | "decrypt-stalwart" | "verify"
     ) {
         eprintln!("Unknown backup subcommand `{subcommand}`.\n\n{USAGE}");
         return ExitCode::from(2);
@@ -358,10 +363,11 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
     let mut database: Option<PathBuf> = None;
     let mut key_file: Option<PathBuf> = None;
     let mut force = false;
+    let mut json = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--from" if matches!(subcommand, "restore-sqlite" | "decrypt-stalwart") => {
+            "--from" if matches!(subcommand, "restore-sqlite" | "decrypt-stalwart" | "verify") => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("--from requires a path.\n\n{USAGE}");
@@ -397,7 +403,9 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
                 }
                 database = Some(PathBuf::from(value));
             }
-            "--key-file" if matches!(subcommand, "restore-sqlite" | "decrypt-stalwart") => {
+            "--key-file"
+                if matches!(subcommand, "restore-sqlite" | "decrypt-stalwart" | "verify") =>
+            {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("--key-file requires a path.\n\n{USAGE}");
@@ -410,6 +418,7 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
                 key_file = Some(PathBuf::from(value));
             }
             "--force" if subcommand == "restore-sqlite" => force = true,
+            "--json" if subcommand == "verify" => json = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -452,6 +461,48 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
         eprintln!("--from is required.\n\n{USAGE}");
         return ExitCode::from(2);
     };
+    if subcommand == "verify" {
+        let key = match load_backup_key(key_file.as_deref()) {
+            Ok(key) => key,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        };
+        return match verify_backup_path(&from, key.as_ref()).await {
+            Ok(result) => {
+                if json {
+                    match serde_json::to_string_pretty(&result) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("Could not serialize backup verification: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                } else {
+                    println!(
+                        "Verified {} backup {} ({} files, {} bytes, {}). {}",
+                        result.kind,
+                        result.source,
+                        result.files,
+                        result.bytes,
+                        if result.encrypted {
+                            "encrypted"
+                        } else {
+                            "unencrypted"
+                        },
+                        result.detail
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     if subcommand == "decrypt-stalwart" {
         let Some(output) = output else {
             eprintln!("--output is required.\n\n{USAGE}");

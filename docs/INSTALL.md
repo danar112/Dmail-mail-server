@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.24`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention, optional client-side encryption and restore CLI, automated Stalwart TLS certificate deploy hook, structured JSON logs with request IDs and log rotation, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel deployment path (preflight, Docker/Stalwart deploy, reverse proxy/TLS, DNS/MX/SPF/DKIM/DMARC) has been validated on a real Ubuntu 26.04 + CloudPanel server (U1); mailbox/email flow, backup/restore, soak, and the remaining U2–U6 validation steps are still in progress. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.25`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention, optional client-side encryption, backup verification, and restore CLI, automated Stalwart TLS certificate deploy hook, structured JSON logs with request IDs and log rotation, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel deployment path (preflight, Docker/Stalwart deploy, reverse proxy/TLS, DNS/MX/SPF/DKIM/DMARC) has been validated on a real Ubuntu 26.04 + CloudPanel server (U1); mailbox/email flow, backup/restore, soak, and the remaining U2–U6 validation steps are still in progress. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -352,6 +352,26 @@ Retention prunes older **successful** runs after each new success, removing both
 
 Backup runs, settings changes, connection tests, and completions/failures are recorded in the audit log (`backup.settings_updated`, `backup.tested`, `backup.completed`, `backup.failed`). Stalwart's native backup scheduler is deliberately disabled; Dmail configures the target only for each run and disables it afterward so Dmail's schedule and retention remain authoritative.
 
+### Verify backups and run drills
+
+Before relying on a backup (and periodically after upgrades), validate the artifact without modifying live data. The verifier works on local backup files or directories and S3 artifacts after download; encrypted backups require the 64-hex key via `--key-file` or `DMAIL_BACKUP_ENCRYPTION_KEY`:
+
+```bash
+cd /opt/dmail
+# SQLite snapshot (choose the .db or .db.enc name from Backup & restore):
+sudo docker compose run --rm --no-deps --entrypoint /usr/local/bin/dmail dmail \
+  backup verify --from /backups/dmail/<snapshot>.db.enc --key-file /restore/backup.key --json
+# Stalwart backup directory:
+sudo docker compose run --rm --no-deps --entrypoint /usr/local/bin/dmail dmail \
+  backup verify --from /backups/stalwart/<backup-name> --key-file /restore/backup.key --json
+```
+
+`dmail backup verify` removes any temporary decrypted copy after validation, checks SQLite `integrity_check` plus the Dmail `instance_state` table for snapshots, and checks Stalwart's `manifest.json` shape plus every manifest-listed file (after decrypting and authenticating `DMENC1` files) for Stalwart backups. Exit status is non-zero for wrong keys, missing files, malformed manifests, or invalid databases. Use `--json` for scripts/audit records.
+
+**Key rotation:** changing the backup encryption key only affects future backups; existing backups remain encrypted with their previous key. Keep old keys labeled by rotation date until those backups expire. To rotate, generate a new key (`openssl rand -hex 32`), save it in Backup & restore (or provide it via the UI), run **Backup now**, verify the new artifact with the new key, and store both keys safely outside the server. Losing `DMAIL_MASTER_KEY` also prevents Dmail from reading the stored key; without the key itself, encrypted backups cannot be recovered.
+
+**Clean-host drill:** restore a backup into a fresh Docker volume/stack (not over production data) using the runbooks below, verify login/mailboxes/Stalwart data, and record the result. For SQLite-only drills, `backup verify` plus `backup restore-sqlite --database /tmp/restored.db --force --key-file ...` on a temporary path is safe. Include `.env` (or at least `DMAIL_MASTER_KEY`), `secrets/stalwart-admin.json`, and Stalwart `config.json` in the drill copy.
+
 ### Restore from a local backup
 
 Stop both services before restoring so no process holds the databases open. Replace placeholders with names from **Backup & restore → Backup history**.
@@ -424,7 +444,7 @@ Restore into a clean VPS also means restoring `.env`, `secrets/stalwart-admin.js
 - After starting, sign in to `/admin` as an administrator, confirm domains/mailboxes/messages are present, check **Backup & restore** history, and check `dmail doctor`.
 - A backup that has never been restored is not a tested backup. Restore into a clean environment at least once before going live and periodically after Stalwart/Dmail upgrades.
 - Before upgrading Dmail, keep a copy of `.env`, `secrets/`, `config.json`, a Dmail snapshot, and a Stalwart backup outside the server.
-- Do not rotate or lose `DMAIL_MASTER_KEY` without re-entering encrypted secrets. When **client-side backup encryption** is enabled, keep the 64-hex backup key (and the key from older runs if rotated) outside the server; `dmail backup restore-sqlite --key-file PATH` and `dmail backup decrypt-stalwart --from DIR --output DIR --key-file PATH` decrypt backups (or set `DMAIL_BACKUP_ENCRYPTION_KEY`). Without the key, encrypted `DMENC1`/`.enc` artifacts cannot be recovered even with `DMAIL_MASTER_KEY`.
+- Do not rotate or lose `DMAIL_MASTER_KEY` without re-entering encrypted secrets. When **client-side backup encryption** is enabled, keep the 64-hex backup key (and keys from older backup rotations) outside the server; `dmail backup verify --from PATH --key-file PATH`, `dmail backup restore-sqlite --key-file PATH`, and `dmail backup decrypt-stalwart --from DIR --output DIR --key-file PATH` validate/decrypt backups (or set `DMAIL_BACKUP_ENCRYPTION_KEY`). Without the key, encrypted `DMENC1`/`.enc` artifacts cannot be recovered even with `DMAIL_MASTER_KEY`.
 
 ## 9. Failure notifications
 
@@ -485,7 +505,7 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> `0.4.0-alpha.24` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
+> `0.4.0-alpha.25` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
 
 ### Update Center
 
@@ -558,7 +578,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.24-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.25-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 

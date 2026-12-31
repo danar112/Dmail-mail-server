@@ -13,7 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
 
 use crate::{
@@ -21,8 +21,9 @@ use crate::{
     admin::require_superadmin,
     auth::{AuditEntry, VerifiedAdmin, insert_audit, verify_csrf},
     backup_crypto::{
-        decrypt_backup_file, encrypt_backup_directory, encrypt_backup_file, is_encrypted_backup,
-        list_backup_files, parse_backup_key, temporary_backup_path,
+        decrypt_backup_directory, decrypt_backup_file, encrypt_backup_directory,
+        encrypt_backup_file, is_encrypted_backup, list_backup_files, parse_backup_key,
+        temporary_backup_path,
     },
     doctor::format_rfc3339,
     error::ApiError,
@@ -629,8 +630,7 @@ pub async fn restore_sqlite_snapshot_with_key(
     result
 }
 
-async fn restore_plain_sqlite_snapshot(source: &Path, target: &Path) -> Result<u64, String> {
-    // Validate the snapshot before touching the live database.
+async fn validate_sqlite_snapshot_file(source: &Path) -> Result<(), String> {
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(source)
         .read_only(true)
@@ -663,7 +663,12 @@ async fn restore_plain_sqlite_snapshot(source: &Path, target: &Path) -> Result<u
     }
     .await;
     pool.close().await;
-    validation?;
+    validation
+}
+
+async fn restore_plain_sqlite_snapshot(source: &Path, target: &Path) -> Result<u64, String> {
+    // Validate the snapshot before touching the live database.
+    validate_sqlite_snapshot_file(source).await?;
 
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     tokio::fs::create_dir_all(parent)
@@ -693,6 +698,194 @@ async fn restore_plain_sqlite_snapshot(source: &Path, target: &Path) -> Result<u
         return Err(format!("Could not install restored database: {error}"));
     }
     Ok(copied)
+}
+
+/// Result of validating a local backup artifact without modifying live data.
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupVerification {
+    pub kind: String,
+    pub source: String,
+    pub encrypted: bool,
+    pub files: usize,
+    pub bytes: u64,
+    pub detail: String,
+}
+
+/// Validate a Dmail SQLite snapshot file or a Stalwart backup directory.
+///
+/// Encrypted `DMENC1` artifacts are decrypted into a temporary path and
+/// authenticated before validation; the source artifact is never modified.
+pub async fn verify_backup_path(
+    path: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<BackupVerification, String> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| format!("Could not read backup path {}: {error}", path.display()))?;
+    if metadata.is_dir() {
+        verify_stalwart_backup_directory(path, key).await
+    } else if metadata.is_file() {
+        verify_sqlite_backup_file(path, key).await
+    } else {
+        Err(format!(
+            "Backup path {} is not a regular file or directory.",
+            path.display()
+        ))
+    }
+}
+
+async fn verify_sqlite_backup_file(
+    path: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<BackupVerification, String> {
+    let encrypted = is_encrypted_backup(path).await?;
+    let temp_path = if encrypted {
+        let key = key.ok_or_else(|| {
+            "Backup is encrypted; provide --key-file PATH or DMAIL_BACKUP_ENCRYPTION_KEY."
+                .to_owned()
+        })?;
+        let temp = temporary_backup_path(&std::env::temp_dir())?;
+        if let Err(error) = decrypt_backup_file(path, &temp, key).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error);
+        }
+        Some(temp)
+    } else {
+        None
+    };
+    let effective = temp_path.as_deref().unwrap_or(path);
+    let result = async {
+        validate_sqlite_snapshot_file(effective).await?;
+        let bytes = tokio::fs::metadata(effective)
+            .await
+            .map_err(|error| format!("Could not read verified snapshot metadata: {error}"))?
+            .len();
+        Ok(BackupVerification {
+            kind: "sqlite".to_owned(),
+            source: path.to_string_lossy().into_owned(),
+            encrypted,
+            files: 1,
+            bytes,
+            detail: "SQLite integrity passed and Dmail instance_state table was found.".to_owned(),
+        })
+    }
+    .await;
+    if let Some(temp) = temp_path {
+        cleanup_local_file(&temp).await;
+    }
+    result
+}
+
+async fn verify_stalwart_backup_directory(
+    path: &Path,
+    key: Option<&[u8; 32]>,
+) -> Result<BackupVerification, String> {
+    let files = list_backup_files(path)?;
+    if files.is_empty() {
+        return Err(format!(
+            "Stalwart backup directory {} contains no files.",
+            path.display()
+        ));
+    }
+    let encrypted_count = files
+        .iter()
+        .filter(|file| file.to_string_lossy().ends_with(".enc"))
+        .count();
+    let encrypted = encrypted_count > 0;
+    if encrypted && encrypted_count != files.len() {
+        return Err(
+            "Stalwart backup directory mixes encrypted and unencrypted files; refusing to verify a partial encryption."
+                .to_owned(),
+        );
+    }
+    let temp_dir = if encrypted {
+        let key = key.ok_or_else(|| {
+            "Backup is encrypted; provide --key-file PATH or DMAIL_BACKUP_ENCRYPTION_KEY."
+                .to_owned()
+        })?;
+        let temp = temporary_backup_path(&std::env::temp_dir())?;
+        if let Err(error) = decrypt_backup_directory(path, &temp, key).await {
+            let _ = tokio::fs::remove_dir_all(&temp).await;
+            return Err(error);
+        }
+        Some(temp)
+    } else {
+        None
+    };
+    let effective = temp_dir.as_deref().unwrap_or(path);
+    let result = async {
+        let manifest_files = validate_stalwart_manifest(effective).await?;
+        let file_count = list_backup_files(effective)?.len();
+        let bytes = directory_size(effective)
+            .map_err(|error| format!("Could not measure backup directory: {error}"))?;
+        Ok(BackupVerification {
+            kind: "stalwart".to_owned(),
+            source: path.to_string_lossy().into_owned(),
+            encrypted,
+            files: file_count,
+            bytes,
+            detail: format!(
+                "Stalwart manifest.json is valid and references {manifest_files} backup file(s)."
+            ),
+        })
+    }
+    .await;
+    if let Some(temp) = temp_dir
+        && let Err(error) = tokio::fs::remove_dir_all(&temp).await
+    {
+        tracing::warn!(%error, path = %temp.display(), "could not remove temporary verification directory");
+    }
+    result
+}
+
+async fn validate_stalwart_manifest(directory: &Path) -> Result<usize, String> {
+    let manifest_path = directory.join("manifest.json");
+    let metadata = tokio::fs::metadata(&manifest_path)
+        .await
+        .map_err(|_| "Stalwart backup is missing manifest.json.".to_owned())?;
+    if !metadata.is_file() {
+        return Err("Stalwart backup manifest.json is not a file.".to_owned());
+    }
+    if metadata.len() > 16 * 1024 * 1024 {
+        return Err("Stalwart backup manifest.json is unexpectedly large.".to_owned());
+    }
+    let bytes = tokio::fs::read(&manifest_path)
+        .await
+        .map_err(|error| format!("Could not read Stalwart manifest.json: {error}"))?;
+    let manifest: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Stalwart manifest.json is not valid JSON: {error}"))?;
+    let files = manifest
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Stalwart manifest.json has no files array.".to_owned())?;
+    if files.is_empty() {
+        return Err("Stalwart manifest.json lists no backup files.".to_owned());
+    }
+    for entry in files {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| "Stalwart manifest.json contains a file without a name.".to_owned())?;
+        let relative = Path::new(name);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(format!(
+                "Stalwart manifest.json contains an unsafe file name `{name}`."
+            ));
+        }
+        let data_path = directory.join("data").join(relative);
+        let direct_path = directory.join(relative);
+        if !data_path.exists() && !direct_path.exists() {
+            return Err(format!(
+                "Stalwart backup is missing manifest-listed file `{name}`."
+            ));
+        }
+    }
+    Ok(files.len())
 }
 
 /// Start the background scheduler loop. It is safe to call once during startup.
@@ -2055,5 +2248,99 @@ mod tests {
         assert_eq!(normalize_region("us-east-1").unwrap(), "us-east-1");
         assert!(normalize_region("us east").is_err());
         assert_eq!(compact_timestamp().len(), 16);
+    }
+    #[tokio::test]
+    async fn verifies_plain_and_encrypted_backups_and_rejects_bad_manifests() {
+        let dir = crate::crypto::random_bytes::<8>()
+            .map(|bytes| data_encoding::HEXLOWER.encode(&bytes))
+            .map(|token| {
+                std::env::temp_dir()
+                    .join(format!("dmail-verify-test-{}-{token}", std::process::id()))
+            })
+            .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::connect_database(&dir.join("live.db")).await.unwrap();
+        let snapshot = dir.join("snapshot.db");
+        snapshot_database(&db, &snapshot).await.unwrap();
+        db.close().await;
+        let key = parse_backup_key(&"55".repeat(32)).unwrap();
+        let wrong = parse_backup_key(&"66".repeat(32)).unwrap();
+
+        let plain = verify_backup_path(&snapshot, None).await.unwrap();
+        assert_eq!(plain.kind, "sqlite");
+        assert!(!plain.encrypted);
+        assert!(plain.detail.contains("instance_state"));
+        let encrypted_snapshot = dir.join("snapshot.db.enc");
+        encrypt_backup_file(&snapshot, &encrypted_snapshot, &key)
+            .await
+            .unwrap();
+        assert!(verify_backup_path(&encrypted_snapshot, None).await.is_err());
+        assert!(
+            verify_backup_path(&encrypted_snapshot, Some(&wrong))
+                .await
+                .is_err()
+        );
+        let encrypted = verify_backup_path(&encrypted_snapshot, Some(&key))
+            .await
+            .unwrap();
+        assert!(encrypted.encrypted);
+        assert_eq!(encrypted.kind, "sqlite");
+        let not_sqlite = dir.join("bad.db");
+        std::fs::write(&not_sqlite, b"not sqlite").unwrap();
+        assert!(verify_backup_path(&not_sqlite, None).await.is_err());
+
+        let stalwart = dir.join("backup-plain");
+        std::fs::create_dir_all(stalwart.join("data")).unwrap();
+        std::fs::write(
+            stalwart.join("manifest.json"),
+            r#"{"version":1,"name":"backup-test","files":[{"name":"000001.sst","size":4}]}"#,
+        )
+        .unwrap();
+        std::fs::write(stalwart.join("data/000001.sst"), b"data").unwrap();
+        let verified = verify_backup_path(&stalwart, None).await.unwrap();
+        assert_eq!(verified.kind, "stalwart");
+        assert!(!verified.encrypted);
+        assert_eq!(verified.files, 2);
+        let encrypted_dir = dir.join("backup-enc");
+        std::fs::create_dir_all(&encrypted_dir).unwrap();
+        std::fs::write(
+            encrypted_dir.join("manifest.json"),
+            r#"{"version":1,"name":"backup-test","files":[{"name":"000001.sst","size":4}]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(encrypted_dir.join("data")).unwrap();
+        std::fs::write(encrypted_dir.join("data/000001.sst"), b"data").unwrap();
+        encrypt_backup_directory(&encrypted_dir, &key)
+            .await
+            .unwrap();
+        assert!(verify_backup_path(&encrypted_dir, None).await.is_err());
+        let verified = verify_backup_path(&encrypted_dir, Some(&key))
+            .await
+            .unwrap();
+        assert!(verified.encrypted);
+        assert_eq!(verified.kind, "stalwart");
+
+        let missing_manifest = dir.join("missing-manifest");
+        std::fs::create_dir_all(missing_manifest.join("data")).unwrap();
+        std::fs::write(missing_manifest.join("data/000001.sst"), b"data").unwrap();
+        assert!(verify_backup_path(&missing_manifest, None).await.is_err());
+        let bad_manifest = dir.join("bad-manifest");
+        std::fs::create_dir_all(bad_manifest.join("data")).unwrap();
+        std::fs::write(
+            bad_manifest.join("manifest.json"),
+            r#"{"files":[{"name":"../escape"}]}"#,
+        )
+        .unwrap();
+        assert!(verify_backup_path(&bad_manifest, None).await.is_err());
+        let missing_file = dir.join("missing-file");
+        std::fs::create_dir_all(missing_file.join("data")).unwrap();
+        std::fs::write(
+            missing_file.join("manifest.json"),
+            r#"{"files":[{"name":"does-not-exist"}]}"#,
+        )
+        .unwrap();
+        assert!(verify_backup_path(&missing_file, None).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

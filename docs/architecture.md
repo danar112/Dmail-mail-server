@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.24`). It complements the product requirements and the
+(`0.4.0-alpha.25`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -107,7 +107,7 @@ The Rust crate lives in `crates/dmail-server/`.
   talks to the host updater over its Unix socket.
 - `backup_crypto.rs` implements optional client-side `DMENC1` ChaCha20-Poly1305
   chunked encryption for backup files/directories; `backup.rs` also exposes
-  `dmail backup snapshot-sqlite`, `restore-sqlite`, and `decrypt-stalwart`;
+  `dmail backup snapshot-sqlite`, `verify`, `restore-sqlite`, and `decrypt-stalwart`;
   `recovery.rs` implements local break-glass admin recovery
   without calling Stalwart.
 - `diagnostics.rs` builds a redacted support bundle with recent captured logs,
@@ -172,7 +172,8 @@ images are blocked until the user opts to load them.
 - Restore is documented as a CLI runbook: SQLite restore via
   `dmail backup restore-sqlite --from PATH --force [--key-file PATH]`, Stalwart
   directory decryption via `dmail backup decrypt-stalwart --from DIR --output
-  DIR --key-file PATH`, Stalwart restore with its native backup flags, and
+  DIR --key-file PATH`, pre-restore verification via `dmail backup verify --from
+  PATH --key-file PATH [--json]`, Stalwart restore with its native backup flags, and
   optionally downloading artifacts from S3.
 
 ### Certificate deployment

@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.25] - 2026-12-31
+
+### Added
+
+- Add **`dmail backup verify`** restore-drill command:
+  - `verify_backup_path` auto-detects a Dmail SQLite snapshot file or a Stalwart backup directory. SQLite snapshots run `PRAGMA integrity_check` and verify the Dmail `instance_state` schema via the shared validator used by restore; Stalwart directories validate `manifest.json` JSON/shape, reject unsafe or missing manifest-listed files, and report referenced file count/bytes.
+  - Encrypted `DMENC1` snapshots and `.enc` Stalwart directories are decrypted/authenticated into temporary files/directories (requiring `--key-file PATH` or `DMAIL_BACKUP_ENCRYPTION_KEY`), validated, and cleaned up; wrong/missing keys, mixed encrypted/plain trees, malformed manifests, and invalid databases fail with non-zero exit. Source artifacts are never modified.
+  - CLI adds `dmail backup verify --from PATH [--key-file PATH] [--json]` with human-readable or JSON output; existing `restore-sqlite` / `decrypt-stalwart` / `snapshot-sqlite` behavior is unchanged.
+- Add unit test covering plain/encrypted SQLite verification, wrong/missing keys, invalid SQLite, plain/encrypted Stalwart trees, missing/unsafe manifests, and missing manifest files. Rust suite is now 165 tests (100 unit, 52 auth integration, 8 HTTP/SPA, 5 setup); Python suite remains 59 tests.
+- Publish the `0.4.0-alpha.25` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.25-local-rootless.{md,json}`): idle **98.27 MiB** mean total (Stalwart 90.05 + Dmail 8.22), load **99.65 MiB** mean total (Stalwart 90.71 + Dmail 8.94), peak 100.68 MiB, 120 requests / 0 errors; all budgets and checks passed after reviewing documented Docker active-cache variance; baseline updated.
+- Live validation: `dmail backup verify` inside the built container verified a real Stalwart backup (`manifest.json`, 21 referenced files), a Dmail SQLite snapshot (`instance_state` schema/integrity), and rejected a nonexistent path. CPU/source-build limits remain unchanged.
+- Document backup verification drills, clean-host drill guidance, and backup encryption key rotation (`docs/INSTALL.md`, README, architecture, threat model T9). CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.25`.
+
 ## [0.4.0-alpha.24] - 2026-12-31
 
 ### Added

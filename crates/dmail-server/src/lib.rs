@@ -45,8 +45,8 @@ use tower_http::services::{ServeDir, ServeFile};
 pub use admin::{run_audit_retention_tick, spawn_audit_retention_scheduler};
 mod backup_crypto;
 pub use backup::{
-    restore_sqlite_snapshot, restore_sqlite_snapshot_with_key, snapshot_sqlite_database,
-    spawn_backup_scheduler,
+    BackupVerification, restore_sqlite_snapshot, restore_sqlite_snapshot_with_key,
+    snapshot_sqlite_database, spawn_backup_scheduler, verify_backup_path,
 };
 pub use backup_crypto::{
     decrypt_backup_directory as decrypt_stalwart_backup_directory, parse_backup_key,
