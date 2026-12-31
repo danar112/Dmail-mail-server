@@ -27,7 +27,7 @@ Current prerequisites:
 - Git
 - Rust stable toolchain with `rustfmt` and `clippy`
 - Docker Engine 24+ and Docker Compose v2 (for container and integration work)
-- Node.js 22+ and npm for the SvelteKit frontend
+- Node.js 26+ and npm for the SvelteKit frontend
 - Python 3.11+ for the standard-library scripts and tests
 - ShellCheck for the shell script checks
 

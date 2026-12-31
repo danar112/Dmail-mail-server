@@ -128,7 +128,7 @@ def render_notice(
             "",
             "## Container base images and system packages",
             "",
-            "The Dmail image is built from `node:22-bookworm-slim` and",
+            "The Dmail image is built from `node:26-bookworm-slim` and",
             "`rust:1.100.1-bookworm` build stages and runs on",
             "`debian:bookworm-slim`. Debian packages installed in the runtime",
             "image (`ca-certificates`, `curl`, `openssl`, and their",
