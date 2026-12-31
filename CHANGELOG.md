@@ -15,6 +15,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.23] - 2026-12-31
+
+### Added
+
+- Harden CloudPanel installation rules based on real-server U1 findings (without changing CPU/source-build limits):
+  - Add `scripts/select_ports.py` + tests to check loopback port availability and select free ports. Fresh `scripts/setup.sh` runs auto-select a free `18080+` Dmail port and/or `18081+` Stalwart HTTP port when defaults `8080`/`8081` are occupied (common with CloudPanel Nginx), persist them to `.env`, and print the chosen ports; explicit shell overrides that are busy fail with a clear message, and running stacks skip re-selection on re-runs.
+  - Sync Stalwart `SystemSettings.defaultHostname` to `DMAIL_MAIL_HOSTNAME` in setup and restart Stalwart when the hostname changes so generated DNS zone records use the new name immediately.
+  - Bind optional POP3S (995) and ManageSieve (4190) host ports to `127.0.0.1` by default via `STALWART_POP3S_BIND`/`STALWART_SIEVE_BIND` (both default `127.0.0.1`); expose them with `0.0.0.0` only with explicit firewall rules. Compose, `.env.example`, setup persistence/validation, and preflight report loopback port conflicts.
+  - Add `deploy/cloudpanel/README.md` and `deploy/cloudpanel/nginx.conf` documenting and templating the validated CloudPanel flow: `clpctl` reverse proxy/TLS, required SSE/upload vhost directives, Stalwart certificate deploy/renewal, DNS/PTR + `resolvectl flush-caches`/Dmail restart, UFW direct 80/443 rules, `DOCKER-USER` protection for optional ports, Postfix queue/service stop, first-run verification, and `clpctl site:delete`-before-cert removal uninstall order.
+  - Update `docs/INSTALL.md` CloudPanel status/runbook/troubleshooting, `deploy/README.md`, `README.md`, `docs/architecture.md`, and `docs/threat-model.md` (T10). Source-build CPU limits (Cargo jobs by core count/RAM, Node heap limit) are intentionally unchanged and now guarded by `scripts/install_rules_test.py`.
+- Add `scripts/select_ports_test.py` (4 tests) and `scripts/install_rules_test.py` (3 tests covering CPU-limit unchanged rules, loopback/optional-port/hostname-sync setup behavior, and CloudPanel guide/template requirements). Python test suite is now 59 tests; Rust suite remains 162 tests.
+- Fix Dockerfile source-build handling of an unset `CARGO_BUILD_JOBS` so the default source build uses Cargo's default parallelism without an empty `--jobs` argument; CPU job limits from `scripts/setup.sh` and Node heap defaults are unchanged.
+- Publish the `0.4.0-alpha.23` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.23-local-rootless.{md,json}`): idle **114.23 MiB** mean total (Stalwart 108.96 + Dmail 5.27), load **115.15 MiB** mean total (Stalwart 106.84 + Dmail 8.32), peak 117.80 MiB, 120 requests / 0 errors; all budgets and checks passed and baseline updated.
+- Live validation: local fresh setup with 8080/8081 occupied selects 18080/18081 and persists them; optional ports bind loopback; hostname sync updates Stalwart `defaultHostname` and restarts; CloudPanel server inspected read-only to confirm current hostname/ports/TLS/vhost findings. (U2–U6 real-server validation still pending.)
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.23`.
+
 ## [0.4.0-alpha.22] - 2026-12-31
 
 ### Added

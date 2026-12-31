@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.22`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention, optional client-side encryption and restore CLI, automated Stalwart TLS certificate deploy hook, structured JSON logs with request IDs and log rotation, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.23`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention, optional client-side encryption and restore CLI, automated Stalwart TLS certificate deploy hook, structured JSON logs with request IDs and log rotation, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel deployment path (preflight, Docker/Stalwart deploy, reverse proxy/TLS, DNS/MX/SPF/DKIM/DMARC) has been validated on a real Ubuntu 26.04 + CloudPanel server (U1); mailbox/email flow, backup/restore, soak, and the remaining U2–U6 validation steps are still in progress. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -46,8 +46,8 @@ The following ports must be reachable from the internet:
 | 587 | TCP | SMTP submission with STARTTLS |
 | 143 | TCP | IMAP with STARTTLS |
 | 993 | TCP | IMAP with implicit TLS |
-| 110 / 995 | TCP | POP3 / POP3S (optional, disabled by default) |
-| 4190 | TCP | ManageSieve (optional, disabled by default) |
+| 110 / 995 | TCP | POP3 / POP3S (optional; POP3S host port is bound to loopback `127.0.0.1` by default) |
+| 4190 | TCP | ManageSieve (optional; host port is bound to loopback `127.0.0.1` by default) |
 | 80 / 443 | TCP | Web interface and TLS, handled by your reverse proxy |
 
 Outbound port 25 must be open if Dmail sends mail directly. If your provider blocks outbound port 25, configure an SMTP relay in the dashboard instead. **A relay does not solve blocked inbound port 25**; other mail servers must be able to reach your server on port 25 to deliver mail.
@@ -92,7 +92,7 @@ Expected result:
 
 - Docker Engine is 24.0.0 or newer and the daemon is reachable.
 - Compose is v2.0.0 or newer.
-- No other mail service is listening on ports 25, 110, 143, 465, 587, 993, 995, or 4190. Ports 80 and 443 are normally occupied by CloudPanel's Nginx or your own reverse proxy and are not a conflict.
+- No other mail service is listening on ports 25, 110, 143, 465, 587, 993, 995, or 4190. Ports 80 and 443 are normally occupied by CloudPanel's Nginx or your own reverse proxy and are not a conflict. Loopback ports 8080/8081 may also be occupied by CloudPanel; fresh setup selects free 18080+/18081+ ports automatically.
 - `NTP synchronized: yes`.
 - Enough free disk space for mailboxes and backups.
 
@@ -161,7 +161,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 ## 4. Installation path A: CloudPanel
 
 > [!NOTE]
-> This path is the primary deployment target, but the CloudPanel-specific steps are **not yet validated on a real CloudPanel server**. The setup script itself has been tested locally with rootless Docker and the generic Docker path. The exact CloudPanel UI steps and certificate deploy hook will be finalized and tested against CloudPanel on Ubuntu 26.04 before Dmail `1.0.0`.
+> This path is the primary deployment target and was validated on a real Ubuntu 26.04.1 LTS + CloudPanel 6.0.8 server (Docker 29.1.3, Compose 2.40.3) as validation step U1: Stalwart + Dmail containers healthy, CloudPanel reverse proxy/TLS for the DNS-only mail hostname, MX/SPF/DKIM/DMARC records and Doctor checks verified. Remaining U2–U6 validation (mail delivery with external providers, backup/restore, soak) is still in progress. See [`deploy/cloudpanel/README.md`](../deploy/cloudpanel/README.md) for the complete validated runbook and vhost template.
 
 1. Install Docker Engine and the Docker Compose plugin using Docker's official Ubuntu instructions for Ubuntu 26.04.
 2. Add your admin user to the `docker` group, or run setup commands with `sudo`. Log out and back in after changing group membership.
@@ -172,8 +172,8 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
    cd /opt/dmail
    DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh
    ```
-   Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, starts Stalwart, bootstraps it, creates a Dmail API key, creates the Stalwart `submission` (587) and `imap` (143) listeners, configures a persistent `Log` tracer in the Stalwart data volume, and pulls and starts the versioned Dmail image (it persists `DMAIL_IMAGE` in `.env`; no local Rust/Node build is performed). Use `./scripts/setup.sh --build` or `DMAIL_BUILD_FROM_SOURCE=1` only when developing locally; build parallelism is limited automatically on hosts with 6 or fewer CPU cores. Install the optional host-side updater separately with `sudo ./scripts/install-updater.sh` (see Section 11).
-6. In CloudPanel, create a reverse-proxy site for `mail.example.com` that forwards HTTPS traffic to the Dmail upstream on loopback (`127.0.0.1:8080` by default). Issue a Let's Encrypt certificate for `mail.example.com`.
+   Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, auto-selects free 18080+/18081+ loopback ports when CloudPanel already occupies 8080/8081, starts Stalwart, bootstraps it, creates a Dmail API key, creates the Stalwart `submission` (587) and `imap` (143) listeners, configures a persistent `Log` tracer in the Stalwart data volume, syncs Stalwart's `defaultHostname` to `DMAIL_MAIL_HOSTNAME` (restarting Stalwart when it changes), and pulls and starts the versioned Dmail image (it persists `DMAIL_IMAGE` in `.env`; no local Rust/Node build is performed). Optional POP3S/ManageSieve bind to `127.0.0.1` by default (`STALWART_POP3S_BIND`/`STALWART_SIEVE_BIND`; set `0.0.0.0` only with firewall rules). Use `./scripts/setup.sh --build` or `DMAIL_BUILD_FROM_SOURCE=1` only when developing locally; build parallelism is limited automatically on hosts with 6 or fewer CPU cores. Install the optional host-side updater separately with `sudo ./scripts/install-updater.sh` (see Section 11).
+6. In CloudPanel, create a reverse-proxy site for `mail.example.com` that forwards HTTPS traffic to the Dmail loopback upstream from `.env` (`DMAIL_HTTP_PORT`, commonly `18080` on CloudPanel because Nginx listens on 8080). Issue a Let's Encrypt certificate with `clpctl lets-encrypt:install:certificate --domainName=mail.example.com`. CloudPanel's generated vhost does not include Dmail's required SSE/upload settings; apply [`deploy/cloudpanel/nginx.conf`](../deploy/cloudpanel/nginx.conf) or ensure `client_max_body_size 32m;`, `proxy_http_version 1.1;`, `proxy_set_header Connection "";`, `proxy_buffering off;`, and `proxy_cache off;` are present, then run `nginx -t && systemctl reload nginx`.
 7. Deploy the same certificate to Stalwart and configure automatic renewal (do not run a second ACME client inside Stalwart). Run the hook once after issuance, then wire it to renewal through your ACME deploy hook or the provided systemd timer:
    ```bash
    cd /opt/dmail
@@ -184,8 +184,15 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
      --env-file /opt/dmail/.env
    ```
    The script validates the PEM/key pair and hostname with OpenSSL, stores the certificate in Stalwart via the loopback management API, sets it as the default certificate, and runs `ReloadTlsCertificates` without restarting containers. It never prints the private key or token. For Certbot, install `deploy/certbot-deploy-hook.sh` as `/etc/letsencrypt/renewal-hooks/deploy/dmail-stalwart-cert.sh` (adjust `DMAIL_DIR` if the repo is not at `/opt/dmail`). CloudPanel versions differ in certificate paths and hook support; locate the live certificate paths in the CloudPanel reverse-proxy configuration, run the script once, then install `deploy/dmail-cert-deploy.service` and `.timer` (replace hostname/certificate paths and enable the timer) so renewals deploy automatically with `--if-changed`. See [`deploy/README.md`](../deploy/README.md) for details. Verify the served certificate and Dmail Doctor after renewal.
-8. Open only the required ports in the firewall. Docker-published ports bypass UFW, so add explicit rules in the `DOCKER-USER` chain or your provider's firewall.
-9. Continue with [First-run setup](#6-first-run-setup).
+8. Open only the required ports in the firewall. CloudPanel's default UFW rules allow 80/443 only from Cloudflare ranges, so add direct `ufw allow 80/tcp` and `ufw allow 443/tcp` for a DNS-only mail hostname, plus 25/465/587/143/993. Docker-published ports bypass UFW: optional POP3S/ManageSieve bind to `127.0.0.1` by default; keep admin loopback ports private and add explicit `DOCKER-USER` rules or provider firewall rules when exposing optional ports. See [`deploy/cloudpanel/README.md`](../deploy/cloudpanel/README.md).
+9. Continue with [First-run setup](#6-first-run-setup). After publishing DNS records, flush local caches and restart Dmail before running Doctor if negative caching hides new SPF/DMARC/DKIM records:
+   ```bash
+   sudo resolvectl flush-caches
+   cd /opt/dmail
+   sudo docker compose -p dmail --env-file .env -f compose.yaml restart dmail
+   sudo docker compose -p dmail --env-file .env -f compose.yaml exec -T dmail dmail doctor
+   ```
+   When uninstalling later, delete the CloudPanel site (`printf 'yes\n' | clpctl site:delete --domainName=mail.example.com`) before removing its certificate files so Nginx config remains valid.
 
 ## 5. Installation path B: generic Docker
 
@@ -478,7 +485,7 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> `0.4.0-alpha.22` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
+> `0.4.0-alpha.23` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
 
 ### Update Center
 
@@ -551,7 +558,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.22-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.23-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 
@@ -590,6 +597,10 @@ Redaction removes private-key blocks, sensitive key/value assignments (`password
 | Mailbox TOTP code is rejected | Clock drift, code reused within its 30-second window, or wrong secret | Sync the device clock, wait for the next code, or use a recovery code |
 | Web interface works locally but not publicly | Reverse proxy, DNS, or Cloudflare proxy setting | CloudPanel site, DNS-only record, proxy logs |
 | Docker ports are reachable despite UFW rules | Docker bypasses UFW | `DOCKER-USER` chain or provider firewall |
+| CloudPanel vhost returns 502/504 or uploads fail | Upstream port mismatch or CloudPanel template missing Dmail SSE/upload settings | Check `DMAIL_HTTP_PORT` in `.env`, vhost `proxy_pass`, `client_max_body_size 32m`, `proxy_buffering off`, `proxy_cache off`, then `nginx -t && systemctl reload nginx` |
+| Doctor reports SPF/DMARC/DKIM missing right after publishing DNS | Local `systemd-resolved`/Docker DNS negative cache | Wait for TTL, run `sudo resolvectl flush-caches`, restart Dmail, rerun Doctor |
+| Stalwart DNS zone still shows old mail hostname | `defaultHostname` changed without restarting Stalwart | Rerun `scripts/setup.sh` (syncs hostname and restarts Stalwart when needed) or change `DMAIL_MAIL_HOSTNAME` and restart Stalwart |
+| CloudPanel certificate deleted and `nginx -t` fails | Site still references the deleted certificate | Delete the CloudPanel site first (`clpctl site:delete --domainName=...`), then remove cert files |
 | TOTP codes are rejected | Clock not synchronized | `timedatectl status`, start NTP |
 | Backup fails | Wrong credentials, bucket permissions, missing shared backup volume, or no disk space | Backup history error, connection test, S3 permissions, `df -h`, Compose mounts for `/backups` |
 | Notification test fails | Wrong SMTP host/port, recipient rejected, webhook URL unreachable or redirecting, or webhook returned 4xx/5xx | Recent deliveries error, `DMAIL_NOTIFICATION_SMTP_HOST`/`PORT`, webhook endpoint logs, `docker compose logs dmail` |

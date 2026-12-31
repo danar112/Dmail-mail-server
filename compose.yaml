@@ -22,8 +22,8 @@ services:
       - "${STALWART_SUBMISSIONS_PORT:-465}:465"
       - "${STALWART_IMAP_PORT:-143}:143"
       - "${STALWART_IMAPS_PORT:-993}:993"
-      - "${STALWART_POP3S_PORT:-995}:995"
-      - "${STALWART_SIEVE_PORT:-4190}:4190"
+      - "${STALWART_POP3S_BIND:-127.0.0.1}:${STALWART_POP3S_PORT:-995}:995"
+      - "${STALWART_SIEVE_BIND:-127.0.0.1}:${STALWART_SIEVE_PORT:-4190}:4190"
       - "127.0.0.1:${STALWART_HTTP_PORT:-8081}:8080"
     volumes:
       - stalwart-etc:/etc/stalwart

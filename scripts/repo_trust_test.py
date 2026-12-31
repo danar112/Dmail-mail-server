@@ -33,6 +33,8 @@ REQUIRED_TRUST_FILES = (
     "deploy/certbot-deploy-hook.sh",
     "deploy/dmail-cert-deploy.service",
     "deploy/dmail-cert-deploy.timer",
+    "deploy/cloudpanel/README.md",
+    "deploy/cloudpanel/nginx.conf",
 )
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")

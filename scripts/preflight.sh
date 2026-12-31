@@ -143,6 +143,14 @@ if command -v ss >/dev/null 2>&1; then
   else
     warn "No listener found on ports 80/443. Dmail requires a reverse proxy with TLS for its web interface."
   fi
+
+  for port in 8080 8081; do
+    if grep -Fxq "$port" <<<"$listening_ports"; then
+      ok "Loopback port ${port} is in use (common on CloudPanel); fresh setup auto-selects a free 18080+ port."
+    else
+      ok "Loopback port ${port} is free."
+    fi
+  done
 else
   warn "ss is not available; skipping port checks. Install iproute2 to enable them."
 fi

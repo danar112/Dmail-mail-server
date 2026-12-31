@@ -119,6 +119,16 @@ Then run Dmail Doctor (it checks the certificate expiry and ports) and send a te
 message with a client that validates TLS. The deploy script stores the key only in
 Stalwart's configuration; it is not written to the repository, logs, or state file.
 
+## CloudPanel
+
+CloudPanel runs its own Nginx management stack and commonly listens on
+80/443 **and 8080/8443**. See [`cloudpanel/README.md`](cloudpanel/README.md) for
+the validated CloudPanel steps: automatic 18080+/18081+ loopback port selection
+via `scripts/setup.sh`, a reverse-proxy vhost template with SSE/no-buffering and
+32 MB upload settings ([`cloudpanel/nginx.conf`](cloudpanel/nginx.conf)),
+certificate deployment/renewal, DNS/PTR and cache flush steps, UFW/DOCKER-USER
+firewall rules, and safe uninstall ordering.
+
 ## Client autoconfiguration endpoints
 
 Dmail serves these public endpoints itself (no separate static files needed):

@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.22`). It complements the product requirements and the
+(`0.4.0-alpha.23`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -220,7 +220,7 @@ images are blocked until the user opts to load them.
 management token without printing secrets, and starts the stack from the
 versioned GHCR image by default (or from a pinned `DMAIL_IMAGE` without
 rebuilding). Source builds require `--build`/`DMAIL_BUILD_FROM_SOURCE=1` and are
-CPU-limited on hosts with 6 or fewer cores. `scripts/preflight.sh` checks host
+CPU-limited on hosts with 6 or fewer cores. `scripts/setup.sh` auto-selects free loopback ports when CloudPanel occupies 8080/8081, syncs Stalwart's default hostname with a restart when changed, and binds optional POP3S/ManageSieve to loopback by default; `scripts/preflight.sh` checks host
 prerequisites before startup.
 
 ## Network and exposure

@@ -12,14 +12,14 @@ RUN npm run build
 FROM rust:1.100.1-bookworm AS server-builder
 ARG DMAIL_BUILD_COMMIT=dev
 ENV DMAIL_BUILD_COMMIT=${DMAIL_BUILD_COMMIT}
-ARG CARGO_BUILD_JOBS=
+ARG CARGO_BUILD_JOBS
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN if [ -n "$CARGO_BUILD_JOBS" ]; then \
+RUN if [ -n "${CARGO_BUILD_JOBS:-}" ]; then \
         cargo build --release --locked --jobs "$CARGO_BUILD_JOBS" -p dmail-server; \
     else \
         cargo build --release --locked -p dmail-server; \

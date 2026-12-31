@@ -8,6 +8,7 @@ ENV_FILE="${DMAIL_ENV_FILE:-$ROOT_DIR/.env}"
 SECRETS_DIR="${DMAIL_SECRETS_DIR:-$ROOT_DIR/secrets}"
 COMPOSE_PROJECT="${DMAIL_COMPOSE_PROJECT:-dmail}"
 STALWART_CREDS_FILE="$SECRETS_DIR/stalwart-admin.json"
+if [[ -f "$ENV_FILE" ]]; then ENV_EXISTED_BEFORE=1; else ENV_EXISTED_BEFORE=0; fi
 DEFAULT_MAIL_HOSTNAME="mail.example.test"
 DEFAULT_PRIMARY_DOMAIN="example.test"
 DMAIL_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/Cargo.toml")"
@@ -44,8 +45,13 @@ Environment overrides:
   DMAIL_ENV_FILE           Path to the env file (default: <repo>/.env)
   DMAIL_SECRETS_DIR        Directory for local secret backups (default: <repo>/secrets)
   DMAIL_COMPOSE_PROJECT    Docker Compose project name (default: dmail)
-  DMAIL_HTTP_PORT          Host loopback port for Dmail (default: 8080)
-  STALWART_HTTP_PORT       Host loopback port for Stalwart HTTP (default: 8081)
+  DMAIL_HTTP_PORT          Host loopback port for Dmail (default: 8080; on a fresh
+                           install with 8080 busy, setup selects a free 18080+ port)
+  STALWART_HTTP_PORT       Host loopback port for Stalwart HTTP (default: 8081;
+                           on a fresh install with 8081 busy, setup selects 18081+)
+  STALWART_POP3S_BIND      Host bind address for optional POP3S (default: 127.0.0.1;
+                           set 0.0.0.0 to expose it publicly)
+  STALWART_SIEVE_BIND      Host bind address for optional ManageSieve (default: 127.0.0.1)
 
 The script is safe to re-run. It never prints generated secrets.
 EOF
@@ -106,6 +112,8 @@ STALWART_IMAP_PORT=$STALWART_IMAP_PORT
 STALWART_IMAPS_PORT=$STALWART_IMAPS_PORT
 STALWART_POP3S_PORT=$STALWART_POP3S_PORT
 STALWART_SIEVE_PORT=$STALWART_SIEVE_PORT
+STALWART_POP3S_BIND=$STALWART_POP3S_BIND
+STALWART_SIEVE_BIND=$STALWART_SIEVE_BIND
 EOF
   chmod 600 "$ENV_FILE"
 }
@@ -154,6 +162,7 @@ ensure_stalwart_runtime() {
   STALWART_BASE="$STALWART_HTTP_BASE" \
     STALWART_ADMIN_USERNAME="$admin_username" \
     STALWART_ADMIN_PASSWORD="$admin_password" \
+    STALWART_HOSTNAME="$DMAIL_MAIL_HOSTNAME" \
     python3 - <<'PY'
 import base64
 import json
@@ -253,7 +262,35 @@ else:
             raise SystemExit("Stalwart did not accept log tracer changes: " + json.dumps(result)[:300])
         changed_logging = 1
 
-print(f"{created_listeners} {changed_logging}")
+desired_hostname = os.environ.get("STALWART_HOSTNAME", "").strip()
+changed_hostname = 0
+if desired_hostname:
+    settings_result = call("x:SystemSettings/get", {"ids": ["singleton"]})
+    singleton = next(
+        (
+            item
+            for item in settings_result.get("list", [])
+            if isinstance(item, dict) and item.get("id") == "singleton"
+        ),
+        None,
+    )
+    if singleton is None:
+        raise SystemExit("Stalwart did not return SystemSettings singleton")
+    current_hostname = (singleton.get("defaultHostname") or "").strip()
+    if current_hostname != desired_hostname:
+        result = call(
+            "x:SystemSettings/set",
+            {"update": {"singleton": {"defaultHostname": desired_hostname}}},
+        )
+        updated = result.get("updated", {}) if isinstance(result, dict) else {}
+        if not isinstance(updated, dict) or "singleton" not in updated:
+            raise SystemExit(
+                "Stalwart did not accept defaultHostname update: "
+                + json.dumps(result)[:300]
+            )
+        changed_hostname = 1
+
+print(f"{created_listeners} {changed_logging} {changed_hostname}")
 PY
 }
 
@@ -270,6 +307,12 @@ SHELL_DMAIL_BUILD_JOBS="${DMAIL_BUILD_JOBS:-}"
 SHELL_DMAIL_NODE_HEAP_SET=0
 SHELL_DMAIL_NODE_HEAP="${DMAIL_NODE_MAX_OLD_SPACE_MB:-}"
 [[ -n "${DMAIL_NODE_MAX_OLD_SPACE_MB+x}" ]] && SHELL_DMAIL_NODE_HEAP_SET=1
+SHELL_DMAIL_HTTP_PORT_SET=0
+SHELL_DMAIL_HTTP_PORT="${DMAIL_HTTP_PORT:-}"
+[[ -n "${DMAIL_HTTP_PORT+x}" ]] && SHELL_DMAIL_HTTP_PORT_SET=1
+SHELL_STALWART_HTTP_PORT_SET=0
+SHELL_STALWART_HTTP_PORT="${STALWART_HTTP_PORT:-}"
+[[ -n "${STALWART_HTTP_PORT+x}" ]] && SHELL_STALWART_HTTP_PORT_SET=1
 
 if [[ -f "$ENV_FILE" ]]; then
   set -a
@@ -282,6 +325,8 @@ if (( SHELL_DMAIL_IMAGE_SET )); then DMAIL_IMAGE="$SHELL_DMAIL_IMAGE"; fi
 if (( SHELL_DMAIL_BUILD_FROM_SOURCE_SET )); then DMAIL_BUILD_FROM_SOURCE="$SHELL_DMAIL_BUILD_FROM_SOURCE"; fi
 if (( SHELL_DMAIL_BUILD_JOBS_SET )); then DMAIL_BUILD_JOBS="$SHELL_DMAIL_BUILD_JOBS"; fi
 if (( SHELL_DMAIL_NODE_HEAP_SET )); then DMAIL_NODE_MAX_OLD_SPACE_MB="$SHELL_DMAIL_NODE_HEAP"; fi
+if (( SHELL_DMAIL_HTTP_PORT_SET )); then DMAIL_HTTP_PORT="$SHELL_DMAIL_HTTP_PORT"; fi
+if (( SHELL_STALWART_HTTP_PORT_SET )); then STALWART_HTTP_PORT="$SHELL_STALWART_HTTP_PORT"; fi
 
 DMAIL_MASTER_KEY="${DMAIL_MASTER_KEY:-$(openssl rand -hex 32)}"
 DMAIL_SETUP_TOKEN="${DMAIL_SETUP_TOKEN:-$(openssl rand -hex 24)}"
@@ -304,6 +349,8 @@ STALWART_IMAP_PORT="${STALWART_IMAP_PORT:-143}"
 STALWART_IMAPS_PORT="${STALWART_IMAPS_PORT:-993}"
 STALWART_POP3S_PORT="${STALWART_POP3S_PORT:-995}"
 STALWART_SIEVE_PORT="${STALWART_SIEVE_PORT:-4190}"
+STALWART_POP3S_BIND="${STALWART_POP3S_BIND:-127.0.0.1}"
+STALWART_SIEVE_BIND="${STALWART_SIEVE_BIND:-127.0.0.1}"
 
 [[ "$DMAIL_MASTER_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || die "DMAIL_MASTER_KEY must be 64 hex characters (openssl rand -hex 32)."
 if (( ${#DMAIL_SETUP_TOKEN} < 16 )); then
@@ -313,6 +360,39 @@ fi
 [[ "$DMAIL_LOG_FORMAT" == "json" || "$DMAIL_LOG_FORMAT" == "text" ]] || die "DMAIL_LOG_FORMAT must be json or text."
 [[ "$DMAIL_LOG_MAX_FILES" =~ ^[1-9][0-9]*$ ]] || die "DMAIL_LOG_MAX_FILES must be a positive integer."
 [[ "$DMAIL_LOG_MAX_SIZE" =~ ^[1-9][0-9]*[kmgKMG]?$ ]] || die "DMAIL_LOG_MAX_SIZE must look like 10m, 1g, or a byte count."
+for port_value in "$DMAIL_HTTP_PORT" "$STALWART_HTTP_PORT" "$STALWART_SMTP_PORT" "$STALWART_SUBMISSION_PORT" "$STALWART_SUBMISSIONS_PORT" "$STALWART_IMAP_PORT" "$STALWART_IMAPS_PORT" "$STALWART_POP3S_PORT" "$STALWART_SIEVE_PORT"; do
+  [[ "$port_value" =~ ^[0-9]+$ ]] && (( 10#$port_value >= 1 && 10#$port_value <= 65535 )) || die "Port values must be integers between 1 and 65535 (got '$port_value')."
+done
+for bind_value in "$STALWART_POP3S_BIND" "$STALWART_SIEVE_BIND"; do
+  [[ "$bind_value" == "127.0.0.1" || "$bind_value" == "0.0.0.0" ]] || die "Optional mail port bind must be 127.0.0.1 (default) or 0.0.0.0 (public); got '$bind_value'."
+done
+
+STACK_RUNNING=0
+if docker ps -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT}" --filter "label=com.docker.compose.service=stalwart" 2>/dev/null | grep -q .; then
+  STACK_RUNNING=1
+fi
+if (( ! STACK_RUNNING )); then
+  if ! python3 "$ROOT_DIR/scripts/select_ports.py" --check "$DMAIL_HTTP_PORT" >/dev/null 2>&1; then
+    if (( ! ENV_EXISTED_BEFORE && ! SHELL_DMAIL_HTTP_PORT_SET )) && [[ "$DMAIL_HTTP_PORT" == "8080" ]]; then
+      chosen_port="$(python3 "$ROOT_DIR/scripts/select_ports.py" --select --start 18080 --end 18999 --exclude "$STALWART_HTTP_PORT")" \
+        || die "Could not find a free loopback port for Dmail in 18080-18999."
+      info "Loopback port 8080 is in use; selected DMAIL_HTTP_PORT=$chosen_port for Dmail"
+      DMAIL_HTTP_PORT="$chosen_port"
+    else
+      die "DMAIL_HTTP_PORT $DMAIL_HTTP_PORT is already in use on 127.0.0.1. Set a free port in $ENV_FILE or the environment."
+    fi
+  fi
+  if ! python3 "$ROOT_DIR/scripts/select_ports.py" --check "$STALWART_HTTP_PORT" >/dev/null 2>&1; then
+    if (( ! ENV_EXISTED_BEFORE && ! SHELL_STALWART_HTTP_PORT_SET )) && [[ "$STALWART_HTTP_PORT" == "8081" ]]; then
+      chosen_port="$(python3 "$ROOT_DIR/scripts/select_ports.py" --select --start 18081 --end 18999 --exclude "$DMAIL_HTTP_PORT")" \
+        || die "Could not find a free loopback port for Stalwart HTTP in 18081-18999."
+      info "Loopback port 8081 is in use; selected STALWART_HTTP_PORT=$chosen_port for Stalwart"
+      STALWART_HTTP_PORT="$chosen_port"
+    else
+      die "STALWART_HTTP_PORT $STALWART_HTTP_PORT is already in use on 127.0.0.1. Set a free port in $ENV_FILE or the environment."
+    fi
+  fi
+fi
 
 case "$DMAIL_BUILD_FROM_SOURCE" in
   1|true|TRUE|yes|YES)
@@ -352,7 +432,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
   write_env_file ""
 fi
 # Persist newly introduced settings for existing env files as well.
-for key in DMAIL_MAIL_HOSTNAME DMAIL_DOCTOR_DNS_SERVER DMAIL_LOG_FORMAT DMAIL_LOG_MAX_SIZE DMAIL_LOG_MAX_FILES; do
+for key in DMAIL_MAIL_HOSTNAME DMAIL_DOCTOR_DNS_SERVER DMAIL_LOG_FORMAT DMAIL_LOG_MAX_SIZE DMAIL_LOG_MAX_FILES STALWART_POP3S_BIND STALWART_SIEVE_BIND; do
   if ! grep -q "^${key}=" "$ENV_FILE"; then
     printf '%s=%s\n' "$key" "${!key}" >>"$ENV_FILE"
   fi
@@ -473,9 +553,9 @@ if [[ -f "$STALWART_CREDS_FILE" ]]; then
     || die "Could not create the Stalwart log directory in its data volume."
   runtime_changes="$(ensure_stalwart_runtime "$admin_username" "$admin_password")" \
     || die "Could not configure Stalwart mail listeners and log viewer."
-  read -r listeners_created logging_changed <<<"$runtime_changes"
-  if [[ "${listeners_created:-0}" != "0" || "${logging_changed:-0}" != "0" ]]; then
-    info "Restarting Stalwart to apply listener and logging settings"
+  read -r listeners_created logging_changed hostname_changed <<<"$runtime_changes"
+  if [[ "${listeners_created:-0}" != "0" || "${logging_changed:-0}" != "0" || "${hostname_changed:-0}" != "0" ]]; then
+    info "Restarting Stalwart to apply listener, logging, or hostname settings"
     compose restart stalwart >/dev/null
     wait_for_stalwart_http || die "Stalwart did not restart at $STALWART_HTTP_BASE."
   fi
