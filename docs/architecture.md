@@ -94,6 +94,8 @@ The Rust crate lives in `crates/dmail-server/`.
   remains enforced by Stalwart. Successful webmail sends update a per-account
   recipient history table in Dmail SQLite for compose suggestions; queries are
   scoped to the signed-in mailbox account and LIKE wildcards are escaped.
+  Personal sender allow/deny entries live per account in SQLite and compile
+  into the managed `dmail-filters` Sieve script alongside filters/vacation.
 - `admin.rs` also provides searchable/filterable audit logs (CSV/JSON export
   with formula-safe cells up to 10,000 rows), superadmin retention settings
   (`audit_settings`, default 90 days), and an hourly retention cleanup task.

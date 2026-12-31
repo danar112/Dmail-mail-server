@@ -362,6 +362,14 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             get(mail_rules::get_vacation).patch(mail_rules::update_vacation),
         )
         .route(
+            "/mail/sender-lists",
+            get(mail_rules::list_sender_lists).post(mail_rules::create_sender_list_entry),
+        )
+        .route(
+            "/mail/sender-lists/{id}",
+            axum::routing::delete(mail_rules::delete_sender_list_entry),
+        )
+        .route(
             "/mail/labels",
             get(mail_labels::list_labels).post(mail_labels::create_label),
         )

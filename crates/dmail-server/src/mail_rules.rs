@@ -16,7 +16,7 @@ use crate::{
     auth::{AuditEntry, insert_audit},
     error::ApiError,
     mail::VerifiedMailbox,
-    stalwart::{StalwartError, UserJmap},
+    stalwart::{StalwartError, UserJmap, normalize_domain_name, normalize_email_address},
 };
 
 const SIEVE_SCRIPT_NAME: &str = "dmail-filters";
@@ -25,6 +25,8 @@ const MAX_FILTER_NAME_LENGTH: usize = 80;
 const MAX_CONDITION_LENGTH: usize = 200;
 const MAX_VACATION_SUBJECT_LENGTH: usize = 200;
 const MAX_VACATION_BODY_LENGTH: usize = 2000;
+const MAX_SENDER_LIST_ENTRIES: i64 = 100;
+const MAX_SENDER_ENTRY_LENGTH: usize = 253;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct FilterItem {
@@ -88,6 +90,31 @@ pub(crate) struct UpdateVacationRequest {
     text_body: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SenderListEntry {
+    id: i64,
+    list: String,
+    entry: String,
+    created_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct SenderListResponse {
+    items: Vec<SenderListEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateSenderListEntryRequest {
+    list: String,
+    entry: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SenderLists {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
 pub(crate) async fn list_filters(
     State(state): State<AppState>,
     mailbox: VerifiedMailbox,
@@ -149,6 +176,7 @@ pub(crate) async fn create_filter(
     let name = normalize_filter_name(payload.name.as_deref(), count + 1)?;
     let enabled = payload.enabled.unwrap_or(true);
     let vacation = load_vacation(&state.db, &mailbox.account_id).await?;
+    let sender_lists = load_sender_lists(&state.db, &mailbox.account_id).await?;
 
     let mut transaction = state.db.begin().await?;
     let result = sqlx::query(
@@ -170,7 +198,8 @@ pub(crate) async fn create_filter(
     .await?;
     let filter_id = result.last_insert_rowid();
     let rules = load_filters_tx(&mut transaction, &mailbox.account_id).await?;
-    sync_sieve_script(&jmap, &mailbox.account_id, &rules, &vacation).await?;
+    sync_sieve_script_with_lists(&jmap, &mailbox.account_id, &rules, &vacation, &sender_lists)
+        .await?;
     transaction.commit().await?;
     audit_mail_rule(
         &state,
@@ -269,6 +298,7 @@ pub(crate) async fn update_filter(
     };
 
     let vacation = load_vacation(&state.db, &mailbox.account_id).await?;
+    let sender_lists = load_sender_lists(&state.db, &mailbox.account_id).await?;
     let mut transaction = state.db.begin().await?;
     let result = sqlx::query(
         "UPDATE mailbox_filters
@@ -295,7 +325,8 @@ pub(crate) async fn update_filter(
         return Err(filter_not_found());
     }
     let rules = load_filters_tx(&mut transaction, &mailbox.account_id).await?;
-    sync_sieve_script(&jmap, &mailbox.account_id, &rules, &vacation).await?;
+    sync_sieve_script_with_lists(&jmap, &mailbox.account_id, &rules, &vacation, &sender_lists)
+        .await?;
     transaction.commit().await?;
     audit_mail_rule(
         &state,
@@ -323,6 +354,7 @@ pub(crate) async fn delete_filter(
         .ok_or_else(filter_not_found)?;
     let jmap = user_jmap(&state, &mailbox)?;
     let vacation = load_vacation(&state.db, &mailbox.account_id).await?;
+    let sender_lists = load_sender_lists(&state.db, &mailbox.account_id).await?;
     let mut transaction = state.db.begin().await?;
     let result = sqlx::query("DELETE FROM mailbox_filters WHERE id = ? AND account_id = ?")
         .bind(filter_id)
@@ -333,13 +365,133 @@ pub(crate) async fn delete_filter(
         return Err(filter_not_found());
     }
     let rules = load_filters_tx(&mut transaction, &mailbox.account_id).await?;
-    sync_sieve_script(&jmap, &mailbox.account_id, &rules, &vacation).await?;
+    sync_sieve_script_with_lists(&jmap, &mailbox.account_id, &rules, &vacation, &sender_lists)
+        .await?;
     transaction.commit().await?;
     audit_mail_rule(
         &state,
         "mail.filter_deleted",
         &mailbox.account_id,
         Some(&json!({ "filter_id": filter_id, "name": current.name }).to_string()),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_sender_lists(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+) -> Result<Json<SenderListResponse>, ApiError> {
+    let items = load_sender_list_entries(&state.db, &mailbox.account_id).await?;
+    Ok(Json(SenderListResponse { items }))
+}
+
+pub(crate) async fn create_sender_list_entry(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    headers: HeaderMap,
+    payload: Result<Json<CreateSenderListEntryRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SenderListEntry>), ApiError> {
+    verify_csrf(&headers)?;
+    let Json(payload) =
+        payload.map_err(|_| ApiError::bad_request("Request body must be valid JSON."))?;
+    let list = match payload.list.trim().to_lowercase().as_str() {
+        "allow" => "allow",
+        "deny" => "deny",
+        _ => {
+            return Err(ApiError::bad_request(
+                "Sender list must be either allow or deny.",
+            ));
+        }
+    };
+    let entry = normalize_sender_entry(&payload.entry)?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mailbox_sender_lists WHERE account_id = ? AND list = ?",
+    )
+    .bind(&mailbox.account_id)
+    .bind(list)
+    .fetch_one(&state.db)
+    .await?;
+    if count >= MAX_SENDER_LIST_ENTRIES {
+        return Err(ApiError::conflict(
+            "sender_list_limit_reached",
+            format!("A sender list can have at most {MAX_SENDER_LIST_ENTRIES} entries."),
+        ));
+    }
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM mailbox_sender_lists WHERE account_id = ? AND list = ? AND entry = ?",
+    )
+    .bind(&mailbox.account_id)
+    .bind(list)
+    .bind(&entry)
+    .fetch_optional(&state.db)
+    .await?;
+    if existing.is_some() {
+        return Err(ApiError::conflict(
+            "sender_list_entry_exists",
+            "That sender entry is already in the list.",
+        ));
+    }
+    let jmap = user_jmap(&state, &mailbox)?;
+    let vacation = load_vacation(&state.db, &mailbox.account_id).await?;
+    let mut transaction = state.db.begin().await?;
+    let result =
+        sqlx::query("INSERT INTO mailbox_sender_lists (account_id, list, entry) VALUES (?, ?, ?)")
+            .bind(&mailbox.account_id)
+            .bind(list)
+            .bind(&entry)
+            .execute(&mut *transaction)
+            .await?;
+    let entry_id = result.last_insert_rowid();
+    let rules = load_filters_tx(&mut transaction, &mailbox.account_id).await?;
+    let sender_lists = load_sender_lists_tx(&mut transaction, &mailbox.account_id).await?;
+    sync_sieve_script_with_lists(&jmap, &mailbox.account_id, &rules, &vacation, &sender_lists)
+        .await?;
+    transaction.commit().await?;
+    audit_mail_rule(
+        &state,
+        "mail.sender_list_added",
+        &mailbox.account_id,
+        Some(&json!({ "id": entry_id, "list": list, "entry": entry }).to_string()),
+    )
+    .await?;
+    let item = load_sender_list_entry(&state.db, &mailbox.account_id, entry_id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+pub(crate) async fn delete_sender_list_entry(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    Path(entry_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    verify_csrf(&headers)?;
+    let current = load_sender_list_entry(&state.db, &mailbox.account_id, entry_id)
+        .await?
+        .ok_or_else(sender_list_entry_not_found)?;
+    let jmap = user_jmap(&state, &mailbox)?;
+    let vacation = load_vacation(&state.db, &mailbox.account_id).await?;
+    let mut transaction = state.db.begin().await?;
+    let result = sqlx::query("DELETE FROM mailbox_sender_lists WHERE id = ? AND account_id = ?")
+        .bind(entry_id)
+        .bind(&mailbox.account_id)
+        .execute(&mut *transaction)
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(sender_list_entry_not_found());
+    }
+    let rules = load_filters_tx(&mut transaction, &mailbox.account_id).await?;
+    let sender_lists = load_sender_lists_tx(&mut transaction, &mailbox.account_id).await?;
+    sync_sieve_script_with_lists(&jmap, &mailbox.account_id, &rules, &vacation, &sender_lists)
+        .await?;
+    transaction.commit().await?;
+    audit_mail_rule(
+        &state,
+        "mail.sender_list_removed",
+        &mailbox.account_id,
+        Some(&json!({ "id": entry_id, "list": current.list, "entry": current.entry }).to_string()),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -407,6 +559,7 @@ pub(crate) async fn update_vacation(
     };
     let jmap = user_jmap(&state, &mailbox)?;
     let rules = load_filters(&state.db, &mailbox.account_id).await?;
+    let sender_lists = load_sender_lists(&state.db, &mailbox.account_id).await?;
     let mut transaction = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO mailbox_vacation (account_id, enabled, subject, text_body)
@@ -423,7 +576,8 @@ pub(crate) async fn update_vacation(
     .bind(&vacation.text_body)
     .execute(&mut *transaction)
     .await?;
-    sync_sieve_script(&jmap, &mailbox.account_id, &rules, &vacation).await?;
+    sync_sieve_script_with_lists(&jmap, &mailbox.account_id, &rules, &vacation, &sender_lists)
+        .await?;
     transaction.commit().await?;
     audit_mail_rule(
         &state,
@@ -560,13 +714,162 @@ async fn load_vacation(db: &SqlitePool, account_id: &str) -> Result<VacationSett
     })
 }
 
+async fn load_sender_list_entries(
+    db: &SqlitePool,
+    account_id: &str,
+) -> Result<Vec<SenderListEntry>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT id, list, entry, created_at
+         FROM mailbox_sender_lists
+         WHERE account_id = ?
+         ORDER BY list ASC, id ASC",
+    )
+    .bind(account_id)
+    .fetch_all(db)
+    .await?;
+    rows.iter().map(sender_list_from_row).collect()
+}
+
+async fn load_sender_list_entry(
+    db: &SqlitePool,
+    account_id: &str,
+    entry_id: i64,
+) -> Result<Option<SenderListEntry>, ApiError> {
+    let row = sqlx::query(
+        "SELECT id, list, entry, created_at
+         FROM mailbox_sender_lists
+         WHERE id = ? AND account_id = ?",
+    )
+    .bind(entry_id)
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?;
+    row.as_ref().map(sender_list_from_row).transpose()
+}
+
+fn sender_list_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SenderListEntry, ApiError> {
+    Ok(SenderListEntry {
+        id: row.try_get("id")?,
+        list: row.try_get("list")?,
+        entry: row.try_get("entry")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+async fn load_sender_lists(db: &SqlitePool, account_id: &str) -> Result<SenderLists, ApiError> {
+    let rows = sqlx::query(
+        "SELECT list, entry FROM mailbox_sender_lists
+         WHERE account_id = ? ORDER BY list ASC, id ASC",
+    )
+    .bind(account_id)
+    .fetch_all(db)
+    .await?;
+    sender_lists_from_rows(&rows)
+}
+
+async fn load_sender_lists_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    account_id: &str,
+) -> Result<SenderLists, ApiError> {
+    let rows = sqlx::query(
+        "SELECT list, entry FROM mailbox_sender_lists
+         WHERE account_id = ? ORDER BY list ASC, id ASC",
+    )
+    .bind(account_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    sender_lists_from_rows(&rows)
+}
+
+fn sender_lists_from_rows(rows: &[sqlx::sqlite::SqliteRow]) -> Result<SenderLists, ApiError> {
+    let mut lists = SenderLists::default();
+    for row in rows {
+        let list: String = row.try_get("list")?;
+        let entry: String = row.try_get("entry")?;
+        if list == "allow" {
+            lists.allow.push(entry);
+        } else if list == "deny" {
+            lists.deny.push(entry);
+        }
+    }
+    Ok(lists)
+}
+
+fn normalize_sender_entry(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("Enter an email address or domain."));
+    }
+    if trimmed.chars().count() > MAX_SENDER_ENTRY_LENGTH || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "Sender entry is too long or contains invalid characters.",
+        ));
+    }
+    if trimmed.contains('@') {
+        normalize_email_address(trimmed).map_err(|message| {
+            ApiError::bad_request(format!("Enter a valid sender email address: {message}"))
+        })
+    } else {
+        normalize_domain_name(trimmed).map_err(|message| {
+            ApiError::bad_request(format!("Enter a valid sender domain: {message}"))
+        })
+    }
+}
+
+async fn sync_sieve_script_with_lists(
+    jmap: &UserJmap,
+    account_id: &str,
+    rules: &[FilterItem],
+    vacation: &VacationSettings,
+    sender_lists: &SenderLists,
+) -> Result<(), ApiError> {
+    let junk_folder = if sender_lists.deny.is_empty() {
+        String::new()
+    } else {
+        fetch_junk_folder_name(jmap, account_id).await?
+    };
+    sync_sieve_script(
+        jmap,
+        account_id,
+        rules,
+        vacation,
+        sender_lists,
+        &junk_folder,
+    )
+    .await
+}
+
+async fn fetch_junk_folder_name(jmap: &UserJmap, account_id: &str) -> Result<String, ApiError> {
+    let result = jmap
+        .call(
+            "Mailbox/get",
+            json!({ "accountId": account_id, "ids": Value::Null }),
+        )
+        .await
+        .map_err(map_rule_jmap_error)?;
+    let folders = result
+        .get("list")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(folders
+        .iter()
+        .find(|folder| folder.get("role").and_then(Value::as_str) == Some("junk"))
+        .and_then(|folder| folder.get("name").and_then(Value::as_str))
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("Junk")
+        .to_owned())
+}
+
 async fn sync_sieve_script(
     jmap: &UserJmap,
     account_id: &str,
     rules: &[FilterItem],
     vacation: &VacationSettings,
+    sender_lists: &SenderLists,
+    junk_folder: &str,
 ) -> Result<(), ApiError> {
-    let script = build_sieve_script(rules, vacation);
+    let script = build_sieve_script(rules, vacation, sender_lists, junk_folder);
     let blob_id = jmap
         .upload_blob(account_id, script.into_bytes(), "application/sieve")
         .await
@@ -624,7 +927,12 @@ async fn sync_sieve_script(
     Ok(())
 }
 
-fn build_sieve_script(rules: &[FilterItem], vacation: &VacationSettings) -> String {
+fn build_sieve_script(
+    rules: &[FilterItem],
+    vacation: &VacationSettings,
+    sender_lists: &SenderLists,
+    junk_folder: &str,
+) -> String {
     let vacation_active = vacation.enabled
         && vacation
             .text_body
@@ -648,6 +956,20 @@ fn build_sieve_script(rules: &[FilterItem], vacation: &VacationSettings) -> Stri
         script.push_str("}\n\n");
     } else {
         script.push_str("require [\"fileinto\", \"imap4flags\", \"body\"];\n\n");
+    }
+    if !sender_lists.deny.is_empty() {
+        script.push_str("# Sender denylist\nif ");
+        script.push_str(&sender_list_condition(&sender_lists.deny));
+        script.push_str(" {\n    addflag \"$junk\";\n");
+        script.push_str(&format!(
+            "    fileinto \"{}\";\n    stop;\n}}\n\n",
+            sieve_escape(junk_folder)
+        ));
+    }
+    if !sender_lists.allow.is_empty() {
+        script.push_str("# Sender allowlist\nif ");
+        script.push_str(&sender_list_condition(&sender_lists.allow));
+        script.push_str(" {\n    addflag \"$notjunk\";\n    keep;\n    stop;\n}\n\n");
     }
     let enabled: Vec<&FilterItem> = rules.iter().filter(|rule| rule.enabled).collect();
     if enabled.is_empty() {
@@ -714,6 +1036,24 @@ fn build_sieve_script(rules: &[FilterItem], vacation: &VacationSettings) -> Stri
         script.push_str("}\n\n");
     }
     script
+}
+
+fn sender_list_condition(entries: &[String]) -> String {
+    let tests: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            if entry.contains('@') {
+                format!("address :is \"From\" \"{}\"", sieve_escape(entry))
+            } else {
+                format!("address :domain :is \"From\" \"{}\"", sieve_escape(entry))
+            }
+        })
+        .collect();
+    if tests.len() == 1 {
+        tests[0].clone()
+    } else {
+        format!("anyof ({})", tests.join(", "))
+    }
 }
 
 fn sieve_escape(value: &str) -> String {
@@ -858,6 +1198,14 @@ fn mail_session_invalid() -> ApiError {
     )
 }
 
+fn sender_list_entry_not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "sender_list_entry_not_found",
+        "Sender list entry not found.",
+    )
+}
+
 fn filter_not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
@@ -999,6 +1347,8 @@ mod tests {
                 }),
             ],
             &no_vacation,
+            &SenderLists::default(),
+            "Junk Mail",
         );
         assert!(script.contains("require [\"fileinto\", \"imap4flags\", \"body\"];"));
         assert!(script.contains("header :contains \"From\" \"boss\\\"quoted\\\\@example.com\""));
@@ -1009,7 +1359,12 @@ mod tests {
         assert!(!script.contains("discard;"));
         assert!(script.contains("stop;"));
 
-        let empty = build_sieve_script(&[rule(|item| item.enabled = false)], &no_vacation);
+        let empty = build_sieve_script(
+            &[rule(|item| item.enabled = false)],
+            &no_vacation,
+            &SenderLists::default(),
+            "Junk Mail",
+        );
         assert!(empty.contains("keep;"));
         assert!(!empty.contains("if "));
 
@@ -1018,7 +1373,8 @@ mod tests {
             subject: Some("Away \"now\"".to_owned()),
             text_body: Some("I will reply soon.".to_owned()),
         };
-        let with_vacation = build_sieve_script(&[], &vacation);
+        let with_vacation =
+            build_sieve_script(&[], &vacation, &SenderLists::default(), "Junk Mail");
         assert!(with_vacation.contains("\"vacation\""));
         assert!(
             with_vacation
@@ -1026,6 +1382,44 @@ mod tests {
         );
         assert!(with_vacation.contains("not header :contains \"Precedence\""));
         assert!(with_vacation.contains("keep;"));
+    }
+
+    #[test]
+    fn builds_sender_allow_deny_lists_and_validates_entries() {
+        let no_vacation = VacationSettings {
+            enabled: false,
+            subject: None,
+            text_body: None,
+        };
+        let lists = SenderLists {
+            allow: vec!["boss@example.com".to_owned(), "partner.example".to_owned()],
+            deny: vec!["spam.example".to_owned()],
+        };
+        let script = build_sieve_script(&[], &no_vacation, &lists, "Junk Mail");
+        assert!(script.contains("# Sender denylist"));
+        assert!(script.contains("address :domain :is \"From\" \"spam.example\""));
+        assert!(script.contains("addflag \"$junk\";"));
+        assert!(script.contains("fileinto \"Junk Mail\";"));
+        assert!(script.contains("# Sender allowlist"));
+        assert!(script.contains("address :is \"From\" \"boss@example.com\""));
+        assert!(script.contains("address :domain :is \"From\" \"partner.example\""));
+        assert!(script.contains("addflag \"$notjunk\";"));
+        assert!(script.contains("keep;"));
+        // The denylist block is emitted before the allowlist block.
+        assert!(script.find("# Sender denylist") < script.find("# Sender allowlist"));
+
+        assert_eq!(
+            normalize_sender_entry(" Boss@Example.COM ").unwrap(),
+            "boss@example.com"
+        );
+        assert_eq!(
+            normalize_sender_entry("Example.COM").unwrap(),
+            "example.com"
+        );
+        assert!(normalize_sender_entry("").is_err());
+        assert!(normalize_sender_entry("bad domain").is_err());
+        assert!(normalize_sender_entry("not-an-email@").is_err());
+        assert!(normalize_sender_entry(&"a".repeat(260)).is_err());
     }
 
     #[test]

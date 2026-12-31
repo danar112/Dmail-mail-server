@@ -82,6 +82,24 @@ export type UpdateMailPreferencesInput = {
 	group_threads?: boolean;
 };
 
+export type MailSenderListKind = 'allow' | 'deny';
+
+export type MailSenderListEntry = {
+	id: number;
+	list: MailSenderListKind;
+	entry: string;
+	created_at: string | null;
+};
+
+export type MailSenderListResponse = {
+	items: MailSenderListEntry[];
+};
+
+export type CreateMailSenderListEntryInput = {
+	list: MailSenderListKind;
+	entry: string;
+};
+
 export type MailFilterAction = 'move' | 'mark_read' | 'star' | 'delete' | 'label';
 
 export type MailFilter = {
@@ -464,6 +482,27 @@ export function updateMailFilter(id: number, input: UpdateMailFilterInput): Prom
 
 export function deleteMailFilter(id: number): Promise<void> {
 	return apiRequest<void>(`/api/v1/mail/filters/${id}`, {
+		method: 'DELETE',
+		...MAIL_CSRF
+	});
+}
+
+export function fetchMailSenderLists(): Promise<MailSenderListResponse> {
+	return apiRequest<MailSenderListResponse>('/api/v1/mail/sender-lists');
+}
+
+export function createMailSenderListEntry(
+	input: CreateMailSenderListEntryInput
+): Promise<MailSenderListEntry> {
+	return apiRequest<MailSenderListEntry>('/api/v1/mail/sender-lists', {
+		method: 'POST',
+		body: input,
+		...MAIL_CSRF
+	});
+}
+
+export function deleteMailSenderListEntry(id: number): Promise<void> {
+	return apiRequest<void>(`/api/v1/mail/sender-lists/${id}`, {
 		method: 'DELETE',
 		...MAIL_CSRF
 	});

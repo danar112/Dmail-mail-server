@@ -7864,6 +7864,127 @@ async fn mailbox_labels_create_filter_bulk_apply_and_delete_cleanup() {
         .await;
     assert_eq!(still_orphaned.status, StatusCode::NOT_FOUND);
 
+    let sender_lists = app
+        .send(Method::GET, "/api/v1/mail/sender-lists", None, &[])
+        .await;
+    assert_eq!(
+        sender_lists.status,
+        StatusCode::OK,
+        "{:?}",
+        sender_lists.json
+    );
+    assert_eq!(sender_lists.json["items"].as_array().map(Vec::len), Some(0));
+    let sender_without_csrf = app
+        .send(
+            Method::POST,
+            "/api/v1/mail/sender-lists",
+            Some(json!({ "list": "allow", "entry": "boss@example.com" })),
+            &[],
+        )
+        .await;
+    assert_eq!(sender_without_csrf.status, StatusCode::FORBIDDEN);
+    let invalid_list = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/sender-lists",
+            Some(json!({ "list": "maybe", "entry": "boss@example.com" })),
+        )
+        .await;
+    assert_eq!(invalid_list.status, StatusCode::BAD_REQUEST);
+    let invalid_entry = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/sender-lists",
+            Some(json!({ "list": "deny", "entry": "not a sender" })),
+        )
+        .await;
+    assert_eq!(invalid_entry.status, StatusCode::BAD_REQUEST);
+    let deny = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/sender-lists",
+            Some(json!({ "list": "deny", "entry": " SPAM.Example " })),
+        )
+        .await;
+    assert_eq!(deny.status, StatusCode::CREATED, "{:?}", deny.json);
+    assert_eq!(deny.json["list"], "deny");
+    assert_eq!(deny.json["entry"], "spam.example");
+    let deny_id = deny.json["id"].as_i64().unwrap();
+    let allow = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/sender-lists",
+            Some(json!({ "list": "allow", "entry": "Boss@Example.com" })),
+        )
+        .await;
+    assert_eq!(allow.status, StatusCode::CREATED, "{:?}", allow.json);
+    assert_eq!(allow.json["entry"], "boss@example.com");
+    let duplicate = app
+        .send_mail_csrf(
+            Method::POST,
+            "/api/v1/mail/sender-lists",
+            Some(json!({ "list": "allow", "entry": "boss@example.com" })),
+        )
+        .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.json["code"], "sender_list_entry_exists");
+    {
+        let scripts = fake.sieve_scripts.lock().expect("fake sieve scripts lock");
+        let blob_id = scripts[0]["blobId"].as_str().unwrap().to_owned();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let content = blobs
+            .iter()
+            .find(|(id, _)| id == &blob_id)
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(content.contains("address :domain :is \"From\" \"spam.example\""));
+        assert!(content.contains("fileinto \"Junk Mail\";"));
+        assert!(content.contains("address :is \"From\" \"boss@example.com\""));
+        assert!(content.contains("addflag \"$notjunk\";"));
+        assert!(content.find("# Sender denylist") < content.find("# Sender allowlist"));
+    }
+    let lists_after = app
+        .send(Method::GET, "/api/v1/mail/sender-lists", None, &[])
+        .await;
+    assert_eq!(lists_after.json["items"].as_array().map(Vec::len), Some(2));
+    let delete_without_csrf = app
+        .send(
+            Method::DELETE,
+            &format!("/api/v1/mail/sender-lists/{deny_id}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(delete_without_csrf.status, StatusCode::FORBIDDEN);
+    let deleted_deny = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/sender-lists/{deny_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted_deny.status, StatusCode::NO_CONTENT);
+    let missing_deny = app
+        .send_mail_csrf(
+            Method::DELETE,
+            &format!("/api/v1/mail/sender-lists/{deny_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(missing_deny.status, StatusCode::NOT_FOUND);
+    {
+        let scripts = fake.sieve_scripts.lock().expect("fake sieve scripts lock");
+        let blob_id = scripts[0]["blobId"].as_str().unwrap().to_owned();
+        let blobs = fake.blobs.lock().expect("fake blobs lock");
+        let content = blobs
+            .iter()
+            .find(|(id, _)| id == &blob_id)
+            .map(|(_, content)| content.clone())
+            .unwrap();
+        assert!(!content.contains("spam.example"));
+        assert!(content.contains("boss@example.com"));
+    }
+
     let audit = app
         .send(Method::GET, "/api/v1/admin/audit-logs?limit=50", None, &[])
         .await;
@@ -7875,6 +7996,8 @@ async fn mailbox_labels_create_filter_bulk_apply_and_delete_cleanup() {
         .collect();
     assert!(actions.contains(&"mail.label_created"));
     assert!(actions.contains(&"mail.label_deleted"));
+    assert!(actions.contains(&"mail.sender_list_added"));
+    assert!(actions.contains(&"mail.sender_list_removed"));
 
     let logout = app
         .send_mail_csrf(Method::POST, "/api/v1/mail/auth/logout", None)
@@ -10688,7 +10811,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.27");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.28");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -11164,7 +11287,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.27");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.28");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -11717,7 +11840,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.27");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.28");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

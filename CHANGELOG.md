@@ -15,6 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.28] - 2026-12-31
+
+### Added
+
+- Add **personal sender allow/deny lists** (USR-06):
+  - Migration `20261231000005_sender_lists.sql` adds `mailbox_sender_lists(id, account_id, list, entry, created_at)` with uniqueness per mailbox/list/entry and account/list index.
+  - New authenticated endpoints: `GET /api/v1/mail/sender-lists`, `POST /api/v1/mail/sender-lists` (`{list:"allow"|"deny", entry}`), `DELETE /api/v1/mail/sender-lists/{id}`. Entries are trimmed/lowercased and validated as an exact email address or domain (max 100 per list, duplicate `409 sender_list_entry_exists`, limit `409 sender_list_limit_reached`); all mutations require CSRF and audit `mail.sender_list_added`/`mail.sender_list_removed`.
+  - Sieve compiler extends the managed `dmail-filters` script: deny entries run first as `address :is`/`address :domain :is` tests that `addflag "$junk"`, `fileinto` the mailbox's Junk role folder, and `stop`; allow entries run next marking `$notjunk`, `keep`, and `stop`. Filter/vacation updates preserve sender lists, and list changes resync the script immediately.
+  - `/account` adds a **Sender allow / deny lists** card with allow and deny columns, entry form, remove buttons, validation/error/success states, and mobile-friendly layout.
+- Add unit test for allow/deny Sieve generation/order/validation and extend the mailbox labels/filters integration test for list CRUD, CSRF/validation/duplicate handling, script contents, deletion, and audit actions. Rust suite is now 166 tests (101 unit, 52 auth, 8 HTTP/SPA, 5 setup); Python suite remains 62 tests.
+- Publish the `0.4.0-alpha.28` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.28-local-rootless.{md,json}`): idle **114.29 MiB** mean total (Stalwart 108.70 + Dmail 5.59), load **116.01 MiB** mean total (Stalwart 108.42 + Dmail 7.58), peak 119.37 MiB, 120 requests / 0 errors; all budgets and checks passed and baseline updated.
+- Live validation: on the built image, sender-list CRUD created `spam.example` (deny) and `boss@example.com` (allow), returned normalized entries, persisted them through real Stalwart Sieve sync, and deleted the deny entry (allow remained). CPU/source-build limits remain unchanged.
+- Update README, `docs/INSTALL.md`, architecture, threat model version, and CHANGELOG. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.28`.
+
 ## [0.4.0-alpha.27] - 2026-12-31
 
 ### Added

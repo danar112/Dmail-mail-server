@@ -10,9 +10,11 @@
 		createMailAppPassword,
 		createMailFilter,
 		createMailLabel,
+		createMailSenderListEntry,
 		deleteMailAppPassword,
 		deleteMailFilter,
 		deleteMailLabel,
+		deleteMailSenderListEntry,
 		disableMailTotp,
 		enableMailTotp,
 		fetchMailAccount,
@@ -22,6 +24,7 @@
 		fetchMailLabels,
 		fetchMailPreferences,
 		fetchMailSession,
+		fetchMailSenderLists,
 		fetchMailVacation,
 		logoutMailbox,
 		setupMailTotp,
@@ -38,6 +41,7 @@
 		type MailFilterAction,
 		type MailFolder,
 		type MailLabel,
+		type MailSenderListEntry,
 		type MailTheme,
 		type MailTotpSetupResponse
 	} from '../../lib/mail';
@@ -107,6 +111,16 @@
 	let filterBusyId = $state<number | null>(null);
 	let pendingDeleteFilterId = $state<number | null>(null);
 
+	let senderListItems = $state<MailSenderListEntry[]>([]);
+	let senderListError = $state('');
+	let senderListFormError = $state('');
+	let senderListSuccess = $state('');
+	let newAllowEntry = $state('');
+	let newDenyEntry = $state('');
+	let senderListBusyId = $state<number | null>(null);
+	let addingAllowEntry = $state(false);
+	let addingDenyEntry = $state(false);
+
 	let vacationEnabled = $state(false);
 	let vacationSubject = $state('');
 	let vacationBody = $state('');
@@ -167,15 +181,19 @@
 			prefGroupThreads = nextPreferences.group_threads;
 			applyTheme(nextPreferences.theme);
 			try {
-				const [nextFolders, nextFilters, nextVacation, nextLabels] = await Promise.all([
-					fetchMailFolders(),
-					fetchMailFilters(),
-					fetchMailVacation(),
-					fetchMailLabels()
-				]);
+				const [nextFolders, nextFilters, nextVacation, nextLabels, nextSenderLists] =
+					await Promise.all([
+						fetchMailFolders(),
+						fetchMailFilters(),
+						fetchMailVacation(),
+						fetchMailLabels(),
+						fetchMailSenderLists()
+					]);
 				folders = nextFolders.items;
 				filters = nextFilters.items;
 				labels = nextLabels.items;
+				senderListItems = nextSenderLists.items;
+				senderListError = '';
 				filtersError = '';
 				if (!filterTarget || !folders.some((folder) => folder.name === filterTarget)) {
 					filterTarget =
@@ -351,6 +369,51 @@
 			filterActionError = messageFor(error);
 		} finally {
 			filterBusyId = null;
+		}
+	}
+
+	async function handleAddSenderEntry(event: SubmitEvent, list: 'allow' | 'deny') {
+		event.preventDefault();
+		senderListFormError = '';
+		senderListSuccess = '';
+		if (list === 'allow') {
+			if (!newAllowEntry.trim()) {
+				senderListFormError = 'Enter an email address or domain to allow.';
+				return;
+			}
+		} else if (!newDenyEntry.trim()) {
+			senderListFormError = 'Enter an email address or domain to deny.';
+			return;
+		}
+		const entry = list === 'allow' ? newAllowEntry.trim() : newDenyEntry.trim();
+		if (list === 'allow') addingAllowEntry = true;
+		else addingDenyEntry = true;
+		try {
+			const created = await createMailSenderListEntry({ list, entry });
+			senderListItems = [...senderListItems, created];
+			if (list === 'allow') newAllowEntry = '';
+			else newDenyEntry = '';
+			senderListSuccess = `${created.entry} added to the ${list} list and applied to Stalwart.`;
+		} catch (error) {
+			senderListFormError = messageFor(error);
+		} finally {
+			if (list === 'allow') addingAllowEntry = false;
+			else addingDenyEntry = false;
+		}
+	}
+
+	async function handleDeleteSenderEntry(item: MailSenderListEntry) {
+		senderListFormError = '';
+		senderListSuccess = '';
+		senderListBusyId = item.id;
+		try {
+			await deleteMailSenderListEntry(item.id);
+			senderListItems = senderListItems.filter((entry) => entry.id !== item.id);
+			senderListSuccess = `${item.entry} removed from the ${item.list} list.`;
+		} catch (error) {
+			senderListFormError = messageFor(error);
+		} finally {
+			senderListBusyId = null;
 		}
 	}
 
@@ -842,6 +905,108 @@
 							{vacationSaving ? 'Saving…' : 'Save vacation settings'}
 						</button>
 					</form>
+				</section>
+
+				<section class={cardClass}>
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Sender allow / deny lists</h2>
+					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+						Personal sender rules for this mailbox, compiled into the same Sieve script as your
+						filters. Denied senders are marked <code class="font-mono text-xs">$junk</code> and moved to
+						Junk; allowed senders keep in Inbox and are marked
+						<code class="font-mono text-xs">$notjunk</code>. Deny rules run before allow rules.
+						Enter an exact email address or domain (up to 100 entries per list).
+					</p>
+					{#if senderListError}
+						<div role="alert" class="{alertErrorClass} mt-3">{senderListError}</div>
+					{/if}
+					{#if senderListFormError}
+						<div role="alert" class="{alertErrorClass} mt-3">{senderListFormError}</div>
+					{/if}
+					{#if senderListSuccess}
+						<div role="status" class="{alertSuccessClass} mt-3">{senderListSuccess}</div>
+					{/if}
+					<div class="mt-4 grid gap-4 md:grid-cols-2">
+						<div class="rounded-xl border border-slate-200 p-4 dark:border-slate-700">
+							<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Allowlist</h3>
+							<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+								Mail from these senders stays in Inbox and is marked not junk.
+							</p>
+							{#if senderListItems.filter((item) => item.list === 'allow').length === 0}
+								<p class="mt-2 text-xs text-slate-500 dark:text-slate-400">No allowed senders yet.</p>
+							{:else}
+								<ul class="mt-2 divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+									{#each senderListItems.filter((item) => item.list === 'allow') as item (item.id)}
+										<li class="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+											<span class="break-all font-mono text-xs text-slate-800 dark:text-slate-200">{item.entry}</span>
+											<button
+												type="button"
+												class="shrink-0 rounded-lg border border-red-300 px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+												disabled={senderListBusyId !== null}
+												onclick={() => void handleDeleteSenderEntry(item)}
+											>
+												{senderListBusyId === item.id ? 'Removing…' : 'Remove'}
+											</button>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+							<form class="mt-3 flex flex-wrap gap-2" onsubmit={(event) => void handleAddSenderEntry(event, 'allow')} novalidate>
+								<input
+									type="text"
+									autocomplete="off"
+									aria-label="Allowlist email or domain"
+									placeholder="friend@example.com or example.com"
+									maxlength="253"
+									bind:value={newAllowEntry}
+									class="min-w-0 flex-1 {inputClass}"
+									disabled={addingAllowEntry}
+								/>
+								<button type="submit" class="{secondaryButtonClass} px-3 py-1.5 text-xs" disabled={addingAllowEntry}>
+									{addingAllowEntry ? 'Adding…' : 'Allow'}
+								</button>
+							</form>
+						</div>
+						<div class="rounded-xl border border-slate-200 p-4 dark:border-slate-700">
+							<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Denylist</h3>
+							<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+								Mail from these senders is marked junk and moved to Junk.
+							</p>
+							{#if senderListItems.filter((item) => item.list === 'deny').length === 0}
+								<p class="mt-2 text-xs text-slate-500 dark:text-slate-400">No denied senders yet.</p>
+							{:else}
+								<ul class="mt-2 divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
+									{#each senderListItems.filter((item) => item.list === 'deny') as item (item.id)}
+										<li class="flex items-center justify-between gap-2 px-3 py-2 text-sm">
+											<span class="break-all font-mono text-xs text-slate-800 dark:text-slate-200">{item.entry}</span>
+											<button
+												type="button"
+												class="shrink-0 rounded-lg border border-red-300 px-2 py-1 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+												disabled={senderListBusyId !== null}
+												onclick={() => void handleDeleteSenderEntry(item)}
+											>
+												{senderListBusyId === item.id ? 'Removing…' : 'Remove'}
+											</button>
+										</li>
+									{/each}
+								</ul>
+							{/if}
+							<form class="mt-3 flex flex-wrap gap-2" onsubmit={(event) => void handleAddSenderEntry(event, 'deny')} novalidate>
+								<input
+									type="text"
+									autocomplete="off"
+									aria-label="Denylist email or domain"
+									placeholder="spam@example.com or spam.example"
+									maxlength="253"
+									bind:value={newDenyEntry}
+									class="min-w-0 flex-1 {inputClass}"
+									disabled={addingDenyEntry}
+								/>
+								<button type="submit" class="{secondaryButtonClass} px-3 py-1.5 text-xs" disabled={addingDenyEntry}>
+									{addingDenyEntry ? 'Adding…' : 'Deny'}
+								</button>
+							</form>
+						</div>
+					</div>
 				</section>
 
 				<section class={cardClass}>
