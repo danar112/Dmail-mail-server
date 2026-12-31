@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Add **low-resource installation defaults**:
+  - `scripts/setup.sh` now pulls the versioned GHCR image (`ghcr.io/danar112/dmail-mail-server:<version>`) by default instead of building Rust/Node on the VPS, persists `DMAIL_IMAGE` in `.env`, preserves pinned `image@sha256:...`/custom references, refreshes unpinned official tags to the checked-out version, and keeps existing local images usable without rebuilding.
+  - Source builds are opt-in via `scripts/setup.sh --build` or `DMAIL_BUILD_FROM_SOURCE=1`. On hosts with 6 or fewer CPU cores, `DMAIL_BUILD_JOBS` is auto-limited (1 job on 1–2 cores or <2 GB RAM, 2 on 3–4 cores, 3 on 5–6 cores); hosts with more than 6 cores keep full Cargo parallelism. `DMAIL_BUILD_JOBS` overrides the automatic limit.
+  - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
+  - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
+
 ## [0.4.0-alpha.22] - 2026-12-31
 
 ### Added

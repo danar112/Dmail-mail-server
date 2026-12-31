@@ -34,6 +34,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        CARGO_BUILD_JOBS: "${DMAIL_BUILD_JOBS:-}"
+        NODE_MAX_OLD_SPACE_MB: "${DMAIL_NODE_MAX_OLD_SPACE_MB:-1024}"
     image: "${DMAIL_IMAGE:-dmail-mail-server:local}"
     init: true
     restart: unless-stopped

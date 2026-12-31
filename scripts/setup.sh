@@ -10,18 +10,35 @@ COMPOSE_PROJECT="${DMAIL_COMPOSE_PROJECT:-dmail}"
 STALWART_CREDS_FILE="$SECRETS_DIR/stalwart-admin.json"
 DEFAULT_MAIL_HOSTNAME="mail.example.test"
 DEFAULT_PRIMARY_DOMAIN="example.test"
+DMAIL_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$ROOT_DIR/Cargo.toml")"
+[[ -n "$DMAIL_VERSION" ]] || {
+  printf '[ERROR] Could not read the Dmail version from %s/Cargo.toml\n' "$ROOT_DIR" >&2
+  exit 1
+}
+DEFAULT_DMAIL_IMAGE="ghcr.io/danar112/dmail-mail-server:${DMAIL_VERSION}"
 
 usage() {
   cat <<'EOF'
-Usage: ./scripts/setup.sh
+Usage: ./scripts/setup.sh [--build]
 
 Prepares a fresh Dmail Docker Compose deployment:
   1. Generates .env secrets if missing.
   2. Starts Stalwart and bootstraps it on first run.
   3. Creates a Stalwart management API key for Dmail.
-  4. Builds and starts Dmail.
+  4. Starts Dmail from the published GHCR image (no local build).
+
+Options:
+  --build                   Build Dmail from source instead of pulling the published image.
+                            On hosts with 6 or fewer CPU cores, Cargo parallelism is limited
+                            automatically; hosts with more than 6 cores use full parallelism.
+  -h, --help                Show this help.
 
 Environment overrides:
+  DMAIL_IMAGE              Image reference (default: ghcr.io/danar112/dmail-mail-server:<version>).
+                           Pinned digests (image@sha256:...) are preserved on re-runs.
+  DMAIL_BUILD_FROM_SOURCE  Set to 1 to build from source (same as --build).
+  DMAIL_BUILD_JOBS         Override the automatic Cargo job limit for source builds.
+  DMAIL_NODE_MAX_OLD_SPACE_MB  Node heap limit for the web build (default: 1024; 512 on <2 GB RAM).
   DMAIL_MAIL_HOSTNAME      Stalwart hostname used during bootstrap (default: mail.example.test)
   DMAIL_PRIMARY_DOMAIN     Stalwart default domain used during bootstrap (default: example.test)
   DMAIL_ENV_FILE           Path to the env file (default: <repo>/.env)
@@ -34,14 +51,23 @@ The script is safe to re-run. It never prints generated secrets.
 EOF
 }
 
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  usage
-  exit 0
-fi
-if [[ $# -gt 0 ]]; then
-  usage >&2
-  exit 2
-fi
+BUILD_REQUESTED=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --build)
+      BUILD_REQUESTED=1
+      shift
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
 
 info() { printf '==> %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
@@ -82,6 +108,32 @@ STALWART_POP3S_PORT=$STALWART_POP3S_PORT
 STALWART_SIEVE_PORT=$STALWART_SIEVE_PORT
 EOF
   chmod 600 "$ENV_FILE"
+}
+
+set_env_value() {
+  local key="$1"
+  local value="$2"
+  python3 - "$ENV_FILE" "$key" "$value" <<'PY'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+key = sys.argv[2]
+value = sys.argv[3]
+prefix = f"{key}="
+lines = path.read_text(encoding="utf-8").splitlines()
+updated = False
+result = []
+for line in lines:
+    if line.startswith(prefix):
+        result.append(prefix + value)
+        updated = True
+    else:
+        result.append(line)
+if not updated:
+    result.append(prefix + value)
+path.write_text("\n".join(result) + "\n", encoding="utf-8")
+PY
 }
 
 wait_for_stalwart_http() {
@@ -205,12 +257,31 @@ print(f"{created_listeners} {changed_logging}")
 PY
 }
 
+# Preserve explicit command-line environment overrides across .env loading.
+SHELL_DMAIL_IMAGE_SET=0
+SHELL_DMAIL_IMAGE="${DMAIL_IMAGE:-}"
+[[ -n "${DMAIL_IMAGE+x}" ]] && SHELL_DMAIL_IMAGE_SET=1
+SHELL_DMAIL_BUILD_FROM_SOURCE_SET=0
+SHELL_DMAIL_BUILD_FROM_SOURCE="${DMAIL_BUILD_FROM_SOURCE:-}"
+[[ -n "${DMAIL_BUILD_FROM_SOURCE+x}" ]] && SHELL_DMAIL_BUILD_FROM_SOURCE_SET=1
+SHELL_DMAIL_BUILD_JOBS_SET=0
+SHELL_DMAIL_BUILD_JOBS="${DMAIL_BUILD_JOBS:-}"
+[[ -n "${DMAIL_BUILD_JOBS+x}" ]] && SHELL_DMAIL_BUILD_JOBS_SET=1
+SHELL_DMAIL_NODE_HEAP_SET=0
+SHELL_DMAIL_NODE_HEAP="${DMAIL_NODE_MAX_OLD_SPACE_MB:-}"
+[[ -n "${DMAIL_NODE_MAX_OLD_SPACE_MB+x}" ]] && SHELL_DMAIL_NODE_HEAP_SET=1
+
 if [[ -f "$ENV_FILE" ]]; then
   set -a
   # shellcheck disable=SC1090
   . "$ENV_FILE"
   set +a
 fi
+
+if (( SHELL_DMAIL_IMAGE_SET )); then DMAIL_IMAGE="$SHELL_DMAIL_IMAGE"; fi
+if (( SHELL_DMAIL_BUILD_FROM_SOURCE_SET )); then DMAIL_BUILD_FROM_SOURCE="$SHELL_DMAIL_BUILD_FROM_SOURCE"; fi
+if (( SHELL_DMAIL_BUILD_JOBS_SET )); then DMAIL_BUILD_JOBS="$SHELL_DMAIL_BUILD_JOBS"; fi
+if (( SHELL_DMAIL_NODE_HEAP_SET )); then DMAIL_NODE_MAX_OLD_SPACE_MB="$SHELL_DMAIL_NODE_HEAP"; fi
 
 DMAIL_MASTER_KEY="${DMAIL_MASTER_KEY:-$(openssl rand -hex 32)}"
 DMAIL_SETUP_TOKEN="${DMAIL_SETUP_TOKEN:-$(openssl rand -hex 24)}"
@@ -222,6 +293,8 @@ DMAIL_DOCTOR_DNS_SERVER="${DMAIL_DOCTOR_DNS_SERVER:-}"
 DMAIL_LOG_FORMAT="${DMAIL_LOG_FORMAT:-json}"
 DMAIL_LOG_MAX_SIZE="${DMAIL_LOG_MAX_SIZE:-10m}"
 DMAIL_LOG_MAX_FILES="${DMAIL_LOG_MAX_FILES:-5}"
+DMAIL_BUILD_FROM_SOURCE="${DMAIL_BUILD_FROM_SOURCE:-0}"
+DMAIL_IMAGE="${DMAIL_IMAGE:-}"
 DMAIL_HTTP_PORT="${DMAIL_HTTP_PORT:-8080}"
 STALWART_HTTP_PORT="${STALWART_HTTP_PORT:-8081}"
 STALWART_SMTP_PORT="${STALWART_SMTP_PORT:-25}"
@@ -241,6 +314,39 @@ fi
 [[ "$DMAIL_LOG_MAX_FILES" =~ ^[1-9][0-9]*$ ]] || die "DMAIL_LOG_MAX_FILES must be a positive integer."
 [[ "$DMAIL_LOG_MAX_SIZE" =~ ^[1-9][0-9]*[kmgKMG]?$ ]] || die "DMAIL_LOG_MAX_SIZE must look like 10m, 1g, or a byte count."
 
+case "$DMAIL_BUILD_FROM_SOURCE" in
+  1|true|TRUE|yes|YES)
+    BUILD_FROM_SOURCE=1
+    ;;
+  0|false|FALSE|no|NO|"")
+    BUILD_FROM_SOURCE=0
+    ;;
+  *)
+    die "DMAIL_BUILD_FROM_SOURCE must be 0 or 1."
+    ;;
+esac
+if (( BUILD_REQUESTED )); then
+  BUILD_FROM_SOURCE=1
+fi
+
+if (( BUILD_FROM_SOURCE )); then
+  if [[ -z "$DMAIL_IMAGE" || "$DMAIL_IMAGE" == ghcr.io/danar112/dmail-mail-server:* ]]; then
+    DMAIL_IMAGE="dmail-mail-server:local"
+  fi
+  [[ "$DMAIL_IMAGE" != *"@sha256:"* ]] || die "Cannot build from source into a pinned digest image reference: $DMAIL_IMAGE"
+else
+  if [[ -z "$DMAIL_IMAGE" ]]; then
+    DMAIL_IMAGE="$DEFAULT_DMAIL_IMAGE"
+  elif [[ "$DMAIL_IMAGE" == "dmail-mail-server:local" ]]; then
+    if ! docker image inspect "$DMAIL_IMAGE" >/dev/null 2>&1; then
+      die "Local image $DMAIL_IMAGE was not found. Run ./scripts/setup.sh --build to build it first."
+    fi
+  elif [[ "$DMAIL_IMAGE" == ghcr.io/danar112/dmail-mail-server:* && "$DMAIL_IMAGE" != *"@sha256:"* && "$DMAIL_IMAGE" != "$DEFAULT_DMAIL_IMAGE" ]]; then
+    warn "Updating unpinned Dmail image from $DMAIL_IMAGE to $DEFAULT_DMAIL_IMAGE"
+    DMAIL_IMAGE="$DEFAULT_DMAIL_IMAGE"
+  fi
+fi
+
 if [[ ! -f "$ENV_FILE" ]]; then
   info "Creating $ENV_FILE with generated secrets"
   write_env_file ""
@@ -254,6 +360,7 @@ done
 if ! grep -q '^DMAIL_PRIMARY_DOMAIN=' "$ENV_FILE"; then
   printf 'DMAIL_PRIMARY_DOMAIN=%s\n' "$DMAIL_PRIMARY_DOMAIN" >>"$ENV_FILE"
 fi
+set_env_value DMAIL_IMAGE "$DMAIL_IMAGE"
 chmod 600 "$ENV_FILE"
 
 mkdir -p "$ROOT_DIR/run/dmail-updater"
@@ -354,25 +461,7 @@ PY
   DMAIL_STALWART_TOKEN="$(printf '%s' "$api_key_response" | python3 -c 'import json,sys; print(json.load(sys.stdin)["methodResponses"][0][1]["created"]["k1"]["secret"])')"
   [[ -n "$DMAIL_STALWART_TOKEN" ]] || die "Stalwart API key response did not include a secret."
 
-  python3 - "$ENV_FILE" "$DMAIL_STALWART_TOKEN" <<'PY'
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-value = sys.argv[2]
-lines = path.read_text(encoding="utf-8").splitlines()
-updated = False
-result = []
-for line in lines:
-    if line.startswith("DMAIL_STALWART_TOKEN="):
-        result.append(f"DMAIL_STALWART_TOKEN={value}")
-        updated = True
-    else:
-        result.append(line)
-if not updated:
-    result.append(f"DMAIL_STALWART_TOKEN={value}")
-path.write_text("\n".join(result) + "\n", encoding="utf-8")
-PY
+  set_env_value DMAIL_STALWART_TOKEN "$DMAIL_STALWART_TOKEN"
   chmod 600 "$ENV_FILE"
 fi
 
@@ -394,12 +483,54 @@ else
   warn "Stalwart admin credential file not found; skipped listener and log viewer checks."
 fi
 
-if [[ -n "${DMAIL_IMAGE:-}" && "${DMAIL_IMAGE}" != "dmail-mail-server:local" ]]; then
-  info "Starting Dmail from pinned image $DMAIL_IMAGE"
-  compose up -d --no-build dmail
+if (( BUILD_FROM_SOURCE )); then
+  cpu_cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+  [[ "$cpu_cores" =~ ^[0-9]+$ && "$cpu_cores" -ge 1 ]] || cpu_cores=1
+  memory_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+  [[ "$memory_kb" =~ ^[0-9]+$ ]] || memory_kb=0
+  if (( memory_kb > 0 && memory_kb < 2048 * 1024 )); then
+    warn "Less than 2 GB RAM detected; source builds may run out of memory. Use a 2 GB swap file or the default prebuilt image."
+  fi
+
+  if [[ -n "${DMAIL_BUILD_JOBS:-}" ]]; then
+    [[ "$DMAIL_BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] || die "DMAIL_BUILD_JOBS must be a positive integer."
+    info "Using user-specified DMAIL_BUILD_JOBS=$DMAIL_BUILD_JOBS for the source build"
+    if (( memory_kb > 0 && memory_kb < 2048 * 1024 && DMAIL_BUILD_JOBS > 1 )); then
+      warn "Multiple Cargo jobs on a host with less than 2 GB RAM may hit OOM; consider DMAIL_BUILD_JOBS=1."
+    fi
+  elif (( memory_kb > 0 && memory_kb < 2048 * 1024 )); then
+    export DMAIL_BUILD_JOBS=1
+    info "CPU cores: $cpu_cores; low RAM: limiting source build to 1 Cargo job"
+  elif (( cpu_cores > 6 )); then
+    info "CPU cores: $cpu_cores (>6); source build uses full Cargo parallelism"
+  else
+    if (( cpu_cores <= 2 )); then
+      build_jobs=1
+    elif (( cpu_cores <= 4 )); then
+      build_jobs=2
+    else
+      build_jobs=3
+    fi
+    export DMAIL_BUILD_JOBS="$build_jobs"
+    info "CPU cores: $cpu_cores (<=6); limiting source build to $DMAIL_BUILD_JOBS Cargo job(s)"
+  fi
+
+  if [[ -z "${DMAIL_NODE_MAX_OLD_SPACE_MB:-}" ]] && (( memory_kb > 0 && memory_kb < 2048 * 1024 )); then
+    export DMAIL_NODE_MAX_OLD_SPACE_MB=512
+  fi
+
+  info "Building and starting Dmail from source ($DMAIL_IMAGE)"
+  if ! compose up -d --build dmail; then
+    die "Could not build and start Dmail from source. Check the build output above."
+  fi
 else
-  info "Building and starting Dmail"
-  compose up -d --build dmail
+  info "Starting Dmail from image $DMAIL_IMAGE (no local build)"
+  if [[ "$DMAIL_IMAGE" == "dmail-mail-server:local" ]]; then
+    info "Using existing local image $DMAIL_IMAGE; pass --build to rebuild it"
+  fi
+  if ! compose up -d --no-build dmail; then
+    die "Could not pull or start Dmail image $DMAIL_IMAGE. Check registry access, or run ./scripts/setup.sh --build to build locally."
+  fi
 fi
 
 dmail_container="$(compose ps -q dmail)"

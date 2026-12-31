@@ -332,7 +332,9 @@ from it.
 
 The updater edits `DMAIL_IMAGE` in `.env` to the pinned `image@sha256:...`
 value. `scripts/setup.sh` detects that pinned image and starts Dmail with
-`--no-build`, and manual `docker compose` commands read the same `.env`. Keep
+`--no-build`; on a fresh checkout it pulls the versioned GHCR image by default
+instead of building from source, and manual `docker compose` commands read the
+same `.env`. Keep
 the backup directory (`/var/lib/dmail-updater/backups/`) protected; it contains
 the SQLite snapshot, a copy of `.env`, and the Stalwart config for pre-update
 recovery.

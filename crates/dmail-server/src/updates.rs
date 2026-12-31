@@ -1738,7 +1738,7 @@ fn manual_update_instructions(tag: &str, release_url: &str) -> Vec<String> {
         "Review the release notes and back up Dmail and Stalwart from Admin → Backup & restore (or the documented backup runbook).".to_owned(),
         "Keep .env, secrets/, and the Stalwart config.json in a safe place before changing versions.".to_owned(),
         format!(
-            "Check out the release tag and rebuild/recreate Dmail: git fetch --tags && git checkout {tag} && ./scripts/setup.sh"
+            "Check out the release tag and start the published image (no local rebuild): git fetch --tags && git checkout {tag} && ./scripts/setup.sh"
         ),
         format!(
             "Or follow the manual upgrade steps in docs/INSTALL.md and the release page {release_url}."

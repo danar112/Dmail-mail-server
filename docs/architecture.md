@@ -217,9 +217,11 @@ images are blocked until the user opts to load them.
 | Host updater state | `/var/lib/dmail-updater` | systemd `StateDirectory`, 0700/0600 files |
 
 `scripts/setup.sh` generates/initializes `.env`, directories, and the Stalwart
-management token without printing secrets, and starts the stack with
-`DMAIL_IMAGE` when pinned. `scripts/preflight.sh` checks host prerequisites
-before startup.
+management token without printing secrets, and starts the stack from the
+versioned GHCR image by default (or from a pinned `DMAIL_IMAGE` without
+rebuilding). Source builds require `--build`/`DMAIL_BUILD_FROM_SOURCE=1` and are
+CPU-limited on hosts with 6 or fewer cores. `scripts/preflight.sh` checks host
+prerequisites before startup.
 
 ## Network and exposure
 

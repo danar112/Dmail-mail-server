@@ -1,22 +1,29 @@
 # syntax=docker/dockerfile:1
 
 FROM node:22-bookworm-slim AS web-builder
+ARG NODE_MAX_OLD_SPACE_MB=1024
+ENV NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}
 WORKDIR /src/apps/web
 COPY apps/web/package.json apps/web/package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund
 COPY apps/web/ ./
 RUN npm run build
 
 FROM rust:1.100.1-bookworm AS server-builder
 ARG DMAIL_BUILD_COMMIT=dev
 ENV DMAIL_BUILD_COMMIT=${DMAIL_BUILD_COMMIT}
+ARG CARGO_BUILD_JOBS=
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --locked -p dmail-server
+RUN if [ -n "$CARGO_BUILD_JOBS" ]; then \
+        cargo build --release --locked --jobs "$CARGO_BUILD_JOBS" -p dmail-server; \
+    else \
+        cargo build --release --locked -p dmail-server; \
+    fi
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \

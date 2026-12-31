@@ -29,6 +29,7 @@ This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre
 - A KVM or full-virtualization Linux VPS (not an OpenVZ/LXC container)
 - Ubuntu 26.04 LTS is the primary tested target; Debian 13 and Ubuntu 24.04 are planned secondary targets
 - 64-bit x86_64 or arm64 architecture
+- 1 GB RAM is enough for an evaluation trial with the default prebuilt image, a 2 GB swap file, and a lightweight reverse proxy (no CloudPanel); this low-memory configuration is not yet benchmarked on a real VPS
 - At least 4 GB RAM for a comfortable CloudPanel + Dmail deployment
 - At least 40 GB disk; more if you keep a large local backup history
 - A public IPv4 address and, optionally, a public IPv6 address
@@ -69,7 +70,7 @@ Outbound port 25 must be open if Dmail sends mail directly. If your provider blo
 
 ## 2. Preflight checks
 
-Run the preflight script from a clone of this repository, or run the commands manually. The script checks Docker, Compose, mail ports, time sync, disk, and network information. It does not modify your server.
+Run the preflight script from a clone of this repository, or run the commands manually. The script checks Docker, Compose, mail ports, time sync, disk, CPU, memory, and network information. It does not modify your server.
 
 ```bash
 git clone https://github.com/danar112/Dmail-mail-server.git /opt/dmail
@@ -94,6 +95,19 @@ Expected result:
 - No other mail service is listening on ports 25, 110, 143, 465, 587, 993, 995, or 4190. Ports 80 and 443 are normally occupied by CloudPanel's Nginx or your own reverse proxy and are not a conflict.
 - `NTP synchronized: yes`.
 - Enough free disk space for mailboxes and backups.
+
+> [!TIP]
+> **1 GB VPS trial:** use the default prebuilt image (do **not** build from source), add a 2 GB swap file, and use a lightweight reverse proxy such as Caddy or Nginx instead of CloudPanel. `scripts/preflight.sh` reports the detected CPU core count, memory, and whether source builds would be CPU-limited.
+>
+> ```bash
+> sudo fallocate -l 2G /swapfile
+> sudo chmod 600 /swapfile
+> sudo mkswap /swapfile
+> sudo swapon /swapfile
+> echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+> ```
+>
+> On hosts with 6 or fewer CPU cores, `scripts/setup.sh --build` limits Cargo to 1 job on 1–2 cores or under 2 GB RAM, 2 jobs on 3–4 cores, and 3 jobs on 5–6 cores. Hosts with more than 6 cores use full Cargo parallelism. Source builds on 1 GB RAM are still likely to run out of memory even with 1 job; use the prebuilt image.
 
 If Postfix, Exim, or another MTA is installed on the host, stop and disable it before continuing:
 
@@ -158,7 +172,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
    cd /opt/dmail
    DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh
    ```
-   Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, starts Stalwart, bootstraps it, creates a Dmail API key, creates the Stalwart `submission` (587) and `imap` (143) listeners, configures a persistent `Log` tracer in the Stalwart data volume, and builds and starts the Dmail container. Install the optional host-side updater separately with `sudo ./scripts/install-updater.sh` (see Section 11).
+   Run it as a user that can access Docker (or with `sudo` when using the system Docker daemon). The script generates `.env` secrets, starts Stalwart, bootstraps it, creates a Dmail API key, creates the Stalwart `submission` (587) and `imap` (143) listeners, configures a persistent `Log` tracer in the Stalwart data volume, and pulls and starts the versioned Dmail image (it persists `DMAIL_IMAGE` in `.env`; no local Rust/Node build is performed). Use `./scripts/setup.sh --build` or `DMAIL_BUILD_FROM_SOURCE=1` only when developing locally; build parallelism is limited automatically on hosts with 6 or fewer CPU cores. Install the optional host-side updater separately with `sudo ./scripts/install-updater.sh` (see Section 11).
 6. In CloudPanel, create a reverse-proxy site for `mail.example.com` that forwards HTTPS traffic to the Dmail upstream on loopback (`127.0.0.1:8080` by default). Issue a Let's Encrypt certificate for `mail.example.com`.
 7. Deploy the same certificate to Stalwart and configure automatic renewal (do not run a second ACME client inside Stalwart). Run the hook once after issuance, then wire it to renewal through your ACME deploy hook or the provided systemd timer:
    ```bash
@@ -188,6 +202,8 @@ This path is for a VPS that does not use CloudPanel. It uses Docker Compose and 
    sudo DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh
    ```
    Dmail logs JSON by default (`DMAIL_LOG_FORMAT=json`); set `DMAIL_LOG_FORMAT=text` for human-readable local logs. Both containers use Docker `json-file` rotation (`DMAIL_LOG_MAX_SIZE=10m`, `DMAIL_LOG_MAX_FILES=5`), and Stalwart writes daily rotated logs in its data volume. See [Structured logs and request IDs](#structured-logs-and-request-ids).
+
+   The setup script pulls the published image for the checked-out version by default (`ghcr.io/danar112/dmail-mail-server:<version>`), so a 1 GB VPS does not need to compile Rust/Node. To build from source instead, run `sudo DMAIL_MAIL_HOSTNAME=mail.example.com DMAIL_PRIMARY_DOMAIN=example.com ./scripts/setup.sh --build` (or set `DMAIL_BUILD_FROM_SOURCE=1`); on hosts with 6 or fewer CPU cores Cargo jobs are capped automatically (1 job on 1–2 cores or <2 GB RAM, 2 on 3–4 cores, 3 on 5–6 cores), while hosts with more than 6 cores use full parallelism. Override with `DMAIL_BUILD_JOBS` if needed. The web build caps Node's heap at 1024 MB by default (512 MB under 2 GB RAM). Keep `DMAIL_IMAGE` unset or use a pinned `image@sha256:...` digest; pinned digests and custom references are preserved on re-runs, while unpinned official tags are refreshed to the repository version.
 4. Install Nginx or Caddy on the host and reverse-proxy `mail.example.com` to Dmail on loopback (`127.0.0.1:8080` by default) using the examples in `deploy/nginx/dmail.conf` or `deploy/Caddyfile`. The examples disable response buffering for the SSE stream, allow 32 MB webmail uploads, and forward all autoconfig/autodiscover paths.
    ```bash
    # Nginx example (adjust hostname/certificate paths first):
@@ -500,7 +516,7 @@ Dmail polls the updater for pending run results, updates the **Update history** 
 
 ### Manual fallback and CLI
 
-**Manual fallback:** whenever the updater is unavailable, a release is manual-only (major version, `auto_update_safe: false`, irreversible migrations, Stalwart change, missing/invalid manifest), or GitHub cannot be reached, the panel shows explicit manual update steps and does not try to install automatically. Those steps cover backing up Dmail/Stalwart, preserving `.env`/`secrets/`/`config.json`, checking out the release tag and running `./scripts/setup.sh` (or following the manual upgrade section), then verifying `/healthz` and Dmail Doctor. Pre-releases are never installed by an updater.
+**Manual fallback:** whenever the updater is unavailable, a release is manual-only (major version, `auto_update_safe: false`, irreversible migrations, Stalwart change, missing/invalid manifest), or GitHub cannot be reached, the panel shows explicit manual update steps and does not try to install automatically. Those steps cover backing up Dmail/Stalwart, preserving `.env`/`secrets/`/`config.json`, checking out the release tag and running `./scripts/setup.sh` (which pulls that release's published image; no local rebuild), or following the manual upgrade section, then verifying `/healthz` and Dmail Doctor. Pre-releases are never installed by an updater.
 
 **CLI (inside the Dmail container or via `cargo run --bin dmail --`):**
 

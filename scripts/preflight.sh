@@ -16,7 +16,7 @@ Checks the host before installing Dmail:
   - operating system
   - Docker Engine and Docker Compose versions
   - mail ports that must not be occupied by another service
-  - NTP synchronization, disk space, memory, and network addresses
+  - NTP synchronization, disk space, CPU, memory, and network addresses
 
 The script is read-only and exits non-zero when a blocking issue is found.
 EOF
@@ -161,7 +161,7 @@ else
   warn "timedatectl is not available; ensure NTP is active on the host."
 fi
 
-section "Storage and memory"
+section "Storage, CPU, and memory"
 if available_kb="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $4}')" && [[ -n "$available_kb" ]]; then
   available_gb="$((available_kb / 1024 / 1024))"
   if (( available_kb < 5 * 1024 * 1024 )); then
@@ -175,12 +175,25 @@ else
   warn "Free disk space could not be determined."
 fi
 
+cpu_cores="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+if [[ "$cpu_cores" =~ ^[0-9]+$ && "$cpu_cores" -ge 1 ]]; then
+  if (( cpu_cores > 6 )); then
+    ok "CPU: ${cpu_cores} cores (>6). Default setup pulls the prebuilt image; source builds use full Cargo parallelism."
+  else
+    ok "CPU: ${cpu_cores} cores (<=6). Default setup pulls the prebuilt image; source builds are CPU-limited automatically."
+  fi
+else
+  warn "CPU core count could not be determined."
+fi
+
 if [[ -r /proc/meminfo ]]; then
   memory_kb="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
   if [[ -n "$memory_kb" ]]; then
     memory_gb="$((memory_kb / 1024 / 1024))"
     if (( memory_kb < 2 * 1024 * 1024 )); then
-      warn "Total memory is below 2 GB (${memory_gb} GB). 4 GB is recommended for Dmail with CloudPanel."
+      warn "Total memory is below 2 GB (${memory_gb} GB). Use the default prebuilt image (do not build from source), add a 2 GB swap file, and prefer a lightweight reverse proxy without CloudPanel for a 1 GB trial. 4 GB is recommended for CloudPanel + Dmail."
+    elif (( memory_kb < 4 * 1024 * 1024 )); then
+      warn "Total memory is below 4 GB (${memory_gb} GB). The prebuilt image is recommended; CloudPanel may be tight. 4 GB is recommended for CloudPanel + Dmail."
     else
       ok "Total memory: ${memory_gb} GB."
     fi
