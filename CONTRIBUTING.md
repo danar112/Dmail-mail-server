@@ -29,13 +29,23 @@ Current prerequisites:
 - Docker Engine 24+ and Docker Compose v2 (for container and integration work)
 - Node.js 22+ and npm for the SvelteKit frontend
 - Python 3.11+ for the standard-library scripts and tests
+- ShellCheck for the shell script checks
 
-Build and test the workspace:
+Run the full local preflight before pushing:
+
+```bash
+./scripts/check.sh
+```
+
+The individual commands are:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets --locked
+
+bash -n scripts/*.sh
+shellcheck scripts/*.sh
 
 cd apps/web
 npm ci

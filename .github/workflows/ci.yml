@@ -52,7 +52,8 @@ jobs:
           bash -n scripts/*.sh
           shellcheck scripts/*.sh
 
-      - name: Check benchmark harness tests
+      - name: Check Python script tests
+        if: ${{ !cancelled() }}
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p '*_test.py' -v
 
