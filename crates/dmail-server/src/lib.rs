@@ -381,6 +381,7 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
             axum::routing::delete(mail::delete_app_password),
         )
         .route("/mail/folders", get(webmail::list_folders))
+        .route("/mail/recipients", get(webmail::list_recipient_suggestions))
         .route(
             "/mail/messages",
             get(webmail::list_messages)

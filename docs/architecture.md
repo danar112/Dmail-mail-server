@@ -91,7 +91,9 @@ The Rust crate lives in `crates/dmail-server/`.
   Stalwart and not stored; each Dmail web session gets a short-lived encrypted
   Stalwart app password, revoked on logout or password change. Webmail
   requests run as the mailbox user against Stalwart JMAP, so mailbox isolation
-  remains enforced by Stalwart.
+  remains enforced by Stalwart. Successful webmail sends update a per-account
+  recipient history table in Dmail SQLite for compose suggestions; queries are
+  scoped to the signed-in mailbox account and LIKE wildcards are escaped.
 - `admin.rs` also provides searchable/filterable audit logs (CSV/JSON export
   with formula-safe cells up to 10,000 rows), superadmin retention settings
   (`audit_settings`, default 90 days), and an hourly retention cleanup task.

@@ -15,6 +15,7 @@
 		fetchMailPreferences,
 		fetchMailSession,
 		fetchMailThread,
+		fetchRecipientSuggestions,
 		mailAttachmentUrl,
 		logoutMailbox,
 		saveMailDraft,
@@ -29,6 +30,7 @@
 		type MailMessageSummary,
 		type MailPreferences,
 		type MailQuickFilter,
+		type MailRecipientSuggestion,
 		type SaveMailDraftInput
 	} from '../../lib/mail';
 
@@ -97,6 +99,10 @@
 	let composeText = $state('');
 	let composeHtml = $state('');
 	let composeFormat = $state<ComposeFormat>('rich');
+	let recipientField = $state<'to' | 'cc' | 'bcc' | null>(null);
+	let recipientSuggestions = $state<MailRecipientSuggestion[]>([]);
+	let recipientSuggestTimer: ReturnType<typeof setTimeout> | undefined;
+	let recipientSuggestRequest = 0;
 	let sending = $state(false);
 	let composeError = $state('');
 	let attachments = $state<ComposeAttachment[]>([]);
@@ -157,6 +163,7 @@
 
 	onDestroy(() => {
 		window.removeEventListener('keydown', handleShortcutKeydown);
+		if (recipientSuggestTimer) clearTimeout(recipientSuggestTimer);
 		stopRealtime();
 	});
 
@@ -1120,6 +1127,84 @@
 		applyRichFormat('createLink', url);
 	}
 
+	function recipientFieldValue(field: 'to' | 'cc' | 'bcc'): string {
+		if (field === 'to') return composeTo;
+		if (field === 'cc') return composeCc;
+		return composeBcc;
+	}
+
+	function setRecipientFieldValue(field: 'to' | 'cc' | 'bcc', value: string): void {
+		if (field === 'to') composeTo = value;
+		else if (field === 'cc') composeCc = value;
+		else composeBcc = value;
+		markDraftChanged();
+	}
+
+	function recipientSearchTerm(input: string): string {
+		const last = input.split(',').pop() ?? input;
+		return last.replace(/<[^>]*$/, '').trim().slice(0, 100);
+	}
+
+	function clearRecipientSuggestions(): void {
+		if (recipientSuggestTimer) {
+			clearTimeout(recipientSuggestTimer);
+			recipientSuggestTimer = undefined;
+		}
+		recipientSuggestRequest += 1;
+		recipientField = null;
+		recipientSuggestions = [];
+	}
+
+	function queueRecipientSuggestions(input: string): void {
+		if (recipientSuggestTimer) clearTimeout(recipientSuggestTimer);
+		const query = recipientSearchTerm(input);
+		const request = ++recipientSuggestRequest;
+		recipientSuggestTimer = setTimeout(async () => {
+			recipientSuggestTimer = undefined;
+			try {
+				const response = await fetchRecipientSuggestions(query, 8);
+				if (request === recipientSuggestRequest) recipientSuggestions = response.items;
+			} catch {
+				if (request === recipientSuggestRequest) recipientSuggestions = [];
+			}
+		}, 180);
+	}
+
+	function openRecipientSuggestions(field: 'to' | 'cc' | 'bcc'): void {
+		recipientField = field;
+		queueRecipientSuggestions(recipientFieldValue(field));
+	}
+
+	function closeRecipientSuggestions(): void {
+		if (recipientSuggestTimer) {
+			clearTimeout(recipientSuggestTimer);
+			recipientSuggestTimer = undefined;
+		}
+		recipientSuggestRequest += 1;
+		recipientField = null;
+		recipientSuggestions = [];
+	}
+
+	function handleRecipientInput(field: 'to' | 'cc' | 'bcc', value: string): void {
+		setRecipientFieldValue(field, value);
+		recipientField = field;
+		queueRecipientSuggestions(value);
+	}
+
+	function appendRecipientSuggestion(
+		field: 'to' | 'cc' | 'bcc',
+		suggestion: MailRecipientSuggestion
+	): void {
+		const current = recipientFieldValue(field);
+		const comma = current.lastIndexOf(',');
+		const prefix = comma >= 0 ? `${current.slice(0, comma + 1).trimEnd()} ` : '';
+		const formatted = suggestion.name
+			? `${suggestion.name} <${suggestion.email}>`
+			: suggestion.email;
+		setRecipientFieldValue(field, `${prefix}${formatted}, `);
+		closeRecipientSuggestions();
+	}
+
 	function resetComposeState() {
 		clearDraftTimer();
 		composeSession += 1;
@@ -1137,6 +1222,7 @@
 		attachments = [];
 		attachmentError = '';
 		composeError = '';
+		clearRecipientSuggestions();
 		draftId = null;
 		draftStatus = 'idle';
 		draftError = '';
@@ -1733,18 +1819,37 @@
 						{#if draftError}
 							<div role="alert" class="{alertErrorClass} md:col-span-2">{draftError}</div>
 						{/if}
-						<div>
+						<div class="relative">
 							<label for="compose-to" class={labelClass}>To</label>
 							<input
 								id="compose-to"
 								type="text"
 								autocomplete="off"
 								placeholder="alice@example.com, Bob <bob@example.net>"
-								bind:value={composeTo}
-								oninput={() => markDraftChanged()}
+								value={composeTo}
+								oninput={(event) => handleRecipientInput('to', event.currentTarget.value)}
+								onfocus={() => openRecipientSuggestions('to')}
+								onblur={closeRecipientSuggestions}
 								class={inputClass}
 								disabled={sending}
 							/>
+							{#if recipientField === 'to' && recipientSuggestions.length > 0}
+								<div class="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+									{#each recipientSuggestions as suggestion (suggestion.email)}
+										<button
+											type="button"
+											class="block w-full rounded-lg px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => appendRecipientSuggestion('to', suggestion)}
+										>
+											<span class="block font-medium">{suggestion.name ?? suggestion.email}</span>
+											<span class="block text-xs text-slate-500 dark:text-slate-400">
+												{suggestion.email} · used {suggestion.use_count}×
+											</span>
+										</button>
+									{/each}
+								</div>
+							{/if}
 						</div>
 						<div>
 							<label for="compose-subject" class={labelClass}>Subject</label>
@@ -1759,29 +1864,67 @@
 								disabled={sending}
 							/>
 						</div>
-						<div>
+						<div class="relative">
 							<label for="compose-cc" class={labelClass}>Cc (optional)</label>
 							<input
 								id="compose-cc"
 								type="text"
 								autocomplete="off"
-								bind:value={composeCc}
-								oninput={() => markDraftChanged()}
+								value={composeCc}
+								oninput={(event) => handleRecipientInput('cc', event.currentTarget.value)}
+								onfocus={() => openRecipientSuggestions('cc')}
+								onblur={closeRecipientSuggestions}
 								class={inputClass}
 								disabled={sending}
 							/>
+							{#if recipientField === 'cc' && recipientSuggestions.length > 0}
+								<div class="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+									{#each recipientSuggestions as suggestion (suggestion.email)}
+										<button
+											type="button"
+											class="block w-full rounded-lg px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => appendRecipientSuggestion('cc', suggestion)}
+										>
+											<span class="block font-medium">{suggestion.name ?? suggestion.email}</span>
+											<span class="block text-xs text-slate-500 dark:text-slate-400">
+												{suggestion.email} · used {suggestion.use_count}×
+											</span>
+										</button>
+									{/each}
+								</div>
+							{/if}
 						</div>
-						<div>
+						<div class="relative">
 							<label for="compose-bcc" class={labelClass}>Bcc (optional)</label>
 							<input
 								id="compose-bcc"
 								type="text"
 								autocomplete="off"
-								bind:value={composeBcc}
-								oninput={() => markDraftChanged()}
+								value={composeBcc}
+								oninput={(event) => handleRecipientInput('bcc', event.currentTarget.value)}
+								onfocus={() => openRecipientSuggestions('bcc')}
+								onblur={closeRecipientSuggestions}
 								class={inputClass}
 								disabled={sending}
 							/>
+							{#if recipientField === 'bcc' && recipientSuggestions.length > 0}
+								<div class="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+									{#each recipientSuggestions as suggestion (suggestion.email)}
+										<button
+											type="button"
+											class="block w-full rounded-lg px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+											onmousedown={(event) => event.preventDefault()}
+											onclick={() => appendRecipientSuggestion('bcc', suggestion)}
+										>
+											<span class="block font-medium">{suggestion.name ?? suggestion.email}</span>
+											<span class="block text-xs text-slate-500 dark:text-slate-400">
+												{suggestion.email} · used {suggestion.use_count}×
+											</span>
+										</button>
+									{/each}
+								</div>
+							{/if}
 						</div>
 						<div class="md:col-span-2">
 							<div class="flex flex-wrap items-center justify-between gap-2">

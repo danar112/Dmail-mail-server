@@ -22,6 +22,7 @@ use base64::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sqlx::Row;
 use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -30,6 +31,7 @@ use crate::{
     admin::map_stalwart_error,
     antiabuse::AntiAbuseLimits,
     crypto::random_bytes,
+    doctor::format_rfc3339,
     error::ApiError,
     mail::VerifiedMailbox,
     mail_labels::{LABEL_KEYWORD_PREFIX, find_label_keyword, label_not_found},
@@ -46,6 +48,9 @@ const MAX_BULK_MESSAGES: usize = 100;
 const MAX_THREAD_MESSAGES: usize = 100;
 const MAX_RECIPIENTS_HARD: usize = 1000;
 const MAX_EMAIL_ADDRESS_LENGTH: usize = 254;
+const DEFAULT_RECIPIENT_SUGGESTIONS: usize = 10;
+const MAX_RECIPIENT_SUGGESTIONS: usize = 20;
+const MAX_RECIPIENT_QUERY_LENGTH: usize = 100;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct AttachmentUpload {
@@ -147,6 +152,25 @@ pub(crate) struct SaveDraftResponse {
     id: String,
     saved_at: String,
     attachments: Vec<AttachmentItem>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RecipientSuggestionQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RecipientSuggestion {
+    email: String,
+    name: Option<String>,
+    last_used_at: String,
+    use_count: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RecipientSuggestionListResponse {
+    items: Vec<RecipientSuggestion>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -744,10 +768,145 @@ pub(crate) async fn send_message(
     {
         tracing::warn!(error = ?error, "message sent but the previous draft could not be removed");
     }
+    if let Err(error) = record_recipient_history(
+        &state.db,
+        &mailbox.account_id,
+        &mailbox.email,
+        &to,
+        &cc,
+        &bcc,
+    )
+    .await
+    {
+        tracing::warn!(%error, "message sent but recipient history could not be updated");
+    }
 
     Ok(Json(SendMessageResponse {
         message: "Message sent.".to_owned(),
     }))
+}
+
+pub(crate) async fn list_recipient_suggestions(
+    State(state): State<AppState>,
+    mailbox: VerifiedMailbox,
+    query: Result<Query<RecipientSuggestionQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<RecipientSuggestionListResponse>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::bad_request("Query parameters are invalid."))?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_RECIPIENT_SUGGESTIONS)
+        .clamp(1, MAX_RECIPIENT_SUGGESTIONS);
+    let search = query
+        .q
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(search) = &search
+        && search.chars().count() > MAX_RECIPIENT_QUERY_LENGTH
+    {
+        return Err(ApiError::bad_request(format!(
+            "Recipient search must be at most {MAX_RECIPIENT_QUERY_LENGTH} characters."
+        )));
+    }
+    let rows = if let Some(search) = search {
+        let pattern = format!("%{}%", escape_like_pattern(&search.to_lowercase()));
+        sqlx::query(
+            "SELECT email, name, last_used_at, use_count
+             FROM mailbox_recipient_history
+             WHERE account_id = ?
+               AND (lower(email) LIKE ? ESCAPE '\\'
+                    OR lower(COALESCE(name, '')) LIKE ? ESCAPE '\\')
+             ORDER BY last_used_at DESC, use_count DESC, email
+             LIMIT ?",
+        )
+        .bind(&mailbox.account_id)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit as i64)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT email, name, last_used_at, use_count
+             FROM mailbox_recipient_history
+             WHERE account_id = ?
+             ORDER BY last_used_at DESC, use_count DESC, email
+             LIMIT ?",
+        )
+        .bind(&mailbox.account_id)
+        .bind(limit as i64)
+        .fetch_all(&state.db)
+        .await?
+    };
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            Ok(RecipientSuggestion {
+                email: row.try_get("email")?,
+                name: row.try_get("name")?,
+                last_used_at: row.try_get("last_used_at")?,
+                use_count: row.try_get("use_count")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok(Json(RecipientSuggestionListResponse { items }))
+}
+
+fn escape_like_pattern(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+async fn record_recipient_history(
+    db: &sqlx::SqlitePool,
+    account_id: &str,
+    own_email: &str,
+    to: &[Value],
+    cc: &[Value],
+    bcc: &[Value],
+) -> Result<(), sqlx::Error> {
+    let own_email = own_email.to_ascii_lowercase();
+    let used_at = format_rfc3339(SystemTime::now());
+    let mut seen = HashSet::new();
+    for recipient in to.iter().chain(cc.iter()).chain(bcc.iter()) {
+        let Some(email) = recipient.get("email").and_then(Value::as_str) else {
+            continue;
+        };
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty()
+            || email.len() > MAX_EMAIL_ADDRESS_LENGTH
+            || email == own_email
+            || !seen.insert(email.clone())
+        {
+            continue;
+        }
+        let name = recipient
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(200).collect::<String>());
+        sqlx::query(
+            "INSERT INTO mailbox_recipient_history (account_id, email, name, last_used_at, use_count)
+             VALUES (?, ?, ?, ?, 1)
+             ON CONFLICT(account_id, email) DO UPDATE SET
+                 name = COALESCE(excluded.name, mailbox_recipient_history.name),
+                 last_used_at = excluded.last_used_at,
+                 use_count = mailbox_recipient_history.use_count + 1",
+        )
+        .bind(account_id)
+        .bind(&email)
+        .bind(&name)
+        .bind(&used_at)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn save_draft(

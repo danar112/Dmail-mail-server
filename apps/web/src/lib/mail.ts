@@ -237,6 +237,17 @@ export type MailMessageDetail = MailMessageSummary & {
 	attachments: MailAttachment[];
 };
 
+export type MailRecipientSuggestion = {
+	email: string;
+	name: string | null;
+	last_used_at: string;
+	use_count: number;
+};
+
+export type MailRecipientSuggestionListResponse = {
+	items: MailRecipientSuggestion[];
+};
+
 export type MailMessageListResponse = {
 	items: MailMessageSummary[];
 	total: number;
@@ -512,6 +523,16 @@ export function fetchMailMessages(options: {
 	if (options.position !== undefined) params.set('position', String(options.position));
 	const query = params.toString();
 	return apiRequest<MailMessageListResponse>(`/api/v1/mail/messages${query ? `?${query}` : ''}`);
+}
+
+export function fetchRecipientSuggestions(
+	query = '',
+	limit = 10
+): Promise<MailRecipientSuggestionListResponse> {
+	const params = new URLSearchParams();
+	if (query.trim()) params.set('q', query.trim());
+	params.set('limit', String(limit));
+	return apiRequest<MailRecipientSuggestionListResponse>(`/api/v1/mail/recipients?${params}`);
 }
 
 export function fetchMailMessage(id: string): Promise<MailMessageDetail> {

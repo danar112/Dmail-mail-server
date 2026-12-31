@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.27] - 2026-12-31
+
+### Added
+
+- Add **webmail compose recent-recipient autocomplete** (MAIL-08):
+  - Migration `20261231000004_recipient_history.sql` adds `mailbox_recipient_history(account_id, email, name, last_used_at, use_count)` with a recent-use index. History is updated only after a successful webmail send, skips the mailbox's own address, deduplicates per message, keeps latest non-empty display name, and increments `use_count`.
+  - New authenticated endpoint `GET /api/v1/mail/recipients?q=&limit=` returns up to 20 (default 10) suggestions scoped to the signed-in Stalwart account, ordered by recent use/count; search is case-insensitive over email/display name, trims to 100 characters, and escapes SQL LIKE wildcards so `%`/`_` are literal. Includes `name`, `last_used_at`, and `use_count`.
+  - Webmail compose To/Cc/Bcc inputs show a debounced suggestion dropdown (180 ms, request de-dup) with display name/email/use count; selecting inserts a properly formatted recipient into the current comma-separated field. Suggestions are per mailbox and never shared across accounts.
+  - Extend the existing webmail integration test with history recording, ordering/name/use-count assertions, case-insensitive filtering, literal `%` wildcard handling, 100-character query validation, and cross-account isolation. Rust suite remains 165 tests (100 unit, 52 auth, 8 HTTP/SPA, 5 setup); Python suite remains 62 tests.
+- Publish the `0.4.0-alpha.27` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.27-local-rootless.{md,json}`): idle **125.37 MiB** mean total (Stalwart 119.64 + Dmail 5.73), load **119.64 MiB** mean total (Stalwart 111.22 + Dmail 8.42), peak 121.75 MiB, 120 requests / 0 errors; all budgets and checks passed and baseline updated.
+- Live validation: on the built image, a real webmail send to `Friend Person <friend@example.test>, other@example.test` recorded both recipients with shared send timestamp, ordered suggestions email-stably with display name/use_count, case-insensitive filter worked, and `%` was treated literally (plus nonexistent path rejected in prior tests). Web build and svelte-check passed.
+- Update README, `docs/INSTALL.md`, architecture, threat model version, and CHANGELOG. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.27`.
+
 ## [0.4.0-alpha.26] - 2026-12-31
 
 ### Added

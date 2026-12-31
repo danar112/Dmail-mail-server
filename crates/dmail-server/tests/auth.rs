@@ -6631,6 +6631,52 @@ async fn webmail_lists_reads_sends_and_manages_messages() {
         assert_eq!(outgoing["cc"].as_array().map(Vec::len), Some(1));
         assert_eq!(outgoing["from"][0]["email"], "alice@example.com");
     }
+    let recipients = app
+        .send(Method::GET, "/api/v1/mail/recipients", None, &[])
+        .await;
+    assert_eq!(recipients.status, StatusCode::OK, "{:?}", recipients.json);
+    let suggested: Vec<&str> = recipients.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["email"].as_str().unwrap())
+        .collect();
+    assert_eq!(suggested, vec!["bob@example.net", "carol@example.net"]);
+    let bob = recipients.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["email"] == "bob@example.net")
+        .unwrap();
+    assert_eq!(bob["name"], "Bob");
+    assert_eq!(bob["use_count"], 1);
+    let filtered = app
+        .send(Method::GET, "/api/v1/mail/recipients?q=Carol", None, &[])
+        .await;
+    assert_eq!(filtered.status, StatusCode::OK);
+    assert_eq!(filtered.json["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filtered.json["items"][0]["email"], "carol@example.net");
+    let wildcard = app
+        .send(Method::GET, "/api/v1/mail/recipients?q=%25", None, &[])
+        .await;
+    assert_eq!(wildcard.status, StatusCode::OK);
+    assert_eq!(wildcard.json["items"].as_array().map(Vec::len), Some(0));
+    let long_query = format!("/api/v1/mail/recipients?q={}", "x".repeat(101));
+    let invalid_query = app.send(Method::GET, &long_query, None, &[]).await;
+    assert_eq!(invalid_query.status, StatusCode::BAD_REQUEST);
+    sqlx::query(
+        "INSERT INTO mailbox_recipient_history (account_id, email, name, use_count)
+         VALUES ('another-account', 'secret@example.net', 'Secret', 5)",
+    )
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let scoped = app
+        .send(Method::GET, "/api/v1/mail/recipients?q=secret", None, &[])
+        .await;
+    assert_eq!(scoped.status, StatusCode::OK);
+    assert_eq!(scoped.json["items"].as_array().map(Vec::len), Some(0));
+
     let sent_list = app
         .send(
             Method::GET,
@@ -10642,7 +10688,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.26");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.27");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -11118,7 +11164,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.26");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.27");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -11671,7 +11717,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.26");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.27");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");
