@@ -102,6 +102,16 @@ class RepositoryTrustTests(unittest.TestCase):
         self.assertIn("scripts/secret_scan.py", security)
         self.assertIn("contents: read", security)
 
+        compose = (ROOT / "compose.yaml").read_text()
+        for token in (
+            "driver: json-file",
+            "max-size: \"${DMAIL_LOG_MAX_SIZE:-10m}\"",
+            "max-file: \"${DMAIL_LOG_MAX_FILES:-5}\"",
+            "DMAIL_LOG_FORMAT: \"${DMAIL_LOG_FORMAT:-json}\"",
+        ):
+            self.assertIn(token, compose)
+        self.assertGreaterEqual(compose.count("driver: json-file"), 2)
+
         dependabot = (ROOT / ".github/dependabot.yml").read_text()
         for ecosystem in (
             "package-ecosystem: cargo",

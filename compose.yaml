@@ -5,6 +5,11 @@ services:
     image: stalwartlabs/stalwart:v1.3.2
     init: true
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "${DMAIL_LOG_MAX_SIZE:-10m}"
+        max-file: "${DMAIL_LOG_MAX_FILES:-5}"
     # The umask lets Dmail's shared group delete old Stalwart backup files
     # when backup retention runs.
     entrypoint:
@@ -32,6 +37,11 @@ services:
     image: "${DMAIL_IMAGE:-dmail-mail-server:local}"
     init: true
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "${DMAIL_LOG_MAX_SIZE:-10m}"
+        max-file: "${DMAIL_LOG_MAX_FILES:-5}"
     depends_on:
       stalwart:
         condition: service_started
@@ -50,6 +60,7 @@ services:
       DMAIL_NOTIFICATION_SMTP_HOST: stalwart
       DMAIL_NOTIFICATION_SMTP_PORT: "25"
       DMAIL_UPDATER_SOCKET: /run/dmail-updater/updater.sock
+      DMAIL_LOG_FORMAT: "${DMAIL_LOG_FORMAT:-json}"
     ports:
       - "127.0.0.1:${DMAIL_HTTP_PORT:-8080}:8080"
     volumes:

@@ -11,6 +11,7 @@ mod db;
 pub mod diagnostics;
 pub mod doctor;
 mod error;
+pub mod logging;
 mod logs;
 mod mail;
 mod mail_labels;
@@ -39,10 +40,7 @@ use axum::{
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    trace::TraceLayer,
-};
+use tower_http::services::{ServeDir, ServeFile};
 
 pub use admin::{run_audit_retention_tick, spawn_audit_retention_scheduler};
 mod backup_crypto;
@@ -432,5 +430,7 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
         router = router.fallback_service(ServeDir::new(web_dir).fallback(ServeFile::new(fallback)));
     }
 
-    router.layer(TraceLayer::new_for_http()).with_state(state)
+    router
+        .layer(axum::middleware::from_fn(logging::request_context))
+        .with_state(state)
 }

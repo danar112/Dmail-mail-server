@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.22] - 2026-12-31
+
+### Added
+
+- Add **structured operational logs, request correlation, and log rotation** (NFR-11):
+  - New `crates/dmail-server/src/logging.rs` adds `DMAIL_LOG_FORMAT=json|text` parsing (JSON default) and installs newline-delimited JSON logs via `tracing-subscriber`'s `json` feature (new `tracing-serde` dependency added to `Cargo.lock`/`NOTICE`) with flattened event fields, or the existing text format when `text` is selected. Invalid format values fail startup clearly.
+  - Add request correlation middleware replacing the default `TraceLayer`: validates client `X-Request-Id` (1–64 ASCII letters/digits/`.`/`_`/`-`), generates a secure ID when missing/invalid, stores it in request extensions, creates an `http_request` tracing span, echoes `X-Request-Id` on every response, and records structured completion events with `request_id`, `method`, path-only (no query string), `status`, and `latency_ms`. Completion logs never include request bodies, headers, cookies, or email content; reads/health checks log at DEBUG, mutating API calls and slow requests (≥1 s) at INFO, 4xx at WARN, and 5xx at ERROR.
+  - Compose configures Docker `json-file` log rotation for both `stalwart` and `dmail` (`DMAIL_LOG_MAX_SIZE=10m`, `DMAIL_LOG_MAX_FILES=5` defaults), passes `DMAIL_LOG_FORMAT` to Dmail, and `.env.example`/`scripts/setup.sh` persist and validate `DMAIL_LOG_FORMAT`, `DMAIL_LOG_MAX_SIZE`, and `DMAIL_LOG_MAX_FILES` for new and existing env files.
+  - Diagnostics capture continues to record redacted structured events (including request IDs on completion events) without changing bundle schema.
+- Add 5 unit tests in `logging` (format parsing, request-ID validation/generation, JSON event field structure, layer compilation) and an HTTP integration test covering generated IDs, valid header echo, invalid/oversized replacement, and API 404 responses. Rust suite is now 162 tests (97 unit, 52 auth integration, 8 HTTP/SPA, 5 setup); Python suite remains 52 tests.
+- Publish the `0.4.0-alpha.22` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.22-local-rootless.md` + `.json`): idle **124.75 MiB** mean total (Stalwart 119.52 + Dmail 5.23), load **128.52 MiB** mean total (Stalwart 120.66 + Dmail 7.86), peak 131.22 MiB, 111 requests / 0 errors; all budgets and checks passed and baseline updated.
+- Live validation on real Stalwart v1.3.2: verified JSON logs from the built container, generated/echoed/invalid `X-Request-Id` behavior, 404 request log with path only and no leaked query string, and Docker log rotation config (`10m`/`5`) for both containers.
+- Update `README.md`, `docs/INSTALL.md` (structured logs/request IDs section), `docs/architecture.md`, `docs/threat-model.md` (T17), landing page, `.env.example`, Compose, setup script, NOTICE, and CHANGELOG.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.22`.
+- Remove the unused `trace` feature from the `tower-http` dependency now that request logging uses Dmail's own correlation middleware.
+
 ## [0.4.0-alpha.21] - 2026-12-31
 
 ### Added

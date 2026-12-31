@@ -429,3 +429,90 @@ async fn web_client_serves_index_assets_and_spa_fallback() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["code"], "not_found");
 }
+
+#[tokio::test]
+async fn request_ids_are_generated_validated_and_echoed() {
+    let router = test_app(None).await;
+
+    let (status, headers, _) = send_text(
+        router.clone(),
+        Method::GET,
+        "/healthz?token=should-not-be-logged",
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let generated = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .expect("generated request id header")
+        .to_owned();
+    assert!(dmail_server::logging::valid_request_id(&generated));
+    assert!(generated.len() <= 64);
+
+    let (status, headers, _) = send_text(
+        router.clone(),
+        Method::GET,
+        "/healthz",
+        "",
+        &[("x-request-id", "client-request_123.abc")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok()),
+        Some("client-request_123.abc")
+    );
+
+    let (status, headers, _) = send_text(
+        router.clone(),
+        Method::GET,
+        "/healthz",
+        "",
+        &[("x-request-id", "invalid id with spaces")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let replaced = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .expect("invalid request id should be replaced");
+    assert_ne!(replaced, "invalid id with spaces");
+    assert!(dmail_server::logging::valid_request_id(replaced));
+
+    let oversized = "a".repeat(65);
+    let (status, headers, _) = send_text(
+        router.clone(),
+        Method::GET,
+        "/healthz",
+        "",
+        &[("x-request-id", &oversized)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let replaced = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .expect("oversized request id should be replaced");
+    assert_ne!(replaced, oversized);
+    assert!(dmail_server::logging::valid_request_id(replaced));
+
+    let (status, headers, _) = send_text(
+        router,
+        Method::GET,
+        "/api/v1/unknown",
+        "",
+        &[("x-request-id", "api-request-42")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok()),
+        Some("api-request-42")
+    );
+}

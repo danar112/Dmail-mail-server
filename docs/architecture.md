@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.21`). It complements the product requirements and the
+(`0.4.0-alpha.22`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -112,6 +112,11 @@ The Rust crate lives in `crates/dmail-server/`.
   without calling Stalwart.
 - `diagnostics.rs` builds a redacted support bundle with recent captured logs,
   Doctor output, and whitelisted environment flags.
+- `logging.rs` configures text or JSON tracing output (`DMAIL_LOG_FORMAT`),
+  generates/validates `X-Request-Id`, opens `http_request` tracing spans with
+  request correlation, echoes the response header, and logs request completion
+  fields without query strings or bodies. `lib.rs` installs it as the outer
+  HTTP middleware; Compose applies `json-file` log rotation.
 
 SQL migrations live in `crates/dmail-server/migrations/` and are embedded into
 the binary with `sqlx::migrate!`.

@@ -1,7 +1,7 @@
 # Threat Model
 
 This threat model covers the Dmail Mail Server repository, container stack, and
-host-side updater as of `0.4.0-alpha.21`. It is intentionally practical: each
+host-side updater as of `0.4.0-alpha.22`. It is intentionally practical: each
 item lists the relevant assets, trust boundary, mitigations already implemented,
 and residual risk. It is reviewed when a new privileged feature, integration,
 or release channel is added.
@@ -104,7 +104,7 @@ Reverse proxy + public mail ports
 | T14 | Dependency or build-pipeline supply chain compromise | Dependabot updates, CodeQL analysis, local secret scan, pinned runtime image version/digest, release workflow validation, multi-arch build, SBOM/provenance attestations, signed release manifest with production key stored only in Actions secret | No full reproducible build or independent binary audit; upstream crates/actions can be compromised before detection; action references use major tags rather than commit SHAs |
 | T15 | Gossip/abuse of outbound mail or spoofing | Authenticated-only outbound, rate limits, SPF/DKIM/DMARC guidance, DNS/PTR Doctor checks, no open relay defaults, queue/log visibility | Deliverability depends on operator DNS/PTR/reputation; temporary Stalwart `452` throttles may queue rather than drop; no MTA-STS/DANE automation yet |
 | T16 | DNS/TLS misconfiguration or expired certificate | Doctor checks MX/SPF/DKIM/DMARC, A/AAAA, PTR, mail ports, TLS expiry, NTP, relay; notification monitor for certificate expiry; reverse-proxy examples | Operator error remains possible; no automatic certificate issuance inside Dmail; notifications cannot fire while Dmail itself is down |
-| T17 | Privacy exposure via admin logs/audit | Audit records contain actor/action metadata, not passwords; diagnostics and logs are bounded and redacted; UI shows sanitized messages | Mail server logs/Stalwart logs may contain addresses or subjects by upstream design; retention and access are operator responsibilities |
+| T17 | Privacy exposure via admin logs/audit | Audit records contain actor/action metadata, not passwords; diagnostics and logs are bounded and redacted; structured request logs include only validated request ID, method, path (no query string), status, and latency (no bodies/headers/cookies/email content); Compose rotates container logs; diagnostics bundle is redacted; UI shows sanitized messages | Mail server logs/Stalwart logs may contain addresses or subjects by upstream design; retention and access are operator responsibilities. Out-of-Compose deployments must configure equivalent log rotation. |
 | T18 | TLS private key exposure or stale certificate during renewal | Host-side deploy hook reads the operator's PEM files, validates pair/hostname/expiry locally, sends the key only to the loopback Stalwart management API with Bearer/basic auth, never prints or logs it, and stores only a SHA-256 cert fingerprint in `--if-changed` state (`0600`); reload uses `ReloadTlsCertificates` without Docker socket access | Host root/operator can read certificate files by design; loopback management token or Stalwart admin credential compromise exposes the API; CloudPanel end-to-end renewal validation remains pending real-server testing |
 
 ## Release pipeline threat notes

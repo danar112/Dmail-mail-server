@@ -12,7 +12,7 @@ const MIN_SETUP_TOKEN_LENGTH: usize = 16;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
+    init_tracing(dmail_server::logging::LogFormat::from_env()?)?;
 
     let bind_addr =
         std::env::var("DMAIL_BIND_ADDR").unwrap_or_else(|_| DEFAULT_BIND_ADDR.to_owned());
@@ -119,15 +119,24 @@ fn read_cookie_secure() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
-fn init_tracing() {
+fn init_tracing(
+    format: dmail_server::logging::LogFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("dmail_server=info,tower_http=info"));
     let capture = dmail_server::diagnostics::init_log_capture();
-    tracing_subscriber::registry()
+    let registry = tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer())
-        .with(dmail_server::diagnostics::capture_layer(capture))
-        .init();
+        .with(dmail_server::diagnostics::capture_layer(capture));
+    match format {
+        dmail_server::logging::LogFormat::Json => registry
+            .with(dmail_server::logging::json_format_layer())
+            .try_init()?,
+        dmail_server::logging::LogFormat::Text => {
+            registry.with(tracing_subscriber::fmt::layer()).try_init()?
+        }
+    }
+    Ok(())
 }
 
 async fn shutdown_signal() {

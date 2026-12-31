@@ -250,6 +250,7 @@ dependencies and commit the result.
 | tracing-attributes | 0.1.32 | MIT | <https://github.com/tokio-rs/tracing> |
 | tracing-core | 0.1.37 | MIT | <https://github.com/tokio-rs/tracing> |
 | tracing-log | 0.2.0 | MIT | <https://github.com/tokio-rs/tracing> |
+| tracing-serde | 0.2.1 | MIT | <https://github.com/tokio-rs/tracing> |
 | tracing-subscriber | 0.3.24 | MIT | <https://github.com/tokio-rs/tracing> |
 | try-lock | 0.2.5 | MIT | <https://github.com/seanmonstar/try-lock> |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | <https://github.com/paholg/typenum> |
