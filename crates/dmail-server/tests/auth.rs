@@ -8797,6 +8797,8 @@ async fn backup_local_run_snapshots_sqlite_prunes_retention_and_handles_failures
     assert_eq!(initial.json["settings"]["schedule_hours"], 6);
     assert_eq!(initial.json["settings"]["retention_count"], 28);
     assert_eq!(initial.json["settings"]["s3_secret_key_set"], false);
+    assert_eq!(initial.json["settings"]["encryption_enabled"], false);
+    assert_eq!(initial.json["settings"]["encryption_key_set"], false);
     assert_eq!(initial.json["runs"].as_array().map(Vec::len), Some(0));
     assert_eq!(initial.json["running"], false);
     assert!(initial.json["next_run_at"].is_string());
@@ -9296,6 +9298,230 @@ async fn backup_s3_settings_test_connection_run_and_prune_artifacts() {
         .find(|auth| auth.contains("super-secret-s3-key"));
     assert!(stray_key.is_none());
 
+    let _ = std::fs::remove_dir_all(&backup_root);
+}
+
+#[tokio::test]
+async fn backup_encryption_encrypts_local_artifacts_and_restores_with_key() {
+    let (stalwart_url, _fake_stalwart) = spawn_fake_stalwart_with_state().await;
+    let backup_root = temp_test_dir("backup-encrypted-local");
+    let mut app = TestApp::with_stalwart_and_backups(&stalwart_url, &backup_root).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let base_payload = json!({
+        "enabled": true,
+        "target": "local",
+        "schedule_hours": 6,
+        "retention_count": 2,
+        "encryption_enabled": true
+    });
+    let missing_key = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(base_payload.clone()),
+        )
+        .await;
+    assert_eq!(
+        missing_key.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        missing_key.json
+    );
+    assert!(
+        missing_key.json["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("64-character hex")
+    );
+    let mut bad_key_payload = base_payload.clone();
+    bad_key_payload["encryption_key"] = json!("not-a-valid-hex-key");
+    let bad_key = app
+        .send_csrf(Method::PUT, "/api/v1/admin/backups", Some(bad_key_payload))
+        .await;
+    assert_eq!(
+        bad_key.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        bad_key.json
+    );
+
+    let key_hex = "9f".repeat(32);
+    let mut payload = base_payload;
+    payload["encryption_key"] = json!(key_hex);
+    let saved = app
+        .send_csrf(Method::PUT, "/api/v1/admin/backups", Some(payload))
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+    assert_eq!(saved.json["settings"]["encryption_enabled"], true);
+    assert_eq!(saved.json["settings"]["encryption_key_set"], true);
+    assert!(!saved.json.to_string().contains(&key_hex));
+    let stored_key: Option<String> =
+        sqlx::query_scalar("SELECT encryption_key_encrypted FROM backup_settings WHERE id = 1")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    let stored_key = stored_key.expect("encryption key should be stored encrypted");
+    assert!(stored_key.starts_with("v1:"));
+    assert!(!stored_key.contains(&key_hex));
+    let fetched = app
+        .send(Method::GET, "/api/v1/admin/backups", None, &[])
+        .await;
+    assert!(!fetched.json.to_string().contains(&key_hex));
+    assert!(!fetched.json.to_string().contains(&stored_key));
+
+    let started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{:?}", started.json);
+    let run_id = started.json["id"].as_i64().expect("run id");
+    let run = wait_for_backup_run(&mut app, run_id).await;
+    assert_eq!(run["status"], "success", "{run}");
+    let stalwart_name = run["stalwart_backup_name"].as_str().expect("stalwart name");
+    let snapshot_name = run["sqlite_backup_name"].as_str().expect("snapshot name");
+    assert!(snapshot_name.ends_with(".db.enc"), "{snapshot_name}");
+    let stalwart_dir = backup_root.join("stalwart").join(stalwart_name);
+    assert!(stalwart_dir.join("manifest.json.enc").exists());
+    assert!(stalwart_dir.join("data/chunk.bin.enc").exists());
+    assert!(!stalwart_dir.join("manifest.json").exists());
+    assert!(!stalwart_dir.join("data/chunk.bin").exists());
+    let snapshot_path = backup_root.join("dmail").join(snapshot_name);
+    let snapshot_bytes = std::fs::read(&snapshot_path).expect("snapshot should exist");
+    assert!(snapshot_bytes.starts_with(b"DMENC1\0\0"));
+    assert!(!snapshot_bytes.starts_with(b"SQLite format 3\0"));
+    let decrypt_dir = backup_root.join("decrypted-stalwart");
+    let (decrypted_bytes, files) = dmail_server::decrypt_stalwart_backup_directory(
+        &stalwart_dir,
+        &decrypt_dir,
+        &dmail_server::parse_backup_key(&key_hex).unwrap(),
+    )
+    .await
+    .expect("encrypted Stalwart backup should decrypt");
+    assert_eq!(files, 2);
+    assert!(decrypted_bytes > 0);
+    assert_eq!(
+        std::fs::read_to_string(decrypt_dir.join("manifest.json")).unwrap(),
+        format!("{{\"name\":\"{stalwart_name}\"}}")
+    );
+    assert_eq!(
+        std::fs::read(decrypt_dir.join("data/chunk.bin")).unwrap(),
+        vec![7_u8; 32]
+    );
+
+    let wrong_key = dmail_server::parse_backup_key(&"11".repeat(32)).unwrap();
+    let restore_dir = temp_test_dir("backup-encrypted-restore");
+    let wrong_target = restore_dir.join("wrong.db");
+    assert!(
+        dmail_server::restore_sqlite_snapshot_with_key(
+            &snapshot_path,
+            &wrong_target,
+            false,
+            Some(&wrong_key)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!wrong_target.exists());
+    let no_key_target = restore_dir.join("nokey.db");
+    assert!(
+        dmail_server::restore_sqlite_snapshot_with_key(&snapshot_path, &no_key_target, false, None)
+            .await
+            .is_err()
+    );
+    assert!(!no_key_target.exists());
+    let restored_path = restore_dir.join("restored.db");
+    let key = dmail_server::parse_backup_key(&key_hex).unwrap();
+    let restored_bytes = dmail_server::restore_sqlite_snapshot_with_key(
+        &snapshot_path,
+        &restored_path,
+        false,
+        Some(&key),
+    )
+    .await
+    .expect("encrypted SQLite snapshot should restore");
+    assert!(restored_bytes > 0);
+    let restored_bytes = std::fs::read(&restored_path).unwrap();
+    assert!(restored_bytes.starts_with(b"SQLite format 3\0"));
+    let pool = SqlitePool::connect(&format!("sqlite://{}", restored_path.display()))
+        .await
+        .expect("restored database should open");
+    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admins")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(admins, 1);
+    pool.close().await;
+
+    let _ = std::fs::remove_dir_all(&restore_dir);
+    let _ = std::fs::remove_dir_all(&backup_root);
+}
+
+#[tokio::test]
+async fn backup_encryption_stages_and_uploads_encrypted_s3_artifacts() {
+    let (stalwart_url, _fake_stalwart) = spawn_fake_stalwart_with_state().await;
+    let (s3_endpoint, fake_s3) = spawn_fake_s3().await;
+    let backup_root = temp_test_dir("backup-encrypted-s3");
+    let mut app = TestApp::with_stalwart_and_backups(&stalwart_url, &backup_root).await;
+    app.setup_admin().await;
+    app.login_ok().await;
+    complete_totp_enrollment(&mut app).await;
+
+    let key_hex = "c3".repeat(32);
+    let saved = app
+        .send_csrf(
+            Method::PUT,
+            "/api/v1/admin/backups",
+            Some(json!({
+                "enabled": true,
+                "target": "s3",
+                "schedule_hours": 6,
+                "retention_count": 1,
+                "s3_endpoint": s3_endpoint,
+                "s3_region": "us-east-1",
+                "s3_bucket": "dmail-test",
+                "s3_prefix": "team/enc",
+                "s3_access_key": "test-access",
+                "s3_secret_key": "super-secret-s3-key",
+                "encryption_enabled": true,
+                "encryption_key": key_hex
+            })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.json);
+
+    let started = app
+        .send_csrf(Method::POST, "/api/v1/admin/backups/run", None)
+        .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{:?}", started.json);
+    let run_id = started.json["id"].as_i64().expect("run id");
+    let run = wait_for_backup_run(&mut app, run_id).await;
+    assert_eq!(run["status"], "success", "{run}");
+    let stalwart_name = run["stalwart_backup_name"].as_str().expect("stalwart name");
+    let snapshot_name = run["sqlite_backup_name"].as_str().expect("snapshot name");
+    assert!(snapshot_name.ends_with(".db.enc"), "{snapshot_name}");
+    let manifest_key = format!("dmail-test/team/enc/stalwart/{stalwart_name}/manifest.json.enc");
+    let chunk_key = format!("dmail-test/team/enc/stalwart/{stalwart_name}/data/chunk.bin.enc");
+    let snapshot_key = format!("dmail-test/team/enc/dmail/{snapshot_name}");
+    {
+        let objects = fake_s3.objects.lock().expect("fake S3 objects lock");
+        for key in [&manifest_key, &chunk_key, &snapshot_key] {
+            let value = objects.get(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(value.starts_with(b"DMENC1\0\0"), "{key} is not encrypted");
+        }
+        assert!(
+            !objects
+                .keys()
+                .any(|key| key.ends_with("manifest.json") || key.ends_with(".db")),
+            "plaintext objects must not be uploaded: {:?}",
+            objects.keys().collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        !backup_root.join("stalwart").join(stalwart_name).exists(),
+        "local staging directory should be removed after upload"
+    );
     let _ = std::fs::remove_dir_all(&backup_root);
 }
 
@@ -10406,7 +10632,7 @@ async fn diagnostics_bundle_redacts_logs_secrets_and_emails() {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.json);
     let bundle = &response.json;
     assert_eq!(bundle["bundle_version"], 1);
-    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.19");
+    assert_eq!(bundle["dmail"]["version"], "0.4.0-alpha.20");
     assert_eq!(bundle["dmail"]["setup_completed"], true);
     assert_eq!(bundle["dmail"]["stalwart_configured"], true);
     assert_eq!(bundle["counts"]["admins"], 1);
@@ -10882,7 +11108,7 @@ async fn update_center_policy_defaults_permissions_and_audit() {
         .send(Method::GET, "/api/v1/admin/updates", None, &[])
         .await;
     assert_eq!(initial.status, StatusCode::OK, "{:?}", initial.json);
-    assert_eq!(initial.json["current_version"], "0.4.0-alpha.19");
+    assert_eq!(initial.json["current_version"], "0.4.0-alpha.20");
     assert_eq!(initial.json["update_available"], false);
     assert_eq!(initial.json["policy"]["enabled"], true);
     assert_eq!(initial.json["policy"]["mode"], "notify_only");
@@ -11435,7 +11661,7 @@ async fn update_apply_requires_compatible_updater_and_records_run() {
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.json);
     let runs = applied.json["runs"].as_array().expect("runs array");
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.19");
+    assert_eq!(runs[0]["from_version"], "0.4.0-alpha.20");
     assert_eq!(runs[0]["to_version"], "0.4.0");
     assert_eq!(runs[0]["trigger"], "manual");
     assert_eq!(runs[0]["status"], "requested");

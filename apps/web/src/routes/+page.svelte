@@ -70,7 +70,7 @@
 		{
 			title: 'Backups you can restore',
 			description:
-				'Application-consistent local and S3-compatible backups, configurable retention, and a documented restore path tested before release.',
+				'Application-consistent local and S3-compatible backups with optional client-side ChaCha20-Poly1305 encryption, configurable retention, and a documented restore/decrypt path.',
 			icon: 'M3 4h18v5H3zM5 9v11h14V9M10 13h4'
 		},
 		{

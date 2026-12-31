@@ -45,7 +45,14 @@ use tower_http::{
 };
 
 pub use admin::{run_audit_retention_tick, spawn_audit_retention_scheduler};
-pub use backup::{restore_sqlite_snapshot, snapshot_sqlite_database, spawn_backup_scheduler};
+mod backup_crypto;
+pub use backup::{
+    restore_sqlite_snapshot, restore_sqlite_snapshot_with_key, snapshot_sqlite_database,
+    spawn_backup_scheduler,
+};
+pub use backup_crypto::{
+    decrypt_backup_directory as decrypt_stalwart_backup_directory, parse_backup_key,
+};
 pub use crypto::MasterKey;
 pub use db::{connect_database, connect_in_memory_database};
 use doctor::DoctorSettings;

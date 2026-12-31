@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0-alpha.20] - 2026-12-31
+
+### Added
+
+- Add optional **client-side backup encryption** (`DMENC1`):
+  - New `backup_crypto.rs` implements authenticated ChaCha20-Poly1305 encryption with a 24-byte header (magic, original size, chunk size, random 4-byte nonce prefix) and independently authenticated 1 MiB chunks (per-chunk nonce + AAD binding header and chunk index); 64-hex keys are parsed/validated, files get mode `0600`, tampering/truncation/trailing data/wrong keys are rejected, and directory helpers encrypt files in place (`.enc`) and decrypt into a clean output tree with path-traversal/symlink guards.
+  - Migration `20261231000003_backup_encryption.sql` adds `encryption_enabled` and `encryption_key_encrypted` to `backup_settings`.
+  - `GET`/`PUT /api/v1/admin/backups` returns `encryption_enabled`/`encryption_key_set`; PUT validates that enabling requires a stored/provided 64-hex key, stores the key encrypted under `DMAIL_MASTER_KEY`, never returns/logs it, and records only key-set booleans in `backup.settings_updated` audit metadata.
+  - Local runs encrypt the Dmail SQLite snapshot (`.db.enc`) and each Stalwart backup file (`.enc`) before completion; S3 encrypted runs stage Stalwart output on the shared volume, encrypt, upload all files under `<prefix>stalwart/<name>/`, and remove the staging directory (with S3/local cleanup on failure). Unencrypted runs remain unchanged.
+  - `/admin` → **Backup & restore** adds the **Client-side backup encryption** fieldset with enable checkbox, 64-hex key input (leave blank to keep stored key), and browser-side **Generate key** button with clear warnings to store the key outside the server.
+  - CLI: `dmail backup restore-sqlite ... [--key-file PATH]` transparently decrypts `DMENC1` snapshots (or `DMAIL_BACKUP_ENCRYPTION_KEY`), new `dmail backup decrypt-stalwart --from DIR --output DIR [--key-file PATH]` decrypts Stalwart backup directories, and `DMAIL_BACKUP_ENCRYPTION_KEY` is documented. Help text/usage updated.
+- Publish the `0.4.0-alpha.20` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.20-local-rootless.md` + `.json`): idle **105.13 MiB** mean total (Stalwart 99.87 + Dmail 5.25), load **111.47 MiB** mean total (Stalwart 102.99 + Dmail 8.49), peak 114.34 MiB, 112 requests / 0 errors; all budgets and baseline checks passed and baseline updated. Live validation also confirmed real Stalwart encrypted local backup artifacts, encrypted SQLite restore/decrypt via CLI, and rejection of a wrong key.
+- Add 4 unit tests in `backup_crypto` (key parsing, multi-chunk/empty round-trip, tamper/truncation/trailing-data/magic rejection, directory tree round-trip) and 2 integration tests covering settings validation/key secrecy, local encrypted artifacts + decrypt/restore (wrong/missing key rejection), and encrypted S3 staging/upload without plaintext objects. Rust suite is now 156 tests (92 unit, 52 auth integration, 7 HTTP/SPA, 5 setup); Python suite remains 45 tests.
+- Update `README.md`, `docs/INSTALL.md` (encryption setup, encrypted restore/decrypt runbooks, key-loss warnings), `docs/architecture.md`, `docs/threat-model.md` (T9), landing page, and `CHANGELOG.md`.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.20`.
+
 ## [0.4.0-alpha.19] - 2026-12-31
 
 ### Added

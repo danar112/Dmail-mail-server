@@ -201,6 +201,9 @@
 	let backupS3AccessKey = $state('');
 	let backupS3SecretKey = $state('');
 	let backupS3SecretSet = $state(false);
+	let backupEncryptionEnabled = $state(false);
+	let backupEncryptionKey = $state('');
+	let backupEncryptionKeySet = $state(false);
 	let backupPollTimer: ReturnType<typeof setTimeout> | null = null;
 
 	let notifications = $state<NotificationDashboard | null>(null);
@@ -1268,6 +1271,9 @@
 		backupS3AccessKey = data.settings.s3_access_key ?? '';
 		backupS3SecretKey = '';
 		backupS3SecretSet = data.settings.s3_secret_key_set;
+		backupEncryptionEnabled = data.settings.encryption_enabled;
+		backupEncryptionKey = '';
+		backupEncryptionKeySet = data.settings.encryption_key_set;
 		if (data.running) {
 			scheduleBackupPoll();
 		} else if (backupPollTimer) {
@@ -1311,6 +1317,12 @@
 		}
 	}
 
+	function generateBackupEncryptionKey(): void {
+		const bytes = new Uint8Array(32);
+		crypto.getRandomValues(bytes);
+		backupEncryptionKey = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+	}
+
 	async function handleSaveBackup(event: SubmitEvent) {
 		event.preventDefault();
 		backupFormError = '';
@@ -1331,6 +1343,15 @@
 				365
 			);
 			if (backupTarget === 's3') validateBackupS3Fields();
+			const encryptionKey = backupEncryptionKey.trim();
+			if (encryptionKey && !/^[0-9a-fA-F]{64}$/.test(encryptionKey)) {
+				throw new Error('Backup encryption key must be exactly 64 hexadecimal characters.');
+			}
+			if (backupEncryptionEnabled && !backupEncryptionKeySet && !encryptionKey) {
+				throw new Error(
+					'Enter a 64-character hex backup encryption key or generate a new one before enabling encryption.'
+				);
+			}
 			const input: Parameters<typeof updateBackupSettings>[0] = {
 				enabled: backupEnabled,
 				target: backupTarget,
@@ -1340,9 +1361,11 @@
 				s3_region: backupS3Region.trim() || 'us-east-1',
 				s3_bucket: backupS3Bucket.trim(),
 				s3_prefix: backupS3Prefix.trim(),
-				s3_access_key: backupS3AccessKey.trim()
+				s3_access_key: backupS3AccessKey.trim(),
+				encryption_enabled: backupEncryptionEnabled
 			};
 			if (backupS3SecretKey) input.s3_secret_key = backupS3SecretKey;
+			if (encryptionKey) input.encryption_key = encryptionKey;
 			backupSaving = true;
 			const saved = await updateBackupSettings(input);
 			applyBackupDashboard(saved);
@@ -4389,6 +4412,68 @@
 									</p>
 								</div>
 							</div>
+
+							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+									Client-side backup encryption
+								</legend>
+								<label
+									for="backup-encryption-enabled"
+									class="flex items-start gap-3 text-sm text-slate-700 dark:text-slate-200"
+								>
+									<input
+										id="backup-encryption-enabled"
+										type="checkbox"
+										bind:checked={backupEncryptionEnabled}
+										class="mt-0.5"
+										disabled={backupSaving || backupTesting}
+									/>
+									<span>
+										<span class="block font-medium">Encrypt backups before storage</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+											Encrypts every Stalwart backup file and Dmail SQLite snapshot with
+											ChaCha20-Poly1305 (DMENC1) before writing to the local volume or S3.
+											Keep the key somewhere safe outside the server: without it, encrypted
+											backups cannot be restored.
+										</span>
+									</span>
+								</label>
+								<div class="mt-4 grid gap-4 sm:grid-cols-2">
+									<div class="sm:col-span-2">
+										<label for="backup-encryption-key" class={labelClass}>Encryption key (64 hex characters)</label>
+										<div class="flex flex-wrap gap-2">
+											<input
+												id="backup-encryption-key"
+												type="password"
+												autocomplete="new-password"
+												autocapitalize="none"
+												spellcheck="false"
+												placeholder={backupEncryptionKeySet
+													? 'Leave blank to keep the stored key'
+													: '64 hex characters (openssl rand -hex 32)'}
+												bind:value={backupEncryptionKey}
+												class="min-w-0 flex-1 {inputClass}"
+												disabled={backupSaving || backupTesting}
+											/>
+											<button
+												type="button"
+												class={secondaryButtonClass}
+												disabled={backupSaving || backupTesting}
+												onclick={generateBackupEncryptionKey}
+											>
+												Generate key
+											</button>
+										</div>
+										{#if backupEncryptionKeySet}
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+												A backup encryption key is stored encrypted with the Dmail master key.
+												Leaving this blank keeps it. Rotating the key only affects future runs;
+												older backups still need the previous key.
+											</p>
+										{/if}
+									</div>
+								</div>
+							</fieldset>
 
 							{#if backupTarget === 'local'}
 								<div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs leading-5 text-slate-600 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-300">

@@ -4,12 +4,13 @@
 use std::{io::BufRead, path::PathBuf, process::ExitCode};
 
 use dmail_server::{
-    MasterKey, UpdateSettings, connect_database,
+    MasterKey, UpdateSettings, connect_database, decrypt_stalwart_backup_directory,
     doctor::{DoctorContext, DoctorSettings, render_doctor_text, run_doctor},
+    parse_backup_key,
     recovery::{
         RecoverableAdmin, disable_admin_totp, list_admins, reset_admin_password, unlock_admin,
     },
-    restore_sqlite_snapshot, snapshot_sqlite_database,
+    restore_sqlite_snapshot_with_key, snapshot_sqlite_database,
     stalwart::StalwartClient,
     updates::{UpdateCheckOutcome, cli_apply, cli_check, cli_status, render_status_text},
 };
@@ -23,7 +24,8 @@ Usage:
   dmail admin reset-password --email EMAIL [--password-stdin]
   dmail admin disable-2fa --email EMAIL
   dmail admin unlock --email EMAIL
-  dmail backup restore-sqlite --from PATH [--database PATH] [--force]
+  dmail backup restore-sqlite --from PATH [--database PATH] [--force] [--key-file PATH]
+  dmail backup decrypt-stalwart --from DIR --output DIR [--key-file PATH]
   dmail backup snapshot-sqlite --output PATH [--database PATH]
   dmail update status [--json]
   dmail update check [--json]
@@ -42,10 +44,13 @@ Commands:
                              revoke active sessions. The admin must enroll TOTP again.
             unlock           Clear a login lockout without changing password or 2FA.
   backup    Backup recovery helpers. Stop Dmail before restoring.
-            restore-sqlite   Validate a Dmail SQLite snapshot, then replace the target
-                             database. Refuses to overwrite an existing database unless
-                             --force is supplied. --database defaults to
+            restore-sqlite   Validate a Dmail SQLite snapshot (decrypting a DMENC1 file
+                             when a backup encryption key is supplied), then replace the
+                             target database. Refuses to overwrite an existing database
+                             unless --force is supplied. --database defaults to
                              DMAIL_DATABASE_PATH, or data/dmail.db.
+            decrypt-stalwart Decrypt a Stalwart backup directory whose files were encrypted
+                             by Dmail into an empty --output directory.
             snapshot-sqlite  Create a consistent VACUUM INTO snapshot of the Dmail
                              database at --output (must not already exist; mode 0600).
   update    Stable release update checks and updater requests.
@@ -58,6 +63,7 @@ Commands:
 Environment:
   DMAIL_DATABASE_PATH       SQLite database path (default: data/dmail.db)
   DMAIL_BACKUP_DIR          Shared backup directory (default: data/backups in local runs)
+  DMAIL_BACKUP_ENCRYPTION_KEY  64-hex backup encryption key (alternative to --key-file)
   DMAIL_STALWART_URL        Stalwart management API base URL
   DMAIL_STALWART_TOKEN      Stalwart management API token
   DMAIL_MAIL_HOSTNAME       Public mail hostname (default: mail.<domain>)
@@ -313,6 +319,23 @@ fn print_admin_table(admins: &[RecoverableAdmin]) {
     }
 }
 
+fn load_backup_key(path: Option<&std::path::Path>) -> Result<Option<[u8; 32]>, String> {
+    let raw = match path {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("Could not read key file {}: {error}", path.display()))?,
+        ),
+        None => std::env::var("DMAIL_BACKUP_ENCRYPTION_KEY").ok(),
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_backup_key(&raw).map(Some)
+}
+
 async fn run_backup_command(args: &[String]) -> ExitCode {
     let Some(subcommand) = args.first().map(String::as_str) else {
         eprintln!("Missing backup subcommand.\n\n{USAGE}");
@@ -322,7 +345,10 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    if !matches!(subcommand, "restore-sqlite" | "snapshot-sqlite") {
+    if !matches!(
+        subcommand,
+        "restore-sqlite" | "snapshot-sqlite" | "decrypt-stalwart"
+    ) {
         eprintln!("Unknown backup subcommand `{subcommand}`.\n\n{USAGE}");
         return ExitCode::from(2);
     }
@@ -330,11 +356,12 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
     let mut from: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut database: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
     let mut force = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].as_str() {
-            "--from" if subcommand == "restore-sqlite" => {
+            "--from" if matches!(subcommand, "restore-sqlite" | "decrypt-stalwart") => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("--from requires a path.\n\n{USAGE}");
@@ -346,7 +373,7 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
                 }
                 from = Some(PathBuf::from(value));
             }
-            "--output" if subcommand == "snapshot-sqlite" => {
+            "--output" if matches!(subcommand, "snapshot-sqlite" | "decrypt-stalwart") => {
                 index += 1;
                 let Some(value) = args.get(index) else {
                     eprintln!("--output requires a path.\n\n{USAGE}");
@@ -369,6 +396,18 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 database = Some(PathBuf::from(value));
+            }
+            "--key-file" if matches!(subcommand, "restore-sqlite" | "decrypt-stalwart") => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("--key-file requires a path.\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                if key_file.is_some() {
+                    eprintln!("--key-file can only be provided once.");
+                    return ExitCode::from(2);
+                }
+                key_file = Some(PathBuf::from(value));
             }
             "--force" if subcommand == "restore-sqlite" => force = true,
             "-h" | "--help" => {
@@ -413,8 +452,48 @@ async fn run_backup_command(args: &[String]) -> ExitCode {
         eprintln!("--from is required.\n\n{USAGE}");
         return ExitCode::from(2);
     };
+    if subcommand == "decrypt-stalwart" {
+        let Some(output) = output else {
+            eprintln!("--output is required.\n\n{USAGE}");
+            return ExitCode::from(2);
+        };
+        let key = match load_backup_key(key_file.as_deref()) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                eprintln!(
+                    "decrypt-stalwart requires --key-file PATH or DMAIL_BACKUP_ENCRYPTION_KEY."
+                );
+                return ExitCode::from(2);
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        };
+        return match decrypt_stalwart_backup_directory(&from, &output, &key).await {
+            Ok((bytes, files)) => {
+                println!(
+                    "Decrypted {files} files from {} into {} ({bytes} bytes).",
+                    from.display(),
+                    output.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
-    match restore_sqlite_snapshot(&from, &database, force).await {
+    let key = match load_backup_key(key_file.as_deref()) {
+        Ok(key) => key,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+    match restore_sqlite_snapshot_with_key(&from, &database, force, key.as_ref()).await {
         Ok(bytes) => {
             println!(
                 "Restored Dmail SQLite database {} from {} ({bytes} bytes).",

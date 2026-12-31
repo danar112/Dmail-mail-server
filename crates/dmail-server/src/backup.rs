@@ -20,6 +20,10 @@ use crate::{
     AppState,
     admin::require_superadmin,
     auth::{AuditEntry, VerifiedAdmin, insert_audit, verify_csrf},
+    backup_crypto::{
+        decrypt_backup_file, encrypt_backup_directory, encrypt_backup_file, is_encrypted_backup,
+        list_backup_files, parse_backup_key, temporary_backup_path,
+    },
     doctor::format_rfc3339,
     error::ApiError,
     s3::{S3Client, S3Config},
@@ -74,6 +78,8 @@ pub(crate) struct StoredBackupSettings {
     pub(crate) s3_prefix: String,
     pub(crate) s3_access_key: Option<String>,
     pub(crate) s3_secret_key_encrypted: Option<String>,
+    pub(crate) encryption_enabled: bool,
+    pub(crate) encryption_key_encrypted: Option<String>,
     pub(crate) updated_at: Option<String>,
 }
 
@@ -90,6 +96,8 @@ impl Default for StoredBackupSettings {
             s3_prefix: DEFAULT_S3_PREFIX.to_owned(),
             s3_access_key: None,
             s3_secret_key_encrypted: None,
+            encryption_enabled: false,
+            encryption_key_encrypted: None,
             updated_at: None,
         }
     }
@@ -107,6 +115,8 @@ pub(crate) struct BackupSettingsResponse {
     s3_prefix: String,
     s3_access_key: Option<String>,
     s3_secret_key_set: bool,
+    encryption_enabled: bool,
+    encryption_key_set: bool,
     updated_at: Option<String>,
 }
 
@@ -154,6 +164,10 @@ pub(crate) struct UpdateBackupRequest {
     s3_access_key: Option<String>,
     #[serde(default)]
     s3_secret_key: Option<String>,
+    #[serde(default)]
+    encryption_enabled: Option<bool>,
+    #[serde(default)]
+    encryption_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,6 +269,33 @@ pub(crate) async fn update_backups(
         }
         None => existing.s3_secret_key_encrypted.clone(),
     };
+    let encryption_enabled = payload
+        .encryption_enabled
+        .unwrap_or(existing.encryption_enabled);
+    let provided_encryption_key = payload
+        .encryption_key
+        .filter(|value| !value.trim().is_empty());
+    let encryption_key_encrypted = match provided_encryption_key {
+        Some(raw_key) => {
+            let parsed = parse_backup_key(&raw_key).map_err(ApiError::bad_request)?;
+            let normalized = data_encoding::HEXLOWER.encode(&parsed);
+            Some(
+                state
+                    .master_key
+                    .encrypt_secret(normalized.as_bytes())
+                    .map_err(|error| {
+                        tracing::error!(%error, "could not encrypt backup encryption key");
+                        ApiError::internal()
+                    })?,
+            )
+        }
+        None => existing.encryption_key_encrypted.clone(),
+    };
+    if encryption_enabled && encryption_key_encrypted.is_none() {
+        return Err(ApiError::bad_request(
+            "Enter a 64-character hex backup encryption key (generate one with `openssl rand -hex 32`).",
+        ));
+    }
 
     if payload.target == BackupTargetKind::S3 {
         if endpoint.is_none() {
@@ -284,6 +325,8 @@ pub(crate) async fn update_backups(
              s3_prefix = ?,
              s3_access_key = ?,
              s3_secret_key_encrypted = ?,
+             encryption_enabled = ?,
+             encryption_key_encrypted = ?,
              updated_by = ?,
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
          WHERE id = 1",
@@ -298,6 +341,8 @@ pub(crate) async fn update_backups(
     .bind(&prefix)
     .bind(&access_key)
     .bind(&secret_encrypted)
+    .bind(i64::from(encryption_enabled))
+    .bind(&encryption_key_encrypted)
     .bind(admin.admin_id)
     .execute(&mut *transaction)
     .await?;
@@ -312,7 +357,9 @@ pub(crate) async fn update_backups(
         "s3_bucket": bucket,
         "s3_prefix": prefix,
         "s3_access_key_set": access_key.is_some(),
-        "s3_secret_key_set": secret_encrypted.is_some()
+        "s3_secret_key_set": secret_encrypted.is_some(),
+        "encryption_enabled": encryption_enabled,
+        "encryption_key_set": encryption_key_encrypted.is_some()
     })
     .to_string();
     insert_audit(
@@ -523,6 +570,17 @@ pub async fn restore_sqlite_snapshot(
     target: &Path,
     force: bool,
 ) -> Result<u64, String> {
+    restore_sqlite_snapshot_with_key(source, target, force, None).await
+}
+
+/// Validate and restore a Dmail SQLite snapshot, transparently decrypting a
+/// `DMENC1` snapshot when a backup encryption key is supplied.
+pub async fn restore_sqlite_snapshot_with_key(
+    source: &Path,
+    target: &Path,
+    force: bool,
+    key: Option<&[u8; 32]>,
+) -> Result<u64, String> {
     let source_metadata = tokio::fs::metadata(source)
         .await
         .map_err(|error| format!("Could not read snapshot {}: {error}", source.display()))?;
@@ -545,6 +603,33 @@ pub async fn restore_sqlite_snapshot(
         }
     }
 
+    let decrypted_temp = if is_encrypted_backup(source).await? {
+        let key = key.ok_or_else(|| {
+            "Snapshot is encrypted; provide --key-file PATH or DMAIL_BACKUP_ENCRYPTION_KEY."
+                .to_owned()
+        })?;
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| format!("Could not create database directory: {error}"))?;
+        let temp = temporary_backup_path(parent)?;
+        if let Err(error) = decrypt_backup_file(source, &temp, key).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error);
+        }
+        Some(temp)
+    } else {
+        None
+    };
+    let effective_source = decrypted_temp.as_deref().unwrap_or(source);
+    let result = restore_plain_sqlite_snapshot(effective_source, target).await;
+    if let Some(temp) = decrypted_temp {
+        cleanup_local_file(&temp).await;
+    }
+    result
+}
+
+async fn restore_plain_sqlite_snapshot(source: &Path, target: &Path) -> Result<u64, String> {
     // Validate the snapshot before touching the live database.
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(source)
@@ -660,7 +745,8 @@ pub(crate) async fn load_settings(db: &SqlitePool) -> Result<StoredBackupSetting
     let row = sqlx::query(
         "SELECT enabled, target, schedule_hours, retention_count, s3_endpoint,
                 s3_region, s3_bucket, s3_prefix, s3_access_key,
-                s3_secret_key_encrypted, updated_at
+                s3_secret_key_encrypted, encryption_enabled, encryption_key_encrypted,
+                updated_at
          FROM backup_settings WHERE id = 1",
     )
     .fetch_optional(db)
@@ -679,6 +765,8 @@ pub(crate) async fn load_settings(db: &SqlitePool) -> Result<StoredBackupSetting
         s3_prefix: row.try_get("s3_prefix")?,
         s3_access_key: row.try_get("s3_access_key")?,
         s3_secret_key_encrypted: row.try_get("s3_secret_key_encrypted")?,
+        encryption_enabled: row.try_get::<i64, _>("encryption_enabled")? != 0,
+        encryption_key_encrypted: row.try_get("encryption_key_encrypted")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -695,6 +783,8 @@ fn settings_response(settings: StoredBackupSettings) -> BackupSettingsResponse {
         s3_prefix: settings.s3_prefix,
         s3_access_key: settings.s3_access_key,
         s3_secret_key_set: settings.s3_secret_key_encrypted.is_some(),
+        encryption_enabled: settings.encryption_enabled,
+        encryption_key_set: settings.encryption_key_encrypted.is_some(),
         updated_at: settings.updated_at,
     }
 }
@@ -873,6 +963,7 @@ async fn execute_backup(
         .stalwart
         .as_ref()
         .ok_or_else(|| "Stalwart is not configured; backups cannot run.".to_owned())?;
+    let encryption_key = decrypt_backup_key(state, settings)?;
     let target_config = build_stalwart_target(state, settings)?;
     let s3 = if settings.target == BackupTargetKind::S3 {
         Some(build_s3_client(state, settings)?)
@@ -885,15 +976,36 @@ async fn execute_backup(
         .await
         .map_err(|error| format!("Could not prepare Dmail snapshot directory: {error}"))?;
     let timestamp = compact_timestamp();
-    let filename = format!("dmail-{run_id}-{timestamp}.db");
-    let snapshot_path = snapshot_dir.join(&filename);
-    snapshot_database(&state.db, &snapshot_path).await?;
-    remove_current_run_from_snapshot(&snapshot_path, run_id).await;
-    let snapshot_size = tokio::fs::metadata(&snapshot_path)
-        .await
-        .map(|metadata| metadata.len())
-        .map_err(|error| format!("Could not read Dmail snapshot metadata: {error}"))?;
-    restrict_snapshot_permissions(&snapshot_path).await?;
+    let mut filename = format!("dmail-{run_id}-{timestamp}.db");
+    let plain_snapshot_path = snapshot_dir.join(&filename);
+    snapshot_database(&state.db, &plain_snapshot_path).await?;
+    remove_current_run_from_snapshot(&plain_snapshot_path, run_id).await;
+    restrict_snapshot_permissions(&plain_snapshot_path).await?;
+
+    let (snapshot_path, snapshot_size) = if let Some(key) = encryption_key.as_ref() {
+        let encrypted_path = snapshot_dir.join(format!("{filename}.enc"));
+        if let Err(error) = encrypt_backup_file(&plain_snapshot_path, &encrypted_path, key).await {
+            let _ = tokio::fs::remove_file(&encrypted_path).await;
+            cleanup_local_file(&plain_snapshot_path).await;
+            return Err(format!("Could not encrypt Dmail SQLite snapshot: {error}"));
+        }
+        cleanup_local_file(&plain_snapshot_path).await;
+        restrict_snapshot_permissions(&encrypted_path).await?;
+        let size = tokio::fs::metadata(&encrypted_path)
+            .await
+            .map(|metadata| metadata.len())
+            .map_err(|error| {
+                format!("Could not read encrypted Dmail snapshot metadata: {error}")
+            })?;
+        filename.push_str(".enc");
+        (encrypted_path, size)
+    } else {
+        let size = tokio::fs::metadata(&plain_snapshot_path)
+            .await
+            .map(|metadata| metadata.len())
+            .map_err(|error| format!("Could not read Dmail snapshot metadata: {error}"))?;
+        (plain_snapshot_path, size)
+    };
 
     let result = run_backup_after_snapshot(
         client,
@@ -903,6 +1015,7 @@ async fn execute_backup(
         &snapshot_path,
         &filename,
         snapshot_size,
+        encryption_key.as_ref(),
     )
     .await;
     if result.is_err() {
@@ -920,15 +1033,18 @@ async fn run_backup_after_snapshot(
     snapshot_path: &Path,
     filename: &str,
     snapshot_size: u64,
+    encryption_key: Option<&[u8; 32]>,
 ) -> Result<BackupArtifacts, String> {
-    let local_stalwart_dir = settings.target == BackupTargetKind::Local;
+    let local_stalwart_dir = matches!(target_config, BackupTargetConfig::FileSystem { .. });
     let stalwart_s3_prefix = format!("{}stalwart/", settings.s3_prefix);
     let before_local = if local_stalwart_dir {
         list_local_backup_names(&client_backup_path_for_target(&target_config)?)
     } else {
         Vec::new()
     };
-    let before_s3 = if let Some(s3) = s3 {
+    let before_s3 = if let Some(s3) = s3
+        && !local_stalwart_dir
+    {
         s3.list_prefixes(&stalwart_s3_prefix)
             .await
             .map_err(|error| format!("Could not inspect S3 backup target: {error}"))?
@@ -965,13 +1081,60 @@ async fn run_backup_after_snapshot(
             )
         })?;
         let artifact_path = stalwart_path.join(&name);
-        let size = directory_size(&artifact_path)
-            .map_err(|error| format!("Could not measure Stalwart backup directory: {error}"))?;
-        (
-            name,
-            artifact_path.to_string_lossy().into_owned(),
-            i64::try_from(size).unwrap_or(i64::MAX),
-        )
+        if let Some(key) = encryption_key
+            && let Err(error) = encrypt_backup_directory(&artifact_path, key).await
+        {
+            let _ = tokio::fs::remove_dir_all(&artifact_path).await;
+            return Err(format!("Could not encrypt Stalwart backup: {error}"));
+        }
+        if settings.target == BackupTargetKind::S3 {
+            let s3 = s3.ok_or_else(|| "S3 client was not initialized.".to_owned())?;
+            let prefix = format!("{stalwart_s3_prefix}{name}/");
+            let upload = async {
+                let files = list_backup_files(&artifact_path)?;
+                if files.is_empty() {
+                    return Err("Stalwart backup directory contains no files.".to_owned());
+                }
+                let mut total = 0_u64;
+                for file in files {
+                    let relative = file
+                        .strip_prefix(&artifact_path)
+                        .map_err(|_| "Stalwart backup path traversal detected.".to_owned())?;
+                    let relative = relative.to_str().ok_or_else(|| {
+                        "Stalwart backup file names must be valid UTF-8.".to_owned()
+                    })?;
+                    let key = format!("{prefix}{relative}");
+                    let size = s3.put_file(&key, &file).await.map_err(|error| {
+                        format!("Could not upload encrypted Stalwart backup file: {error}")
+                    })?;
+                    total = total.saturating_add(size);
+                }
+                Ok::<u64, String>(total)
+            }
+            .await;
+            let total = match upload {
+                Ok(total) => total,
+                Err(error) => {
+                    if let Err(cleanup) = s3.delete_prefix(&prefix).await {
+                        tracing::warn!(%cleanup, %prefix, "could not clean up failed encrypted S3 backup upload");
+                    }
+                    let _ = tokio::fs::remove_dir_all(&artifact_path).await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = tokio::fs::remove_dir_all(&artifact_path).await {
+                tracing::warn!(%error, path = %artifact_path.display(), "could not remove local staging backup after upload");
+            }
+            (name, prefix, i64::try_from(total).unwrap_or(i64::MAX))
+        } else {
+            let size = directory_size(&artifact_path)
+                .map_err(|error| format!("Could not measure Stalwart backup directory: {error}"))?;
+            (
+                name,
+                artifact_path.to_string_lossy().into_owned(),
+                i64::try_from(size).unwrap_or(i64::MAX),
+            )
+        }
     } else {
         let s3 = s3.ok_or_else(|| "S3 client was not initialized.".to_owned())?;
         let after = s3
@@ -1132,6 +1295,9 @@ fn build_stalwart_target(
         BackupTargetKind::Local => Ok(BackupTargetConfig::FileSystem {
             path: state.stalwart_backup_path.to_string_lossy().into_owned(),
         }),
+        BackupTargetKind::S3 if settings.encryption_enabled => Ok(BackupTargetConfig::FileSystem {
+            path: state.stalwart_backup_path.to_string_lossy().into_owned(),
+        }),
         BackupTargetKind::S3 => {
             let secret_key = decrypt_s3_secret(state, settings)?;
             Ok(BackupTargetConfig::S3 {
@@ -1186,6 +1352,29 @@ fn decrypt_s3_secret(state: &AppState, settings: &StoredBackupSettings) -> Resul
             .to_owned()
     })?;
     String::from_utf8(bytes).map_err(|_| "The stored S3 secret key is not valid text.".to_owned())
+}
+
+fn decrypt_backup_key(
+    state: &AppState,
+    settings: &StoredBackupSettings,
+) -> Result<Option<[u8; 32]>, String> {
+    if !settings.encryption_enabled {
+        return Ok(None);
+    }
+    let encrypted = settings
+        .encryption_key_encrypted
+        .as_deref()
+        .ok_or_else(|| {
+            "Backup encryption is enabled, but no backup encryption key is stored. Re-enter it in backup settings."
+                .to_owned()
+        })?;
+    let bytes = state.master_key.decrypt_secret(encrypted).map_err(|_| {
+        "The stored backup encryption key could not be decrypted. Re-enter it in backup settings."
+            .to_owned()
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "The stored backup encryption key is not valid text.".to_owned())?;
+    Ok(Some(parse_backup_key(&text)?))
 }
 
 fn client_backup_path_for_target(target: &BackupTargetConfig) -> Result<PathBuf, String> {

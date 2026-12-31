@@ -1,7 +1,7 @@
 # Architecture
 
 This document describes the implementation architecture of Dmail Mail Server
-(`0.4.0-alpha.19`). It complements the product requirements and the
+(`0.4.0-alpha.20`). It complements the product requirements and the
 decision records in [`docs/adr/`](adr/README.md). Security threats and
 mitigations are analyzed separately in [`docs/threat-model.md`](threat-model.md).
 
@@ -96,7 +96,7 @@ The Rust crate lives in `crates/dmail-server/`.
   with formula-safe cells up to 10,000 rows), superadmin retention settings
   (`audit_settings`, default 90 days), and an hourly retention cleanup task.
   Audit exports and retention changes write audit entries.
-- `backup.rs` and `s3.rs` implement scheduled/manual Stalwart backups, SQLite
+- `backup.rs`, `backup_crypto.rs`, and `s3.rs` implement scheduled/manual Stalwart backups, SQLite
   `VACUUM INTO` snapshots, S3-compatible upload (aws-sigv4 via `reqwest`),
   retention pruning, and restore helpers.
 - `notifications.rs` dispatches failure events to email (local Stalwart SMTP)
@@ -105,8 +105,10 @@ The Rust crate lives in `crates/dmail-server/`.
 - `updates.rs` checks official stable GitHub releases, verifies signed release
   manifests with a pinned Ed25519 key, manages update policy/history, and
   talks to the host updater over its Unix socket.
-- `backup.rs` also exposes `dmail backup snapshot-sqlite` and
-  `restore-sqlite`; `recovery.rs` implements local break-glass admin recovery
+- `backup_crypto.rs` implements optional client-side `DMENC1` ChaCha20-Poly1305
+  chunked encryption for backup files/directories; `backup.rs` also exposes
+  `dmail backup snapshot-sqlite`, `restore-sqlite`, and `decrypt-stalwart`;
+  `recovery.rs` implements local break-glass admin recovery
   without calling Stalwart.
 - `diagnostics.rs` builds a redacted support bundle with recent captured logs,
   Doctor output, and whitelisted environment flags.
@@ -156,10 +158,17 @@ images are blocked until the user opts to load them.
 - The backup scheduler runs every 60 seconds when enabled and due.
 - A run takes a Stalwart native backup through its API/admin mechanism plus a
   Dmail SQLite `VACUUM INTO` snapshot, then writes locally (shared volume) or
-  uploads to S3-compatible storage with retention pruning.
+  uploads to S3-compatible storage with retention pruning. When optional
+  client-side encryption is enabled, the snapshot and every Stalwart backup
+  file are wrapped in authenticated `DMENC1` ChaCha20-Poly1305 chunks before
+  storage; S3 encrypted runs stage Stalwart output on the shared volume,
+  encrypt, upload, and remove staging. The operator-held 64-hex key is stored
+  encrypted under `DMAIL_MASTER_KEY` and never returned.
 - Restore is documented as a CLI runbook: SQLite restore via
-  `dmail backup restore-sqlite --from PATH --force`, Stalwart restore with its
-  native backup flags, and optionally downloading artifacts from S3.
+  `dmail backup restore-sqlite --from PATH --force [--key-file PATH]`, Stalwart
+  directory decryption via `dmail backup decrypt-stalwart --from DIR --output
+  DIR --key-file PATH`, Stalwart restore with its native backup flags, and
+  optionally downloading artifacts from S3.
 
 ### Update flow
 

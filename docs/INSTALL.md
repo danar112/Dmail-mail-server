@@ -1,7 +1,7 @@
 # Dmail Installation Guide
 
 > [!WARNING]
-> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.19`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
+> **Status: pre-alpha.** The current pre-release is `0.4.0-alpha.20`. The generic Docker setup script, Compose stack, admin panel with configurable security policy and local break-glass recovery CLI, mail management features, searchable/filterable audit log, per-domain public DNS verification, antispam settings, outbound relay settings, scheduled local and S3-compatible backups with retention and restore CLI, failure notifications by email and webhook, configurable anti-abuse send-rate/recipient/message/attachment limits, mail queue and log viewer, Dmail Doctor with redacted diagnostics bundle download, reproducible RAM benchmark harness with published budgets/reports, Update Center with stable-release checks, signed manifest verification, and host-side dmail-updater with backup/healthcheck/rollback, mailbox self-service account portal, webmail MVP with attachment upload, rich-text compose, autosaved drafts, archive, spam/not-spam feedback, bulk message actions, custom labels, live refresh, optional browser notifications, conversation-thread panels, conversation grouping in message lists, quick filters, keyboard shortcuts, compact density and user preferences, Sieve mail filters, and vacation auto-reply are usable for evaluation and have been validated locally on rootless Docker 29.1.3. The CloudPanel path has **not** yet been validated on a real CloudPanel server. The Update Center and host-side `dmail-updater` service (installed with `scripts/install-updater.sh`) verify and execute updates with backup/rollback; the release workflow signs manifests and publishes multi-arch images to GHCR. Steps that are still planned are marked as **planned**.
 
 This guide is being prepared for Dmail `1.0.0`; commands reflect the current pre-release state where implemented.
 
@@ -169,7 +169,7 @@ The PTR record must match the hostname used in SMTP greetings and TLS. Incorrect
 This path is for a VPS that does not use CloudPanel. It uses Docker Compose and your own reverse proxy.
 
 > [!NOTE]
-> The Compose stack and setup script are available in `0.4.0-alpha.19` and have been validated locally. Ready-to-adapt Nginx and Caddy reverse-proxy examples are in [`deploy/`](../deploy/README.md); automated Stalwart certificate deploy hooks are still planned.
+> The Compose stack and setup script are available in `0.4.0-alpha.20` and have been validated locally. Ready-to-adapt Nginx and Caddy reverse-proxy examples are in [`deploy/`](../deploy/README.md); automated Stalwart certificate deploy hooks are still planned.
 
 1. Install Docker Engine 24+ and the Compose plugin on Ubuntu 26.04 (or another supported distribution).
 2. Create the DNS-only `mail.example.com` record, MX, SPF, DKIM, DMARC, and PTR records from section 3.
@@ -280,7 +280,7 @@ Thunderbird can discover the settings automatically when `autoconfig.example.com
 ## 8. Backups
 
 > [!NOTE]
-> Backup configuration, scheduling, retention, manual runs, S3 connection tests, and local restore procedures are available in `0.4.0-alpha.4`. Backups are not client-side encrypted in this pre-release; protect the local volume and S3 bucket with disk permissions, bucket policies, TLS, and server-side encryption where available.
+> Backup configuration, scheduling, retention, manual runs, S3 connection tests, optional client-side encryption, and restore/decrypt procedures are available. Client-side encryption is optional and off by default; without it, protect the local volume and S3 bucket with disk permissions, bucket policies, TLS, and server-side encryption where available.
 
 Each backup run creates two artifacts:
 
@@ -299,11 +299,12 @@ The Dmail snapshot's encrypted secrets (TOTP, relay password, S3 secret key) req
 
 1. Sign in as a **superadmin** and open **Admin → Backup & restore** (`/admin`).
 2. Choose a destination:
-   - **Local shared volume (default):** the Compose stack mounts the `dmail-backups` volume at `/backups` in both containers. Stalwart writes `/backups/stalwart/backup-<timestamp>/`, and Dmail writes `/backups/dmail/dmail-<run>-<timestamp>.db`. The volume persists across container recreation; include it in host-level snapshots and ensure it has free space for current data plus retained copies.
-   - **S3-compatible storage:** enter an `http://` or `https://` endpoint (without bucket/path), region, existing bucket name, key prefix (default `dmail/`), access key ID, and secret key. Addressing is path-style (`endpoint/bucket/key`). Stalwart backups are stored under `<prefix>stalwart/backup-<timestamp>/` and Dmail snapshots under `<prefix>dmail/dmail-<run>-<timestamp>.db`. The credentials are sent to Stalwart for its native backup upload and encrypted in Dmail SQLite for its own upload, connection test, and retention cleanup; the secret is never returned by the API or shown in the UI again. The bucket must already exist and credentials need permission to list the bucket, put objects, and delete objects (for example `s3:ListBucket`, `s3:PutObject`, `s3:DeleteObject` scoped to the bucket/prefix).
+   - **Local shared volume (default):** the Compose stack mounts the `dmail-backups` volume at `/backups` in both containers. Stalwart writes `/backups/stalwart/backup-<timestamp>/`, and Dmail writes `/backups/dmail/dmail-<run>-<timestamp>.db` (`.enc` suffix on files when client-side encryption is enabled). The volume persists across container recreation; include it in host-level snapshots and ensure it has free space for current data plus retained copies.
+   - **S3-compatible storage:** enter an `http://` or `https://` endpoint (without bucket/path), region, existing bucket name, key prefix (default `dmail/`), access key ID, and secret key. Addressing is path-style (`endpoint/bucket/key`). Stalwart backups are stored under `<prefix>stalwart/backup-<timestamp>/` and Dmail snapshots under `<prefix>dmail/dmail-<run>-<timestamp>.db` (`.enc` suffix when encrypted). The credentials are sent to Stalwart for its native backup upload and encrypted in Dmail SQLite for its own upload, connection test, and retention cleanup; the secret is never returned by the API or shown in the UI again. With client-side encryption enabled, Stalwart stages each backup locally in the shared volume, Dmail encrypts the files, uploads them to S3, and removes the local staging directory. The bucket must already exist and credentials need permission to list the bucket, put objects, and delete objects (for example `s3:ListBucket`, `s3:PutObject`, `s3:DeleteObject` scoped to the bucket/prefix).
 3. Use **Test S3 connection** to verify the endpoint and bucket before relying on it. Errors from S3 are shown in the UI without including the secret key.
 4. Set **Schedule every (hours)** (default 6, range 1–168) and **Retention (successful runs)** (default 28, range 1–365). Scheduled backups are enabled by default on the local target; the scheduler runs inside Dmail and is single-flight.
-5. Save, click **Backup now** for an immediate run, and confirm the history shows **Success** with Stalwart and Dmail sizes and names. Failures show the recorded error; interrupted runs are marked failed after a restart.
+5. **Optional — Client-side backup encryption:** enable **Encrypt backups before storage** and enter or **Generate key** a 64-hex-character key (`openssl rand -hex 32`). Dmail encrypts every Stalwart backup file and the Dmail SQLite snapshot as authenticated **`DMENC1`** ChaCha20-Poly1305 containers (1 MiB independently authenticated chunks, unique nonce prefix per file) before they reach local or S3 storage; snapshot names gain a `.db.enc` suffix and each Stalwart file gains `.enc`. The key is stored encrypted under `DMAIL_MASTER_KEY` and never returned by the API, so **copy and store it outside the server** (password manager/offline backup): without the key, no encrypted backup can be restored. Losing `DMAIL_MASTER_KEY` also prevents Dmail from reading the stored key. Changing/rotating the key affects future runs only; older backups still require the previous key. Client-side encryption is optional and off by default; existing unencrypted backups remain restorable.
+6. Save, click **Backup now** for an immediate run, and confirm the history shows **Success** with Stalwart and Dmail sizes and names. Failures show the recorded error; interrupted runs are marked failed after a restart.
 
 Retention prunes older **successful** runs after each new success, removing both Dmail snapshots and Stalwart backup folders (local or S3 objects). Failed runs do not count toward retention and their temporary Dmail snapshot is removed. For S3, use a lifecycle rule as an extra safety net for incomplete uploads or orphaned prefixes when credentials/buckets change.
 
@@ -319,11 +320,16 @@ cd /opt/dmail
 # 1. Stop Dmail and Stalwart.
 sudo docker compose stop dmail stalwart
 
-# 2. Restore Dmail SQLite from /backups/dmail/dmail-<run>-<timestamp>.db.
+# 2. Restore Dmail SQLite from /backups/dmail/dmail-<run>-<timestamp>.db (or .db.enc).
+# For encrypted snapshots add: --key-file /restore/backup.key (or set DMAIL_BACKUP_ENCRYPTION_KEY).
 sudo docker compose run --rm --no-deps --entrypoint /usr/local/bin/dmail dmail \
   backup restore-sqlite --from /backups/dmail/<snapshot>.db --force
 
 # 3. Restore the newest Stalwart backup from /backups/stalwart, or name one explicitly.
+# If client-side encryption is enabled, first decrypt into an empty directory:
+#   dmail backup decrypt-stalwart --from /backups/stalwart/backup-<timestamp> \
+#     --output /restore/stalwart-backup --key-file /restore/backup.key
+# Then point --restore-backup at /restore/stalwart-backup instead of /backups/stalwart.
 sudo docker compose run --rm --no-deps --entrypoint /usr/local/bin/stalwart stalwart \
   --config /etc/stalwart/config.json --restore-backup /backups/stalwart --force
 # To pick a specific backup, add: --backup-name backup-<timestamp>
@@ -344,7 +350,7 @@ aws s3 sync \
   s3://<bucket>/<prefix>/stalwart/backup-<timestamp>/ \
   /tmp/stalwart-backup/
 
-# Download one Dmail SQLite snapshot.
+# Download one Dmail SQLite snapshot (use .db.enc when encrypted).
 aws s3 cp \
   s3://<bucket>/<prefix>/dmail/dmail-<run>-<timestamp>.db \
   /tmp/dmail-snapshot.db
@@ -357,6 +363,10 @@ sudo docker compose run --rm --no-deps \
   --entrypoint /usr/local/bin/dmail dmail \
   backup restore-sqlite --from /restore/dmail-snapshot.db --force
 
+# Encrypted Stalwart backups: decrypt into an empty host directory first and
+# download all *.enc files preserving directory layout, then:
+#   dmail backup decrypt-stalwart --from /restore/encrypted --output /restore/plain \
+#     --key-file /restore/backup.key
 sudo docker compose run --rm --no-deps \
   -v /tmp/stalwart-backup:/restore/stalwart-backup:ro \
   --entrypoint /usr/local/bin/stalwart stalwart \
@@ -372,7 +382,7 @@ Restore into a clean VPS also means restoring `.env`, `secrets/stalwart-admin.js
 - After starting, sign in to `/admin` as an administrator, confirm domains/mailboxes/messages are present, check **Backup & restore** history, and check `dmail doctor`.
 - A backup that has never been restored is not a tested backup. Restore into a clean environment at least once before going live and periodically after Stalwart/Dmail upgrades.
 - Before upgrading Dmail, keep a copy of `.env`, `secrets/`, `config.json`, a Dmail snapshot, and a Stalwart backup outside the server.
-- Do not rotate or lose `DMAIL_MASTER_KEY` without re-entering encrypted secrets. The current pre-release does not encrypt the backup files themselves; if you need client-side backup encryption, encrypt the local volume/bucket objects or wait for the planned backup-encryption key support.
+- Do not rotate or lose `DMAIL_MASTER_KEY` without re-entering encrypted secrets. When **client-side backup encryption** is enabled, keep the 64-hex backup key (and the key from older runs if rotated) outside the server; `dmail backup restore-sqlite --key-file PATH` and `dmail backup decrypt-stalwart --from DIR --output DIR --key-file PATH` decrypt backups (or set `DMAIL_BACKUP_ENCRYPTION_KEY`). Without the key, encrypted `DMENC1`/`.enc` artifacts cannot be recovered even with `DMAIL_MASTER_KEY`.
 
 ## 9. Failure notifications
 
@@ -433,7 +443,7 @@ Notes and Stalwart gaps:
 ## 11. Updates
 
 > [!NOTE]
-> `0.4.0-alpha.19` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
+> `0.4.0-alpha.20` includes both the **Update Center** and the host-side **`dmail-updater`** service. The updater is the only component allowed to talk to Docker Engine for updates; the Dmail container only talks to its Unix socket bind-mounted read-only at `/run/dmail-updater` and never mounts the Docker socket. The release workflow signs `release.json` with the production Ed25519 key (`DMAIL_RELEASE_SIGNING_KEY` Actions secret) and publishes multi-arch images to GHCR with SBOM/provenance attestations. Current published releases are pre-releases, so real installations keep the manual fallback until a signed stable release exists. See [`docs/updates.md`](updates.md) for full details.
 
 ### Update Center
 
@@ -506,7 +516,7 @@ Before handing the server to users:
    read -rsp 'Mailbox password: ' DMAIL_BENCH_PASSWORD && echo
    export DMAIL_BENCH_PASSWORD
    ./scripts/benchmark.py run --project dmail --dmail-url http://127.0.0.1:8080 --label local-vps
-   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.19-local-rootless.json
+   ./scripts/benchmark.py check --report docs/benchmarks/0.4.0-alpha.20-local-rootless.json
    ```
    The harness measures idle and paced read-only webmail load working-set memory, writes JSON + Markdown reports, checks the soft per-container/total budgets in `docs/benchmarks/budgets.json`, and fails with exit status `2` on a budget, load-error, or >10% baseline regression. It never enforces a hard RAM cap and never needs Docker socket access from the Dmail container. See [`docs/benchmarks/README.md`](../docs/benchmarks/README.md) for methodology, budget tables, public-only mode, 24-hour idle commands (`--phase idle --idle-seconds 86400 --sample-interval 60`), and baseline updates.
 

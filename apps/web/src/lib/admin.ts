@@ -267,6 +267,8 @@ export type BackupSettings = {
 	s3_prefix: string;
 	s3_access_key: string | null;
 	s3_secret_key_set: boolean;
+	encryption_enabled: boolean;
+	encryption_key_set: boolean;
 	updated_at: string | null;
 };
 
@@ -305,6 +307,8 @@ export type UpdateBackupInput = {
 	s3_prefix?: string;
 	s3_access_key?: string;
 	s3_secret_key?: string;
+	encryption_enabled?: boolean;
+	encryption_key?: string;
 };
 
 export type BackupTestInput = {
