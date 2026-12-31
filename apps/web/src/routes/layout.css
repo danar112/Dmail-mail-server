@@ -43,3 +43,7 @@ body {
 		transition-duration: 0.01ms !important;
 	}
 }
+
+.dmail-app-root {
+	display: contents;
+}

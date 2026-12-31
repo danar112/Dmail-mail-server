@@ -124,7 +124,9 @@ The Rust crate lives in `crates/dmail-server/`.
   generates/validates `X-Request-Id`, opens `http_request` tracing spans with
   request correlation, echoes the response header, and logs request completion
   fields without query strings or bodies. `lib.rs` installs it as the outer
-  HTTP middleware; Compose applies `json-file` log rotation.
+  HTTP middleware together with global security headers (nosniff, frame deny,
+  no-referrer, permissions policy, HSTS, and `frame-ancestors 'none'` CSP);
+  Compose applies `json-file` log rotation.
 
 SQL migrations live in `crates/dmail-server/migrations/` and are embedded into
 the binary with `sqlx::migrate!`.
@@ -136,7 +138,10 @@ the binary with `sqlx::migrate!`.
 files (`/app/web`); there is no Node.js runtime in the runtime image. The
 frontend calls `/api/v1/*` on the same origin. HTML email is rendered in a
 sandboxed iframe with scripts disabled and same-origin access blocked; remote
-images are blocked until the user opts to load them.
+images are blocked until the user opts to load them. The static build uses a
+strict hash-based meta CSP (`script-src 'self'` plus the SvelteKit bootstrap
+hash, no script `unsafe-inline`/`unsafe-eval`) and loads the theme bootstrap
+from `/theme.js`.
 
 ## Data flows
 

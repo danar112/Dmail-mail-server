@@ -516,3 +516,35 @@ async fn request_ids_are_generated_validated_and_echoed() {
         Some("api-request-42")
     );
 }
+#[tokio::test]
+async fn security_headers_are_present_on_api_and_static_responses() {
+    let web = TempWebDir::new("security headers");
+    let router = test_app(Some(web.path().to_path_buf())).await;
+    for path in ["/healthz", "/api/v1/meta", "/api/v1/does-not-exist", "/"] {
+        let (status, headers, _) = send_text(router.clone(), Method::GET, path, "", &[]).await;
+        assert!(
+            status.is_success() || status == StatusCode::NOT_FOUND,
+            "unexpected status {status} for {path}"
+        );
+        for (name, expected) in [
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            (
+                "permissions-policy",
+                "camera=(), microphone=(), geolocation=()",
+            ),
+            (
+                "strict-transport-security",
+                "max-age=31536000; includeSubDomains",
+            ),
+            ("content-security-policy", "frame-ancestors 'none'"),
+        ] {
+            assert_eq!(
+                headers.get(name).and_then(|value| value.to_str().ok()),
+                Some(expected),
+                "missing or wrong {name} on {path}"
+            );
+        }
+    }
+}

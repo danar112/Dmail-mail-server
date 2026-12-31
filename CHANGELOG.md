@@ -18,6 +18,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.33] - 2026-12-31
+
+### Added
+
+- Complete **U4 local security and resilience validation**:
+  - Add global HTTP security-header middleware in `lib.rs`: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Strict-Transport-Security: max-age=31536000; includeSubDomains`, and `Content-Security-Policy: frame-ancestors 'none'` on all API, autoconfig, and static responses. Add an HTTP integration test (Rust suite now 167 tests) covering `/healthz`, `/api/v1/meta`, API 404, and `/`.
+  - Enable SvelteKit strict hash CSP metadata (`default-src 'self'`, `script-src 'self'` + build hash, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data:`, `connect-src 'self'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, no script `unsafe-inline`/`unsafe-eval`). Move the theme bootstrap from an inline script to `/theme.js` and replace the app root inline style with a CSS class.
+  - Add `scripts/u4_validation.py` (stdlib-only) against a fresh local Compose stack + `--project`: checks security headers and strict hash CSP meta on `/`, `/admin`, `/healthz`, `/api/v1/meta`; validates Dmail container hardening (read-only rootfs, `cap_drop: ALL`, `no-new-privileges`, `/tmp` tmpfs, no Docker socket); verifies loopback bindings for Dmail/Stalwart HTTP and optional POP3S/ManageSieve, public mail port bindings, TLS 1.2+ on IMAPS/SMTPS/submission STARTTLS; verifies anonymous admin rejection (401), CSRF rejection (403), admin/mailbox brute-force lockout (5 failures → 429 `too_many_attempts`), Dmail restart session/data persistence, and Stalwart outage clear error (`502 stalwart_unavailable`) plus recovery. Generated secrets stay in memory and are never printed.
+  - Add `scripts/u4_validation_test.py` (5 tests) covering CSP meta extraction/hash validation, security header checking, Docker port binding extraction, CSP directive parsing, and missing-env CLI handling. Python suite is now 93 tests.
+  - Add `docs/validation/u4-local.md` with the local U4 run report and limits (no destructive disk-fill/S3 outage, external port scan/TLS certificate, or public-network checks; HSTS applies over HTTPS). Update `README.md`, `docs/INSTALL.md` Verification, `docs/architecture.md`, and `docs/threat-model.md` (T4/T10/T14). CPU/source-build limits remain unchanged.
+- Live validation: on the built `0.4.0-alpha.33` image, `scripts/u4_validation.py` passed **23/23** checks (security headers/CSP on `/healthz`, `/api/v1/meta`, `/`, `/admin`; read-only rootfs/cap_drop ALL/no-new-privileges/tmpfs/no Docker socket; loopback bindings for admin and optional POP3S/ManageSieve ports; public mail port bindings; TLS 1.3 on IMAPS/SMTPS/submission STARTTLS; 401/403 auth/CSRF gates; admin and mailbox lockout; Dmail restart persistence; Stalwart outage `502 stalwart_unavailable` and recovery). Headless Chrome rendered `/` with the strict CSP without violations.
+- Publish the `0.4.0-alpha.33` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.33-local-rootless.{md,json}`): idle **113.57 MiB** mean total (Stalwart 107.88 + Dmail 5.70), load **104.18 MiB** mean total (Stalwart 96.52 + Dmail 7.66), peak 105.11 MiB, 120 requests / 0 errors; budgets and baseline checks passed and baseline updated. Verification also passed the 93-test Python suite, 167-test Rust suite, web check/build, secret scan history, npm audit, actionlint, and ShellCheck. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.33`.
+
 ## [0.4.0-alpha.32] - 2026-12-31
 
 ### Added

@@ -34,8 +34,10 @@ use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::DefaultBodyLimit,
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderName, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::Response,
     routing::{get, patch, post},
 };
 use serde::Serialize;
@@ -209,6 +211,31 @@ async fn meta() -> Json<MetaResponse> {
         version: VERSION,
         commit: BUILD_COMMIT,
     })
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let defaults = [
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (
+            HeaderName::from_static("permissions-policy"),
+            "camera=(), microphone=(), geolocation=()",
+        ),
+        (
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000; includeSubDomains",
+        ),
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+    ];
+    for (name, value) in defaults {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
+    response
 }
 
 async fn api_not_found() -> (StatusCode, Json<ErrorResponse>) {
@@ -441,5 +468,6 @@ pub fn app(state: AppState, web_dir: Option<PathBuf>) -> Router {
 
     router
         .layer(axum::middleware::from_fn(logging::request_context))
+        .layer(axum::middleware::from_fn(security_headers))
         .with_state(state)
 }
