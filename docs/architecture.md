@@ -96,6 +96,10 @@ The Rust crate lives in `crates/dmail-server/`.
   scoped to the signed-in mailbox account and LIKE wildcards are escaped.
   Personal sender allow/deny entries live per account in SQLite and compile
   into the managed `dmail-filters` Sieve script alongside filters/vacation.
+  The admin console is localised through a client-side catalog helper
+  (`apps/web/src/lib/i18n.svelte.ts`, `i18n/en.json`, `i18n/id.json`) with a
+  persistent English/Indonesian language switch, reactive translations, and
+  locale-aware `Intl` date formatting on the static SvelteKit frontend.
 - `admin.rs` also provides searchable/filterable audit logs (CSV/JSON export
   with formula-safe cells up to 10,000 rows), superadmin retention settings
   (`audit_settings`, default 90 days), and an hourly retention cleanup task.

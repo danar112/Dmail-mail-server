@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.29] - 2026-12-31
+
+### Added
+
+- Polish the **admin dashboard UX** and add **English / Bahasa Indonesia i18n**:
+  - Add `apps/web/src/lib/i18n.svelte.ts` with reactive `t(key, vars)` interpolation, persisted locale selection (`localStorage` `dmail.locale`), browser-language detection, `document.documentElement.lang` updates, and `Intl.DateTimeFormat` locale-aware dates; add complete `en.json`/`id.json` catalogs covering admin navigation, forms, tables, badges, dialogs, statuses, audit action labels, notification events, validation/success feedback, empty/error/loading states, and accessibility labels.
+  - Add a language selector in the sticky admin header (English / Bahasa Indonesia) and localize validation/success messages, audit action/actor labels, Doctor/queue/update statuses, and date formatting while keeping server/API messages intact.
+  - Rework the `/admin` shell with a skip link, sticky header, horizontally scrollable section navigator with `IntersectionObserver` active-section state, consistent section IDs/scroll offsets, and role/configuration-aware links; replace the stale "Coming next" card with actionable quick links.
+  - Standardize cards, buttons, focus rings, status badges, alert/empty-state styling, loading/refresh spinners with `aria-busy`/live status, and keyboard-scrollable tables with captions, region labels, and sticky-visible table headers.
+  - Update `README.md`, `docs/INSTALL.md`, `docs/architecture.md`, `docs/threat-model.md`, and version references; add 4 Python tests in `scripts/i18n_test.py` covering catalog parity, placeholder validation, admin-page catalog key coverage, locale controls, accessibility hooks, and helper behavior (Python suite is now 66 tests; Rust suite remains 166 tests). CPU/source-build limits remain unchanged.
+- Publish the `0.4.0-alpha.29` local rootless RAM benchmark report (`docs/benchmarks/0.4.0-alpha.29-local-rootless.{md,json}`): idle **97.70 MiB** mean total (Stalwart 92.21 + Dmail 5.50), load **104.22 MiB** mean total (Stalwart 95.97 + Dmail 8.25), peak 105.13 MiB, 120 requests / 0 errors; an initial run landed above the documented Stalwart/Dmail active-cache variance range without server runtime changes, and a clean restart settled within range; budgets and checks passed and baseline updated.
+- Live validation: on the built `0.4.0-alpha.29` image, `/healthz` reported the new version, `/admin` served the new SPA bundle, and the served admin route chunk contained the English/Indonesian language selector, catalog copy (`Bahasa Indonesia`, `Selamat datang`), sticky section navigation (`Admin navigation`), skip link, quick actions, and `IntersectionObserver` active-section logic. Web check/build, Rust 166 tests, Python 66 tests, secret scan, NOTICE, and CJK scan passed. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.29`.
+
 ## [0.4.0-alpha.28] - 2026-12-31
 
 ### Added

@@ -1,5 +1,12 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
+	import {
+		formatLocaleDate,
+		getLocale,
+		initLocale,
+		setLocale,
+		t
+	} from '../../../lib/i18n.svelte';
 	import { goto } from '$app/navigation';
 	import dmailMark from '#lib/assets/dmail-mark.svg';
 	import { ApiError } from '../../../lib/api';
@@ -302,6 +309,10 @@
 	let actionError = $state('');
 	let actionInProgress = $state<'current' | 'all' | null>(null);
 
+	let activeSection = $state('overview');
+	let sectionObserver: IntersectionObserver | null = null;
+	const currentLocale = $derived(getLocale());
+
 	let formOpen = $state(false);
 	let newName = $state('');
 	let newEmail = $state('');
@@ -319,23 +330,96 @@
 	const auditHasPrevious = $derived(auditOffset > 0);
 	const auditHasNext = $derived(auditOffset + auditLogs.length < auditTotal);
 
+	const sectionLinks = $derived.by(() => {
+		const links: Array<{ id: string; label: string }> = [
+			{ id: 'overview', label: 'Overview' },
+			{ id: 'domains', label: 'Domains' }
+		];
+		if (overview?.stalwart_configured) {
+			links.push(
+				{ id: 'mailboxes', label: 'Mailboxes' },
+				{ id: 'lists', label: 'Lists' }
+			);
+		}
+		links.push({ id: 'updates', label: 'Updates' });
+		if (isSuperadmin) links.push({ id: 'security', label: 'Security' });
+		if (overview?.stalwart_configured) {
+			links.push({ id: 'antispam', label: 'Antispam' });
+		}
+		if (overview?.stalwart_configured && isSuperadmin) {
+			links.push(
+				{ id: 'outbound', label: 'Outbound' },
+				{ id: 'backup', label: 'Backup' }
+			);
+		}
+		if (isSuperadmin) links.push({ id: 'notifications', label: 'Notifications' });
+		if (overview?.stalwart_configured && isSuperadmin) {
+			links.push({ id: 'antiabuse', label: 'Anti-abuse' });
+		}
+		if (overview?.stalwart_configured) {
+			links.push(
+				{ id: 'queue', label: 'Queue' },
+				{ id: 'logs', label: 'Logs' }
+			);
+		}
+		links.push({ id: 'doctor', label: 'Doctor' });
+		if (isSuperadmin) links.push({ id: 'admins', label: 'Admins' });
+		links.push({ id: 'audit', label: 'Audit' });
+		return links;
+	});
+
+	const quickLinks = $derived.by(() => {
+		const links: Array<{ id: string; label: string }> = [];
+		if (overview?.stalwart_configured) {
+			links.push({ id: 'domains', label: 'Manage domains' });
+			links.push({ id: 'mailboxes', label: 'Manage mailboxes' });
+		}
+		if (overview?.stalwart_configured && isSuperadmin) {
+			links.push({ id: 'backup', label: 'Backup & restore' });
+		}
+		links.push({ id: 'doctor', label: 'Run diagnostics' });
+		links.push({ id: 'audit', label: 'View audit log' });
+		return links;
+	});
+
 	onMount(() => {
+		initLocale();
 		void initialise();
 	});
 
 	onDestroy(() => {
 		if (backupPollTimer) clearTimeout(backupPollTimer);
+		sectionObserver?.disconnect();
 	});
+
+	function setupSectionObserver() {
+		sectionObserver?.disconnect();
+		if (typeof IntersectionObserver === 'undefined') return;
+		const sections = Array.from(
+			document.querySelectorAll<HTMLElement>('#admin-main section[id]')
+		);
+		if (sections.length === 0) return;
+		sectionObserver = new IntersectionObserver(
+			(entries) => {
+				const visible = entries
+					.filter((entry) => entry.isIntersecting)
+					.sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+				if (visible?.target.id) activeSection = visible.target.id;
+			},
+			{ rootMargin: '-150px 0px -65% 0px', threshold: [0, 0.1, 0.5] }
+		);
+		for (const section of sections) sectionObserver.observe(section);
+	}
 
 	function messageFor(error: unknown): string {
 		if (error instanceof ApiError) return error.message;
-		return 'Something went wrong. Please try again.';
+		return t('Something went wrong. Please try again.');
 	}
 
 	function formMessageFor(error: unknown): string {
 		if (error instanceof ApiError) return error.message;
 		if (error instanceof Error && error.message) return error.message;
-		return 'Something went wrong. Please try again.';
+		return t('Something went wrong. Please try again.');
 	}
 
 	async function initialise() {
@@ -352,6 +436,7 @@
 				return;
 			}
 			admin = session.admin;
+			await tick();
 			await refreshDashboard();
 		} catch (error) {
 			loadError = messageFor(error);
@@ -517,6 +602,8 @@
 			actionError = messageFor(error);
 		} finally {
 			dashboardLoading = false;
+			await tick();
+			setupSectionObserver();
 		}
 	}
 
@@ -526,25 +613,25 @@
 		mailboxFormSuccess = '';
 
 		if (domains.length === 0) {
-			mailboxFormError = 'Add a domain before creating a mailbox.';
+			mailboxFormError = t("Add a domain before creating a mailbox.");
 			return;
 		}
 		if (!newMailboxName.trim()) {
-			mailboxFormError = 'Enter a mailbox name.';
+			mailboxFormError = t("Enter a mailbox name.");
 			return;
 		}
 		if (!newMailboxDomainId) {
-			mailboxFormError = 'Choose a domain for the mailbox.';
+			mailboxFormError = t("Choose a domain for the mailbox.");
 			return;
 		}
 		if (newMailboxPassword.length < 12) {
-			mailboxFormError = 'Mailbox password must be at least 12 characters.';
+			mailboxFormError = t("Mailbox password must be at least 12 characters.");
 			return;
 		}
 
 		const quota = Number.parseInt(newMailboxQuota, 10);
 		if (!Number.isFinite(quota) || quota < 1 || quota > 102400) {
-			mailboxFormError = 'Quota must be a whole number between 1 and 102400 MB.';
+			mailboxFormError = t("Quota must be a whole number between 1 and 102400 MB.");
 			return;
 		}
 
@@ -557,7 +644,7 @@
 				description: newMailboxDescription.trim() || undefined,
 				quota_mb: quota
 			});
-			mailboxFormSuccess = `${created.email} was created in Stalwart.`;
+			mailboxFormSuccess = t('{email} was created in Stalwart.', { email: created.email });
 			newMailboxName = '';
 			newMailboxDescription = '';
 			newMailboxPassword = '';
@@ -705,14 +792,14 @@
 		auditSettingsSuccess = '';
 		const days = Number(auditRetentionDraft);
 		if (!Number.isInteger(days) || days < 1 || days > 3650) {
-			auditSettingsError = 'Retention must be a whole number between 1 and 3650 days.';
+			auditSettingsError = t("Retention must be a whole number between 1 and 3650 days.");
 			return;
 		}
 		auditSettingsSaving = true;
 		try {
 			const saved = await updateAuditSettings(days);
 			applyAuditSettings(saved);
-			auditSettingsSuccess = `Audit retention set to ${saved.retention_days} days; expired events were removed.`;
+			auditSettingsSuccess = t('Audit retention set to {days} days; expired events were removed.', { days: saved.retention_days });
 			auditOffset = 0;
 			await loadAuditLogs();
 		} catch (error) {
@@ -728,7 +815,7 @@
 		domainActionSuccess = '';
 		const address = (catchAllDrafts[domain.id] ?? '').trim();
 		if (!address) {
-			domainActionError = `Enter a catch-all address for ${domain.name} or use Clear.`;
+			domainActionError = t('Enter a catch-all address for {domain} or use Clear.', { domain: domain.name });
 			return;
 		}
 		catchAllBusyId = domain.id;
@@ -736,8 +823,8 @@
 			const updated = await setDomainCatchAll(domain.id, address);
 			catchAllDrafts[domain.id] = '';
 			domainActionSuccess = updated.catch_all
-				? `Catch-all for ${domain.name} is now ${updated.catch_all}.`
-				: `Catch-all for ${domain.name} was cleared.`;
+				? t('Catch-all for {domain} is now {address}.', { domain: domain.name, address: updated.catch_all })
+				: t('Catch-all for {domain} was cleared.', { domain: domain.name });
 			await refreshDashboard();
 		} catch (error) {
 			domainActionError = messageFor(error);
@@ -753,7 +840,7 @@
 		try {
 			await setDomainCatchAll(domain.id, null);
 			catchAllDrafts[domain.id] = '';
-			domainActionSuccess = `Catch-all for ${domain.name} was cleared.`;
+			domainActionSuccess = t('Catch-all for {domain} was cleared.', { domain: domain.name });
 			await refreshDashboard();
 		} catch (error) {
 			domainActionError = messageFor(error);
@@ -790,7 +877,7 @@
 		mailboxActionError = '';
 		mailboxActionSuccess = '';
 		if (managePassword.length < 12) {
-			mailboxActionError = 'Password must be at least 12 characters.';
+			mailboxActionError = t("Password must be at least 12 characters.");
 			return;
 		}
 
@@ -798,7 +885,7 @@
 		try {
 			await updateMailbox(mailbox.id, { password: managePassword });
 			managePassword = '';
-			mailboxActionSuccess = 'Password updated. Mail clients must use the new password.';
+			mailboxActionSuccess = t("Password updated. Mail clients must use the new password.");
 			await refreshDashboard();
 		} catch (error) {
 			mailboxActionError = messageFor(error);
@@ -814,14 +901,14 @@
 
 		const quota = Number.parseInt(manageQuota, 10);
 		if (!Number.isFinite(quota) || quota < 1 || quota > 102400) {
-			mailboxActionError = 'Quota must be a whole number between 1 and 102400 MB.';
+			mailboxActionError = t("Quota must be a whole number between 1 and 102400 MB.");
 			return;
 		}
 
 		mailboxActionBusy = 'quota';
 		try {
 			await updateMailbox(mailbox.id, { quota_mb: quota });
-			mailboxActionSuccess = `Quota updated to ${quota} MB.`;
+			mailboxActionSuccess = t('Quota updated to {quota} MB.', { quota });
 			await refreshDashboard();
 		} catch (error) {
 			mailboxActionError = messageFor(error);
@@ -838,7 +925,7 @@
 			await updateMailbox(mailbox.id, { active: !mailbox.active });
 			mailboxActionSuccess = mailbox.active
 				? 'Mailbox suspended. Sign-in, receiving, and sending are disabled.'
-				: 'Mailbox activated.';
+				: t("Mailbox activated.");
 			await refreshDashboard();
 		} catch (error) {
 			mailboxActionError = messageFor(error);
@@ -860,7 +947,7 @@
 			await deleteMailbox(mailbox.id);
 			managedMailboxId = null;
 			pendingDeleteId = null;
-			mailboxActionSuccess = `${mailbox.email} was deleted from Stalwart.`;
+			mailboxActionSuccess = t('{mailbox} was deleted from Stalwart.', { mailbox: mailbox.email });
 			await refreshDashboard();
 		} catch (error) {
 			mailboxActionError = messageFor(error);
@@ -874,11 +961,11 @@
 		aliasError = '';
 		aliasSuccess = '';
 		if (!aliasName.trim()) {
-			aliasError = 'Enter an alias name.';
+			aliasError = t("Enter an alias name.");
 			return;
 		}
 		if (!aliasDomainId) {
-			aliasError = 'Choose a domain for the alias.';
+			aliasError = t("Choose a domain for the alias.");
 			return;
 		}
 		const aliasAddress = `${aliasName.trim().toLowerCase()}@${domainName(aliasDomainId)}`;
@@ -891,7 +978,7 @@
 			});
 			aliasName = '';
 			aliasDescription = '';
-			aliasSuccess = `${aliasAddress} now delivers to ${mailbox.email}.`;
+			aliasSuccess = t('{alias} now delivers to {mailbox}.', { alias: aliasAddress, mailbox: mailbox.email });
 			await refreshDashboard();
 		} catch (error) {
 			aliasError = messageFor(error);
@@ -906,7 +993,7 @@
 		aliasBusy = alias.key;
 		try {
 			await deleteMailboxAlias(mailbox.id, alias.key);
-			aliasSuccess = `${alias.name}@${domainName(alias.domain_id)} was removed from ${mailbox.email}.`;
+			aliasSuccess = t('{alias} was removed from {mailbox}.', { alias: `${alias.name}@${domainName(alias.domain_id)}`, mailbox: mailbox.email });
 			await refreshDashboard();
 		} catch (error) {
 			aliasError = messageFor(error);
@@ -927,16 +1014,16 @@
 		listFormError = '';
 		listFormSuccess = '';
 		if (!newListName.trim()) {
-			listFormError = 'Enter a mailing list name.';
+			listFormError = t("Enter a mailing list name.");
 			return;
 		}
 		if (!newListDomainId) {
-			listFormError = 'Choose a domain for the mailing list.';
+			listFormError = t("Choose a domain for the mailing list.");
 			return;
 		}
 		const recipients = parseRecipients(newListRecipients);
 		if (recipients.length === 0) {
-			listFormError = 'Add at least one recipient email address.';
+			listFormError = t("Add at least one recipient email address.");
 			return;
 		}
 		creatingList = true;
@@ -947,7 +1034,7 @@
 				description: newListDescription.trim() || undefined,
 				recipients
 			});
-			listFormSuccess = `${created.email} was created with ${created.recipients.length} recipient${created.recipients.length === 1 ? '' : 's'}.`;
+			listFormSuccess = t('{email} was created with {count} recipients.', { email: created.email, count: created.recipients.length });
 			newListName = '';
 			newListDescription = '';
 			newListRecipients = '';
@@ -978,7 +1065,7 @@
 		listActionSuccess = '';
 		const recipients = parseRecipients(editListRecipients);
 		if (recipients.length === 0) {
-			listActionError = 'Add at least one recipient email address.';
+			listActionError = t("Add at least one recipient email address.");
 			return;
 		}
 		listActionBusy = 'update';
@@ -988,7 +1075,7 @@
 				recipients
 			});
 			editingListId = null;
-			listActionSuccess = `${updated.email} was updated with ${updated.recipients.length} recipient${updated.recipients.length === 1 ? '' : 's'}.`;
+			listActionSuccess = t('{email} was updated with {count} recipients.', { email: updated.email, count: updated.recipients.length });
 			await refreshDashboard();
 		} catch (error) {
 			listActionError = messageFor(error);
@@ -1009,7 +1096,7 @@
 			await deleteMailingList(list.id);
 			pendingDeleteListId = null;
 			if (editingListId === list.id) editingListId = null;
-			listActionSuccess = `${list.email} was deleted from Stalwart.`;
+			listActionSuccess = t('{email} was deleted from Stalwart.', { email: list.email });
 			await refreshDashboard();
 		} catch (error) {
 			listActionError = messageFor(error);
@@ -1060,7 +1147,7 @@
 	function parseSecurityNumber(label: string, raw: string, minimum: number, maximum: number): number {
 		const value = Number(raw);
 		if (!Number.isInteger(value) || value < minimum || value > maximum) {
-			throw new Error(`${label} must be a whole number between ${minimum} and ${maximum}.`);
+			throw new Error(t('{label} must be a whole number between {minimum} and {maximum}.', { label: t(label), minimum, maximum }));
 		}
 		return value;
 	}
@@ -1134,14 +1221,14 @@
 				)
 			};
 		} catch (error) {
-			securityFormError = error instanceof Error ? error.message : 'Check the security values.';
+			securityFormError = error instanceof Error ? error.message : t("Check the security values.");
 			return;
 		}
 		securitySaving = true;
 		try {
 			const saved = await updateSecurityPolicy(input);
 			applySecurityPolicy(saved);
-			securityFormSuccess = 'Security policy saved. New logins, lockouts, and password changes use it immediately.';
+			securityFormSuccess = t("Security policy saved. New logins, lockouts, and password changes use it immediately.");
 		} catch (error) {
 			securityFormError = messageFor(error);
 		} finally {
@@ -1185,7 +1272,7 @@
 				23
 			);
 			if (maintenance_start_hour === maintenance_end_hour) {
-				throw new Error('Maintenance window start and end hours must differ.');
+				throw new Error(t("Maintenance window start and end hours must differ."));
 			}
 			input = {
 				enabled: updatesEnabled,
@@ -1201,7 +1288,7 @@
 		updatesSaving = true;
 		try {
 			applyUpdates(await updateUpdatePolicy(input));
-			updatesFormSuccess = 'Update policy saved.';
+			updatesFormSuccess = t("Update policy saved.");
 		} catch (error) {
 			updatesFormError = formMessageFor(error);
 		} finally {
@@ -1217,8 +1304,10 @@
 			const dashboard = await checkUpdates();
 			applyUpdates(dashboard);
 			updatesActionSuccess = dashboard.latest
-				? `Update check completed: Dmail ${dashboard.latest.version} is available.`
-				: 'Update check completed: no newer stable release is available.';
+				? t('Update check completed: Dmail {version} is available.', {
+						version: dashboard.latest.version
+					})
+				: t("Update check completed: no newer stable release is available.");
 		} catch (error) {
 			updatesActionError = formMessageFor(error);
 		} finally {
@@ -1232,7 +1321,7 @@
 		updatesApplying = true;
 		try {
 			applyUpdates(await applyUpdate());
-			updatesActionSuccess = 'Update request sent to dmail-updater.';
+			updatesActionSuccess = t("Update request sent to dmail-updater.");
 		} catch (error) {
 			updatesActionError = formMessageFor(error);
 			try {
@@ -1299,21 +1388,21 @@
 	function parseBackupInteger(label: string, raw: string, minimum: number, maximum: number): number {
 		const value = Number(raw);
 		if (!Number.isInteger(value) || value < minimum || value > maximum) {
-			throw new Error(`${label} must be a whole number between ${minimum} and ${maximum}.`);
+			throw new Error(t('{label} must be a whole number between {minimum} and {maximum}.', { label: t(label), minimum, maximum }));
 		}
 		return value;
 	}
 
 	function validateBackupS3Fields(): void {
 		const endpoint = backupS3Endpoint.trim();
-		if (!endpoint) throw new Error('Enter an S3 endpoint URL.');
+		if (!endpoint) throw new Error(t("Enter an S3 endpoint URL."));
 		if (!/^https?:\/\//i.test(endpoint)) {
-			throw new Error('S3 endpoint URL must start with http:// or https://.');
+			throw new Error(t("S3 endpoint URL must start with http:// or https://."));
 		}
-		if (!backupS3Bucket.trim()) throw new Error('Enter an S3 bucket name.');
-		if (!backupS3AccessKey.trim()) throw new Error('Enter an S3 access key ID.');
+		if (!backupS3Bucket.trim()) throw new Error(t("Enter an S3 bucket name."));
+		if (!backupS3AccessKey.trim()) throw new Error(t("Enter an S3 access key ID."));
 		if (!backupS3SecretSet && !backupS3SecretKey) {
-			throw new Error('Enter an S3 secret access key.');
+			throw new Error(t("Enter an S3 secret access key."));
 		}
 	}
 
@@ -1345,11 +1434,11 @@
 			if (backupTarget === 's3') validateBackupS3Fields();
 			const encryptionKey = backupEncryptionKey.trim();
 			if (encryptionKey && !/^[0-9a-fA-F]{64}$/.test(encryptionKey)) {
-				throw new Error('Backup encryption key must be exactly 64 hexadecimal characters.');
+				throw new Error(t("Backup encryption key must be exactly 64 hexadecimal characters."));
 			}
 			if (backupEncryptionEnabled && !backupEncryptionKeySet && !encryptionKey) {
 				throw new Error(
-					'Enter a 64-character hex backup encryption key or generate a new one before enabling encryption.'
+					t('Enter a 64-character hex backup encryption key or generate a new one before enabling encryption.')
 				);
 			}
 			const input: Parameters<typeof updateBackupSettings>[0] = {
@@ -1369,8 +1458,9 @@
 			backupSaving = true;
 			const saved = await updateBackupSettings(input);
 			applyBackupDashboard(saved);
-			backupFormSuccess =
-				'Backup settings saved. The next scheduled or manual backup uses the new target, schedule, and retention.';
+			backupFormSuccess = t(
+				'Backup settings saved. The next scheduled or manual backup uses the new target, schedule, and retention.'
+			);
 		} catch (error) {
 			backupFormError = formMessageFor(error);
 		} finally {
@@ -1386,7 +1476,7 @@
 		try {
 			validateBackupS3Fields();
 		} catch (error) {
-			backupFormError = error instanceof Error ? error.message : 'Check the S3 settings.';
+			backupFormError = error instanceof Error ? error.message : t("Check the S3 settings.");
 			return;
 		}
 		backupTesting = true;
@@ -1487,13 +1577,14 @@
 				)
 			};
 			if (input.max_attachment_size_mb > input.max_message_size_mb) {
-				throw new Error('Maximum attachment size cannot exceed the maximum message size.');
+				throw new Error(t("Maximum attachment size cannot exceed the maximum message size."));
 			}
 			antiabuseSaving = true;
 			const saved = await updateAntiAbuse(input);
 			applyAntiAbuse(saved);
-			antiabuseFormSuccess =
-				'Anti-abuse limits saved and applied in Stalwart. SMTP submission and webmail use them immediately.';
+			antiabuseFormSuccess = t(
+				'Anti-abuse limits saved and applied in Stalwart. SMTP submission and webmail use them immediately.'
+			);
 		} catch (error) {
 			antiabuseFormError = formMessageFor(error);
 		} finally {
@@ -1529,7 +1620,7 @@
 			'update.failed': 'Dmail update failed',
 			test: 'Test notification'
 		};
-		return labels[eventType] ?? eventType;
+		return t(labels[eventType] ?? eventType);
 	}
 
 	async function handleSaveNotifications(event: SubmitEvent) {
@@ -1563,16 +1654,16 @@
 				1440
 			);
 			if (notificationsEnabled && !notificationsEmailEnabled && !notificationsWebhookEnabled) {
-				throw new Error('Enable at least one notification channel before enabling notifications.');
+				throw new Error(t("Enable at least one notification channel before enabling notifications."));
 			}
 			const recipient = notificationsEmailRecipient.trim();
 			const sender = notificationsEmailSender.trim();
 			if (notificationsEmailEnabled) {
 				if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
-					throw new Error('Enter a valid administrator email address for email notifications.');
+					throw new Error(t("Enter a valid administrator email address for email notifications."));
 				}
 				if (sender && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender)) {
-					throw new Error('Enter a valid sender email address, or leave it blank to derive one.');
+					throw new Error(t("Enter a valid sender email address, or leave it blank to derive one."));
 				}
 			}
 			const webhookUrl = notificationsWebhookUrl.trim();
@@ -1581,13 +1672,13 @@
 				try {
 					parsed = new URL(webhookUrl);
 				} catch {
-					throw new Error('Enter a valid webhook URL.');
+					throw new Error(t("Enter a valid webhook URL."));
 				}
 				if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-					throw new Error('Webhook URL must use http or https.');
+					throw new Error(t("Webhook URL must use http or https."));
 				}
 				if (parsed.username || parsed.password) {
-					throw new Error('Webhook URL must not contain credentials.');
+					throw new Error(t("Webhook URL must not contain credentials."));
 				}
 			}
 			const input: Parameters<typeof updateNotificationSettings>[0] = {
@@ -1606,8 +1697,9 @@
 			notificationsSaving = true;
 			const saved = await updateNotificationSettings(input);
 			applyNotifications(saved);
-			notificationsFormSuccess =
-				'Notification settings saved. The monitor checks Stalwart, queue depth, disk space, and TLS expiry in the background.';
+			notificationsFormSuccess = t(
+				'Notification settings saved. The monitor checks Stalwart, queue depth, disk space, and TLS expiry in the background.'
+			);
 		} catch (error) {
 			notificationsFormError = formMessageFor(error);
 		} finally {
@@ -1661,23 +1753,23 @@
 		const reject = Number(antispamScoreReject);
 		const discard = Number(antispamScoreDiscard);
 		if (!Number.isFinite(spam) || spam <= 0 || spam > 100) {
-			antispamFormError = 'Spam threshold must be between 0 and 100 (greater than 0).';
+			antispamFormError = t("Spam threshold must be between 0 and 100 (greater than 0).");
 			return;
 		}
 		if (!Number.isFinite(reject) || reject < 0 || reject > 100) {
-			antispamFormError = 'Reject threshold must be between 0 and 100 (0 disables).';
+			antispamFormError = t("Reject threshold must be between 0 and 100 (0 disables).");
 			return;
 		}
 		if (!Number.isFinite(discard) || discard < 0 || discard > 100) {
-			antispamFormError = 'Discard threshold must be between 0 and 100 (0 disables).';
+			antispamFormError = t("Discard threshold must be between 0 and 100 (0 disables).");
 			return;
 		}
 		if (reject > 0 && reject < spam) {
-			antispamFormError = 'Reject threshold must be 0 or at least the spam threshold.';
+			antispamFormError = t("Reject threshold must be 0 or at least the spam threshold.");
 			return;
 		}
 		if (discard > 0 && discard < spam) {
-			antispamFormError = 'Discard threshold must be 0 or at least the spam threshold.';
+			antispamFormError = t("Discard threshold must be 0 or at least the spam threshold.");
 			return;
 		}
 		antispamSaving = true;
@@ -1693,7 +1785,7 @@
 				trusted_domains: parseDomainList(antispamTrustedDomains)
 			});
 			applyAntispam(saved);
-			antispamFormSuccess = 'Antispam settings saved and applied in Stalwart.';
+			antispamFormSuccess = t("Antispam settings saved and applied in Stalwart.");
 		} catch (error) {
 			antispamFormError = messageFor(error);
 		} finally {
@@ -1763,26 +1855,26 @@
 	function logLevelClass(level: string): string {
 		switch (level) {
 			case 'error':
-				return 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-red-700 dark:text-red-300';
+				return badgeDanger;
 			case 'warn':
-				return 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-amber-700 dark:text-amber-300';
+				return badgeWarning;
 			case 'info':
-				return 'rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-blue-700 dark:text-blue-300';
+				return badgeInfo;
 			default:
-				return 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-slate-600 dark:text-slate-300';
+				return badgeNeutral;
 		}
 	}
 
 	function outboundRelayError(): string {
 		const host = outboundHost.trim();
-		if (!host) return 'Enter a relay hostname or IP address.';
+		if (!host) return t("Enter a relay hostname or IP address.");
 		const port = Number.parseInt(outboundPort, 10);
 		if (!Number.isFinite(port) || port < 1 || port > 65535) {
-			return 'Relay port must be a whole number between 1 and 65535.';
+			return t("Relay port must be a whole number between 1 and 65535.");
 		}
 		const username = outboundUsername.trim();
 		if (!username && outboundPassword) {
-			return 'Enter a relay username when providing a relay password.';
+			return t("Enter a relay username when providing a relay password.");
 		}
 		if (username && !outboundPassword) {
 			const sameEndpoint =
@@ -1791,7 +1883,7 @@
 				outbound?.relay_tls === outboundTls &&
 				(outbound?.relay_username ?? '') === username;
 			if (!outboundPasswordSet || !sameEndpoint) {
-				return 'Enter the relay password. It is required when changing the relay endpoint or username.';
+				return t("Enter the relay password. It is required when changing the relay endpoint or username.");
 			}
 		}
 		return '';
@@ -1830,8 +1922,11 @@
 			applyOutbound(saved);
 			outboundFormSuccess =
 				saved.mode === 'relay'
-					? `Outbound mail will be delivered through ${saved.relay_host}:${saved.relay_port}.`
-					: 'Outbound mail will be delivered directly to recipient MX servers.';
+					? t('Outbound mail will be delivered through {host}:{port}.', {
+							host: saved.relay_host ?? '',
+							port: saved.relay_port ?? ''
+						})
+					: t("Outbound mail will be delivered directly to recipient MX servers.");
 			await refreshDashboard();
 		} catch (error) {
 			outboundFormError = messageFor(error);
@@ -1866,7 +1961,7 @@
 		try {
 			await retryQueuedMessage(message.id);
 			queueConfirmDeleteId = null;
-			queueActionSuccess = `Queued message from ${message.return_path || 'unknown sender'} was rescheduled for immediate delivery.`;
+			queueActionSuccess = t('Queued message from {sender} was rescheduled for immediate delivery.', { sender: message.return_path || t('unknown sender') });
 			await refreshDashboard();
 		} catch (error) {
 			queueActionError = messageFor(error);
@@ -1886,7 +1981,7 @@
 		try {
 			await deleteQueuedMessage(message.id);
 			queueConfirmDeleteId = null;
-			queueActionSuccess = 'Queued message deleted and delivery cancelled.';
+			queueActionSuccess = t("Queued message deleted and delivery cancelled.");
 			await refreshDashboard();
 		} catch (error) {
 			queueActionError = messageFor(error);
@@ -1898,13 +1993,28 @@
 	function queueStatusLabel(status: string): string {
 		switch (status) {
 			case 'scheduled':
-				return 'Scheduled';
+				return t('Scheduled');
 			case 'temporary_failure':
-				return 'Retrying';
+				return t('Retrying');
 			case 'permanent_failure':
-				return 'Failed';
+				return t('Failed');
 			case 'completed':
-				return 'Delivered';
+				return t('Delivered');
+			default:
+				return status;
+		}
+	}
+
+	function doctorStatusLabel(status: string): string {
+		switch (status) {
+			case 'ok':
+				return t('Ok');
+			case 'warning':
+				return t('Warning');
+			case 'error':
+				return t('Error');
+			case 'skipped':
+				return t('Skipped');
 			default:
 				return status;
 		}
@@ -1913,28 +2023,28 @@
 	function queueStatusClass(status: string): string {
 		switch (status) {
 			case 'scheduled':
-				return 'rounded-full bg-blue-500/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300';
+				return badgeInfo;
 			case 'temporary_failure':
-				return 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300';
+				return badgeWarning;
 			case 'permanent_failure':
-				return 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300';
+				return badgeDanger;
 			case 'completed':
-				return 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300';
+				return badgeSuccess;
 			default:
-				return 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300';
+				return badgeNeutral;
 		}
 	}
 
 	function doctorStatusClass(status: DoctorCheck['status']): string {
 		switch (status) {
 			case 'ok':
-				return 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-emerald-700 dark:text-emerald-300';
+				return badgeSuccess;
 			case 'warning':
-				return 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-amber-700 dark:text-amber-300';
+				return badgeWarning;
 			case 'error':
-				return 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-red-700 dark:text-red-300';
+				return badgeDanger;
 			default:
-				return 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold uppercase text-slate-600 dark:text-slate-300';
+				return badgeNeutral;
 		}
 	}
 
@@ -1944,14 +2054,14 @@
 		domainFormSuccess = '';
 
 		if (!newDomain.trim()) {
-			domainFormError = 'Enter a domain name.';
+			domainFormError = t("Enter a domain name.");
 			return;
 		}
 
 		creatingDomain = true;
 		try {
 			const created = await createDomain(newDomain);
-			domainFormSuccess = `${created.name} was created in Stalwart.`;
+			domainFormSuccess = t('{name} was created in Stalwart.', { name: created.name });
 			newDomain = '';
 			await refreshDashboard();
 		} catch (error) {
@@ -1986,11 +2096,11 @@
 		formSuccess = '';
 
 		if (!newName.trim()) {
-			formError = 'Enter the administrator name.';
+			formError = t("Enter the administrator name.");
 			return;
 		}
 		if (newPassword.length < 12) {
-			formError = 'Password must be at least 12 characters.';
+			formError = t("Password must be at least 12 characters.");
 			return;
 		}
 
@@ -2002,7 +2112,7 @@
 				password: newPassword,
 				role: newRole
 			});
-			formSuccess = `${created.email} was added as ${created.role}. They must enroll two-factor authentication at first sign-in.`;
+			formSuccess = t('{email} was added as {role}. They must enroll two-factor authentication at first sign-in.', { email: created.email, role: created.role });
 			newName = '';
 			newEmail = '';
 			newPassword = '';
@@ -2074,19 +2184,20 @@
 	};
 
 	function actionLabel(action: string): string {
-		return actionLabels[action] ?? action;
+		const label = actionLabels[action];
+		return label ? t(label) : action;
 	}
 
 	function actorLabel(entry: AuditLogItem): string {
 		if (entry.actor_type === 'admin') {
 			const match = admins.find((item) => item.id === entry.actor_id);
-			return match ? match.email : `Administrator #${entry.actor_id}`;
+			return match ? match.email : t('Administrator #{id}', { id: entry.actor_id ?? '' });
 		}
-		if (entry.actor_type === 'setup') return 'Initial setup';
-		if (entry.actor_type === 'system') return 'Dmail';
-		if (entry.actor_type === 'mailbox') return 'Mailbox user';
-		if (entry.actor_type === 'break_glass') return 'Break-glass CLI';
-		if (entry.actor_type === 'anonymous') return 'Unauthenticated';
+		if (entry.actor_type === 'setup') return t('Initial setup');
+		if (entry.actor_type === 'system') return t('Dmail');
+		if (entry.actor_type === 'mailbox') return t('Mailbox user');
+		if (entry.actor_type === 'break_glass') return t('Break-glass CLI');
+		if (entry.actor_type === 'anonymous') return t('Unauthenticated');
 		return entry.actor_type;
 	}
 
@@ -2095,7 +2206,7 @@
 	}
 
 	function formatBytes(bytes: number | null): string {
-		if (bytes === null) return 'Unlimited';
+		if (bytes === null) return t('Unlimited');
 		if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
 		if (bytes < 1024 * 1024 * 1024) {
 			const megabytes = bytes / (1024 * 1024);
@@ -2107,80 +2218,138 @@
 	function updateRunStatusLabel(status: string): string {
 		switch (status) {
 			case 'requested':
-				return 'requested';
+				return t('requested');
 			case 'running':
-				return 'running';
+				return t('running');
 			case 'success':
-				return 'success';
+				return t('success');
 			case 'failed':
-				return 'failed';
+				return t('failed');
 			case 'rolled_back':
-				return 'rolled back';
+				return t('rolled back');
 			case 'rejected':
-				return 'rejected';
+				return t('rejected');
 			default:
 				return status;
 		}
 	}
 
 	function formatDate(value: string | null): string {
-		if (!value) return 'Never';
-		const date = new Date(value);
-		if (Number.isNaN(date.getTime())) return value;
-		return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(
-			date
-		);
+		return formatLocaleDate(value, undefined, t('Never'));
 	}
 
 	const inputClass =
 		'mt-1.5 block w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100 dark:placeholder:text-slate-500';
 	const labelClass = 'block text-sm font-medium text-slate-700 dark:text-slate-200';
 	const primaryButtonClass =
-		'inline-flex items-center justify-center rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:focus-visible:ring-offset-slate-900';
+		'inline-flex min-h-10 items-center justify-center rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:focus-visible:ring-offset-slate-900';
 	const secondaryButtonClass =
-		'inline-flex items-center justify-center rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800';
+		'inline-flex min-h-10 items-center justify-center rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-100 dark:hover:bg-slate-800 dark:focus-visible:ring-offset-slate-900';
 	const cardClass =
-		'rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900/60';
+		'rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6 dark:border-slate-800 dark:bg-slate-900/60';
+	const sectionClass = `${cardClass} mt-5 scroll-mt-32`;
+	const emptyStateClass =
+		'rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-5 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-950/30 dark:text-slate-300';
+	const navLinkClass =
+		'inline-flex min-h-9 shrink-0 items-center rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-600 transition hover:bg-slate-100 hover:text-slate-950 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white';
+	const navLinkActiveClass =
+		'inline-flex min-h-9 shrink-0 items-center rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white shadow-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900';
+	const quickLinkClass =
+		'flex items-center justify-between gap-3 rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50/60 hover:text-blue-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:text-slate-200 dark:hover:border-blue-800 dark:hover:bg-blue-950/30 dark:hover:text-blue-100';
+	const badgeBase =
+		'inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ring-inset';
+	const badgeSuccess =
+		`${badgeBase} bg-emerald-500/10 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-400/10 dark:text-emerald-300 dark:ring-emerald-400/20`;
+	const badgeDanger =
+		`${badgeBase} bg-red-500/10 text-red-700 ring-red-600/20 dark:bg-red-400/10 dark:text-red-300 dark:ring-red-400/20`;
+	const badgeWarning =
+		`${badgeBase} bg-amber-500/10 text-amber-800 ring-amber-600/20 dark:bg-amber-400/10 dark:text-amber-200 dark:ring-amber-400/20`;
+	const badgeInfo =
+		`${badgeBase} bg-blue-500/10 text-blue-700 ring-blue-600/20 dark:bg-blue-400/10 dark:text-blue-200 dark:ring-blue-400/20`;
+	const badgeNeutral =
+		`${badgeBase} bg-slate-500/10 text-slate-700 ring-slate-500/20 dark:bg-slate-400/10 dark:text-slate-200 dark:ring-slate-400/20`;
 </script>
 
 <svelte:head>
-	<title>Admin — Dmail</title>
+	<title>{t("Admin — Dmail")}</title>
 </svelte:head>
 
 <div class="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-	<header class="border-b border-slate-200 bg-white/80 backdrop-blur dark:border-slate-800 dark:bg-slate-900/70">
-		<div class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-6 py-4">
+	<a
+		href="#admin-main"
+		class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-blue-700 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
+	>
+		{t("Skip to main content")}
+	</a>
+	<header class="sticky top-0 z-30 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
+		<div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
 			<a
 				href="/admin"
 				class="flex items-center gap-3 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
 			>
 				<img src={dmailMark} alt="" class="h-9 w-9" width="36" height="36" />
-				<span class="text-lg font-bold tracking-tight">Dmail</span>
-				<span
-					class="rounded-full bg-blue-600/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:bg-blue-400/10 dark:text-blue-200"
-				>
-					Admin
-				</span>
+				<span class="text-lg font-bold tracking-tight">{t("Dmail")}</span>
+				<span class={badgeInfo}>{' '}{t("Admin")}{' '}</span>
 			</a>
-			{#if admin}
-				<div class="flex items-center gap-3">
-					<span class="hidden text-sm text-slate-600 sm:inline dark:text-slate-300">{admin.email}</span>
+			<div class="flex flex-wrap items-center justify-end gap-2">
+				<label for="admin-locale" class="sr-only">{t("Language")}</label>
+				<select
+					id="admin-locale"
+					value={currentLocale}
+					onchange={(event) => setLocale(event.currentTarget.value as 'en' | 'id')}
+					class="rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950/60 dark:text-slate-100"
+					aria-label={t("Language")}
+				>
+					<option value="en">{t("English")}</option>
+					<option value="id">{t("Bahasa Indonesia")}</option>
+				</select>
+				{#if admin}
+					<span class="hidden text-sm text-slate-600 md:inline dark:text-slate-300">{admin.email}</span>
 					<button
 						type="button"
-						class="{secondaryButtonClass} px-3 py-2 text-xs"
+						class="{secondaryButtonClass} min-h-9 px-3 py-1.5 text-xs"
 						disabled={actionInProgress !== null}
 						onclick={() => void handleLogout('current')}
 					>
-						{actionInProgress === 'current' ? 'Signing out…' : 'Sign out'}
+						{actionInProgress === 'current' ? t('Signing out…') : t('Sign out')}
 					</button>
-				</div>
-			{/if}
+				{/if}
+			</div>
 		</div>
+		{#if admin}
+			<nav
+				aria-label={t("Admin navigation")}
+				class="border-t border-slate-200/80 dark:border-slate-800"
+			>
+				<div class="mx-auto max-w-6xl px-4 sm:px-6">
+					<div class="flex gap-1 overflow-x-auto py-2">
+						{#each sectionLinks as link (link.id)}
+							<a
+								href={`#${link.id}`}
+								class={activeSection === link.id ? navLinkActiveClass : navLinkClass}
+								aria-current={activeSection === link.id ? 'location' : undefined}
+								onclick={() => (activeSection = link.id)}
+							>
+								{t(link.label)}
+							</a>
+						{/each}
+					</div>
+				</div>
+			</nav>
+		{/if}
 	</header>
 
-	<main class="mx-auto max-w-6xl px-6 py-10">
+	<main id="admin-main" tabindex="-1" aria-busy={loading || dashboardLoading} class="mx-auto max-w-6xl px-4 py-8 focus:outline-none sm:px-6 sm:py-10">
 		{#if loading}
-			<p class="text-sm text-slate-600 dark:text-slate-300" role="status">Loading admin session…</p>
+			<div class="flex items-center justify-center py-16" role="status" aria-live="polite">
+				<div class="flex flex-col items-center gap-3 rounded-2xl border border-slate-200 bg-white px-8 py-7 shadow-sm dark:border-slate-800 dark:bg-slate-900/60">
+					<span
+						class="h-7 w-7 animate-spin rounded-full border-2 border-blue-200 border-t-blue-700 dark:border-blue-900 dark:border-t-blue-300"
+						aria-hidden="true"
+					></span>
+					<p class="text-sm text-slate-600 dark:text-slate-300">{t("Loading admin session…")}</p>
+				</div>
+			</div>
 		{:else if loadError}
 			<div
 				role="alert"
@@ -2188,25 +2357,23 @@
 			>
 				{loadError}
 			</div>
-			<button type="button" class="{secondaryButtonClass} mt-4" onclick={() => void initialise()}>
-				Try again
-			</button>
+			<button type="button" class="{secondaryButtonClass} mt-4" onclick={() => void initialise()}>{' '}{t("Try again")}{' '}</button>
 		{:else if admin}
-			<div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+			<div id="overview" class="flex scroll-mt-32 flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
 				<div class="max-w-2xl">
-					<p class="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">
-						Admin console
-					</p>
-					<h1 class="mt-3 text-3xl font-bold tracking-tight text-slate-950 dark:text-white">
-						Welcome, {admin.name}
+					<p class="text-sm font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">{t("Admin console")}</p>
+					<h1 class="mt-2 text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
+						{t("Welcome, {name}", { name: admin.name })}
 					</h1>
 					<p class="mt-3 leading-7 text-slate-600 dark:text-slate-300">
-						Signed in as a {admin.role} with verified two-factor authentication. Manage domains,
-						mailboxes, aliases, mailing lists, and server health from this console.
+						{t("Signed in as a {role} with verified two-factor authentication. Manage domains, mailboxes, aliases, mailing lists, and server health from this console.", { role: admin.role })}
 					</p>
 				</div>
 				{#if dashboardLoading}
-					<span class="text-xs text-slate-500 dark:text-slate-400" role="status">Refreshing data…</span>
+					<span class="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400" role="status" aria-live="polite">
+						<span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-blue-200 border-t-blue-700 dark:border-blue-900 dark:border-t-blue-300" aria-hidden="true"></span>
+						{t("Refreshing data…")}
+					</span>
 				{/if}
 			</div>
 
@@ -2225,18 +2392,16 @@
 					class="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-100"
 				>
 					<div>
-						<p class="font-semibold">Dmail {updates.banner.version} is available.</p>
+						<p class="font-semibold">{t("Dmail {version} is available.", { version: updates.banner.version })}</p>
 						<p class="mt-0.5 text-xs">
-							Running {updates.current_version}. Review the release notes and install when ready.
+							{t("Running {current}. Review the release notes and install when ready.", { current: updates.current_version })}
 						</p>
 					</div>
 					<div class="flex flex-wrap items-center gap-2">
 						<a
 							href="#updates"
 							class="rounded-lg px-3 py-1.5 text-xs font-semibold text-blue-800 underline underline-offset-2 hover:text-blue-950 dark:text-blue-200 dark:hover:text-white"
-						>
-							View updates
-						</a>
+						>{' '}{t("View updates")}{' '}</a>
 						{#if isSuperadmin}
 							<button
 								type="button"
@@ -2244,74 +2409,69 @@
 								disabled={updatesDismissing}
 								onclick={() => void handleDismissUpdateBanner()}
 							>
-								{updatesDismissing ? 'Dismissing…' : 'Dismiss'}
+								{updatesDismissing ? t('Dismissing…') : t('Dismiss')}
 							</button>
 						{/if}
 					</div>
 				</div>
 			{/if}
 
-			<div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-				<div class={cardClass}>
-					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Dmail version</p>
+			<div class="mt-7 grid gap-4 sm:grid-cols-2 lg:grid-cols-4" role="list" aria-label={t("Overview")}>
+				<div class="{cardClass} border-slate-200/80 dark:border-slate-800" role="listitem">
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Dmail version")}</p>
 					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.version ?? '—'}</p>
 					<p class="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
-						build {overview?.build_commit?.slice(0, 12) ?? 'dev'}
+						{t("Build")} {overview?.build_commit?.slice(0, 12) ?? 'dev'}
 					</p>
 				</div>
-				<div class={cardClass}>
-					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Stalwart engine</p>
-					<p class="mt-2 text-2xl font-bold tracking-tight">
-						{overview?.stalwart_configured ? 'Configured' : 'Not configured'}
+				<div class="{cardClass} border-slate-200/80 dark:border-slate-800" role="listitem">
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Stalwart engine")}</p>
+					<p class="mt-2 flex items-center gap-2 text-2xl font-bold tracking-tight">
+						<span
+							class={overview?.stalwart_configured ? 'h-2.5 w-2.5 rounded-full bg-emerald-500' : 'h-2.5 w-2.5 rounded-full bg-amber-500'}
+							aria-hidden="true"
+						></span>
+						{overview?.stalwart_configured ? t('Configured') : t('Not configured')}
 					</p>
 					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
 						{overview?.stalwart_configured
-							? 'Management API settings present'
-							: 'Set DMAIL_STALWART_URL and token'}
+							? t('Management API settings present')
+							: t('Set DMAIL_STALWART_URL and token')}
 					</p>
 				</div>
-				<div class={cardClass}>
-					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Administrators</p>
+				<div class="{cardClass} border-slate-200/80 dark:border-slate-800" role="listitem">
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Administrators")}</p>
 					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.admin_count ?? '—'}</p>
 					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-						{overview ? `${overview.active_admin_count} active` : 'Loading…'}
+						{overview ? t('{count} active', { count: overview.active_admin_count }) : t('Loading…')}
 					</p>
 				</div>
-				<div class={cardClass}>
-					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Audit events</p>
+				<div class="{cardClass} border-slate-200/80 dark:border-slate-800" role="listitem">
+					<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Audit events")}</p>
 					<p class="mt-2 text-2xl font-bold tracking-tight">{overview?.audit_event_count ?? '—'}</p>
-					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Recorded security activity</p>
+					<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("Recorded security activity")}</p>
 				</div>
 			</div>
 
-			<section class="{cardClass} mt-5">
+			<section id="domains" class={sectionClass}>
 				<div class="flex flex-wrap items-center justify-between gap-3">
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Domains</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Domains are stored in Stalwart and managed through its JMAP API.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Domains")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Domains are stored in Stalwart and managed through its JMAP API.")}{' '}</p>
 					</div>
 					<button
 						type="button"
 						class="{secondaryButtonClass} px-3 py-2 text-xs"
 						disabled={dashboardLoading}
 						onclick={() => void refreshDashboard()}
-					>
-						Refresh
-					</button>
+					>{' '}{t("Refresh")}{' '}</button>
 				</div>
 
 				{#if overview && !overview.stalwart_configured}
 					<div
 						role="status"
 						class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
-					>
-						Stalwart is not configured yet. Set
-						<code class="font-mono text-xs">DMAIL_STALWART_URL</code> and
-						<code class="font-mono text-xs">DMAIL_STALWART_TOKEN</code> on the Dmail server to
-						manage domains here.
-					</div>
+					>{' '}{t("Stalwart is not configured yet. Set")}{' '}<code class="font-mono text-xs">{t("DMAIL_STALWART_URL")}</code>{' '}{t("and")}{' '}<code class="font-mono text-xs">{t("DMAIL_STALWART_TOKEN")}</code>{' '}{t("on the Dmail server to manage domains here.")}{' '}</div>
 				{:else if domainsError}
 					<div
 						role="alert"
@@ -2359,7 +2519,7 @@
 						novalidate
 					>
 						<div class="flex-1">
-							<label for="new-domain" class={labelClass}>Add a domain</label>
+							<label for="new-domain" class={labelClass}>{t("Add a domain")}</label>
 							<input
 								id="new-domain"
 								name="domain"
@@ -2367,31 +2527,31 @@
 								autocomplete="off"
 								autocapitalize="none"
 								spellcheck="false"
-								placeholder="example.com"
+								placeholder={t("example.com")}
 								bind:value={newDomain}
 								disabled={creatingDomain}
 								class={inputClass}
 							/>
 						</div>
 						<button type="submit" class="{primaryButtonClass} shrink-0" disabled={creatingDomain}>
-							{creatingDomain ? 'Adding…' : 'Add domain'}
+							{creatingDomain ? t("Adding…") : t("Add domain")}
 						</button>
 					</form>
 
 					{#if domains.length === 0}
-						<p class="mt-5 text-sm text-slate-600 dark:text-slate-300">
-							No domains yet. Add your first domain above.
-						</p>
+						<div class="{emptyStateClass} mt-5" role="status">{t("No domains yet. Add your first domain above.")}</div>
 					{:else}
-						<div class="mt-5 overflow-x-auto">
-							<table class="min-w-full text-left text-sm">
-								<thead class="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<div class="mt-5 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800" tabindex="0" role="region" aria-label={t("Domain list")}>
+							<table class="min-w-[56rem] text-left text-sm">
+								<caption class="sr-only">{t("Domains")}</caption>
+								<thead class="border-b border-slate-200 bg-slate-50/70 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:bg-slate-950/30 dark:text-slate-400">
 									<tr>
-										<th scope="col" class="px-3 py-2 font-semibold">Domain</th>
-										<th scope="col" class="px-3 py-2 font-semibold">Status</th>
-										<th scope="col" class="px-3 py-2 font-semibold">Catch-all</th>
-										<th scope="col" class="px-3 py-2 font-semibold">Aliases</th>
-										<th scope="col" class="px-3 py-2 font-semibold">Created</th>
+										<th scope="col" class="px-3 py-2 font-semibold">{t("Domain")}</th>
+										<th scope="col" class="px-3 py-2 font-semibold">{t("Status")}</th>
+										<th scope="col" class="px-3 py-2 font-semibold">{t("Catch-all")}</th>
+										<th scope="col" class="px-3 py-2 font-semibold">{t("Aliases")}</th>
+										<th scope="col" class="px-3 py-2 font-semibold">{t("Created")}</th>
 									</tr>
 								</thead>
 								<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -2403,9 +2563,7 @@
 													<details class="mt-1">
 														<summary
 															class="cursor-pointer text-xs font-semibold text-blue-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300"
-														>
-															DNS records
-														</summary>
+														>{' '}{t("DNS records")}{' '}</summary>
 														<div class="mt-2 max-w-xl">
 															<pre
 																class="overflow-x-auto whitespace-pre-wrap rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-5 text-slate-200">{domain.dns_zone_file}</pre>
@@ -2414,7 +2572,7 @@
 																class="mt-2 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
 																onclick={() => void copyDomainRecords(domain)}
 															>
-																{copiedDomainId === domain.id ? 'Copied' : 'Copy DNS records'}
+																{copiedDomainId === domain.id ? t("Copied") : t("Copy DNS records")}
 															</button>
 														</div>
 													</details>
@@ -2426,7 +2584,7 @@
 														disabled={domainDnsBusyId === domain.id}
 														onclick={() => void verifyDomainDns(domain)}
 													>
-														{domainDnsBusyId === domain.id ? 'Checking DNS…' : 'Verify public DNS'}
+														{domainDnsBusyId === domain.id ? t("Checking DNS…") : t("Verify public DNS")}
 													</button>
 													<button
 														type="button"
@@ -2434,7 +2592,7 @@
 														disabled={domainDkimBusyId === domain.id}
 														onclick={() => toggleDkimConfirm(domain.id)}
 													>
-														{domainDkimBusyId === domain.id ? 'Rotating DKIM…' : 'Rotate DKIM'}
+														{domainDkimBusyId === domain.id ? t("Rotating DKIM…") : t("Rotate DKIM")}
 													</button>
 												</div>
 												{#if domainDnsErrors[domain.id]}
@@ -2452,16 +2610,15 @@
 														<div class="flex flex-wrap items-center gap-2">
 															<span
 																class={dnsCheck.summary.status === 'ok'
-																	? 'rounded-full bg-emerald-500/10 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300'
+																	? badgeSuccess
 																	: dnsCheck.summary.status === 'error'
-																		? 'rounded-full bg-red-500/10 px-2 py-0.5 font-semibold text-red-700 dark:text-red-300'
-																		: 'rounded-full bg-amber-500/10 px-2 py-0.5 font-semibold text-amber-700 dark:text-amber-300'}
+																		? badgeDanger
+																		: badgeWarning}
 															>
-																{dnsCheck.summary.status}
+																{doctorStatusLabel(dnsCheck.summary.status)}
 															</span>
 															<span class="text-slate-600 dark:text-slate-300">
-																{dnsCheck.summary.ok} ok · {dnsCheck.summary.warning} warning · {dnsCheck.summary.error} error
-															</span>
+																{dnsCheck.summary.ok}{' '}{t("ok ·")}{' '}{dnsCheck.summary.warning}{' '}{t("warning ·")}{' '}{dnsCheck.summary.error}{' '}{t("error")}{' '}</span>
 															<span class="text-slate-500 dark:text-slate-400">
 																{formatDate(dnsCheck.generated_at)}
 															</span>
@@ -2473,7 +2630,7 @@
 																		<span class="font-semibold text-slate-800 dark:text-slate-100">
 																			{check.title}
 																		</span>
-																		<span class={doctorStatusClass(check.status)}>{check.status}</span>
+																		<span class={doctorStatusClass(check.status)}>{doctorStatusLabel(check.status)}</span>
 																	</div>
 																	<p class="mt-0.5 text-slate-600 dark:text-slate-300">{check.summary}</p>
 																	{#if check.remediation}
@@ -2484,24 +2641,15 @@
 																</li>
 															{/each}
 														</ul>
-														<p class="mt-2 text-slate-500 dark:text-slate-400">
-															Public DNS checks use the server's configured resolver
-															(DMAIL_DOCTOR_DNS_SERVER or /etc/resolv.conf).
-														</p>
+														<p class="mt-2 text-slate-500 dark:text-slate-400">{' '}{t("Public DNS checks use the server's configured resolver (DMAIL_DOCTOR_DNS_SERVER or /etc/resolv.conf).")}{' '}</p>
 													</div>
 												{/each}
 												{#if domainDkimConfirmId === domain.id}
 													<div
 														class="mt-2 max-w-xl rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
 													>
-														<p class="font-semibold">Rotate DKIM signing keys for {domain.name}?</p>
-														<p class="mt-1 leading-5">
-															Dmail will generate new Ed25519/RSA keys, make them active,
-															move current active keys to retiring, and delete older
-															retiring/retired keys. Publish the new DNS TXT records and keep
-															the retiring selector records for at least the DNS TTL/overlap
-															window before removing them.
-														</p>
+														<p class="font-semibold">{t("Rotate DKIM signing keys for")}{' '}{domain.name}?</p>
+														<p class="mt-1 leading-5">{' '}{t("Dmail will generate new Ed25519/RSA keys, make them active, move current active keys to retiring, and delete older retiring/retired keys. Publish the new DNS TXT records and keep the retiring selector records for at least the DNS TTL/overlap window before removing them.")}{' '}</p>
 														<div class="mt-2 flex flex-wrap gap-2">
 															<button
 																type="button"
@@ -2509,16 +2657,14 @@
 																disabled={domainDkimBusyId === domain.id}
 																onclick={() => void rotateDkim(domain)}
 															>
-																{domainDkimBusyId === domain.id ? 'Rotating…' : 'Confirm rotate'}
+																{domainDkimBusyId === domain.id ? t("Rotating…") : t("Confirm rotate")}
 															</button>
 															<button
 																type="button"
 																class="rounded-lg border border-amber-400 px-3 py-1.5 font-semibold text-amber-900 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60 dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-950/60"
 																disabled={domainDkimBusyId === domain.id}
 																onclick={() => toggleDkimConfirm(domain.id)}
-															>
-																Cancel
-															</button>
+															>{' '}{t("Cancel")}{' '}</button>
 														</div>
 													</div>
 												{/if}
@@ -2534,29 +2680,22 @@
 													<div
 														class="mt-2 max-w-xl rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200"
 													>
-														<p class="font-semibold">DKIM keys rotated for {rotation.domain.name}.</p>
-														<p class="mt-1">
-															New active selectors:
-															{rotation.new_keys.map((key) => key.selector).join(', ')}
+														<p class="font-semibold">{t("DKIM keys rotated for")}{' '}{rotation.domain.name}.</p>
+														<p class="mt-1">{' '}{t("New active selectors:")}{' '}{rotation.new_keys.map((key) => key.selector).join(', ')}
 														</p>
 														{#if rotation.retiring_keys.length > 0}
-															<p class="mt-1">
-																Retiring selectors (keep DNS records during overlap):
-																{rotation.retiring_keys.map((key) => key.selector).join(', ')}
+															<p class="mt-1">{' '}{t("Retiring selectors (keep DNS records during overlap):")}{' '}{rotation.retiring_keys.map((key) => key.selector).join(', ')}
 															</p>
 														{/if}
-														<p class="mt-1">
-															Removed older keys: {rotation.removed_keys}. Update DNS TXT
-															records from DNS records above before removing old records.
-														</p>
+														<p class="mt-1">{' '}{t("Removed older keys:")}{' '}{rotation.removed_keys}{t(". Update DNS TXT records from DNS records above before removing old records.")}{' '}</p>
 													</div>
 												{/each}
 											</td>
 											<td class="px-3 py-3">
 												<span
 													class={domain.enabled
-														? 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
-														: 'rounded-full bg-slate-500/10 px-2.5 py-1 text-xs font-semibold text-slate-700 dark:text-slate-300'}
+														? badgeSuccess
+														: badgeNeutral}
 												>
 													{domain.enabled ? 'Enabled' : 'Disabled'}
 												</span>
@@ -2565,13 +2704,13 @@
 												{#if domain.catch_all}
 													<p class="font-medium text-slate-800 dark:text-slate-200">{domain.catch_all}</p>
 												{:else}
-													<p class="text-slate-500 dark:text-slate-400">Not set</p>
+													<p class="text-slate-500 dark:text-slate-400">{t("Not set")}</p>
 												{/if}
 												<details class="mt-1">
 													<summary
 														class="cursor-pointer text-xs font-semibold text-blue-700 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:text-blue-300"
 													>
-														{domain.catch_all ? 'Change catch-all' : 'Set catch-all'}
+														{domain.catch_all ? t('Change catch-all') : t('Set catch-all')}
 													</summary>
 													<form
 														class="mt-2 flex max-w-sm flex-col gap-2 sm:flex-row sm:items-end"
@@ -2579,7 +2718,7 @@
 														novalidate
 													>
 														<div class="flex-1">
-															<label for="catch-all-{domain.id}" class="sr-only">Catch-all address</label>
+															<label for="catch-all-{domain.id}" class="sr-only">{t("Catch-all address")}</label>
 															<input
 																id="catch-all-{domain.id}"
 																type="text"
@@ -2598,7 +2737,7 @@
 															class="{primaryButtonClass} px-3 py-1.5 text-xs"
 															disabled={catchAllBusyId === domain.id}
 														>
-															{catchAllBusyId === domain.id ? 'Saving…' : 'Save'}
+															{catchAllBusyId === domain.id ? t("Saving…") : t("Save")}
 														</button>
 														{#if domain.catch_all}
 															<button
@@ -2606,15 +2745,10 @@
 																class="{secondaryButtonClass} px-3 py-1.5 text-xs"
 																disabled={catchAllBusyId === domain.id}
 																onclick={() => void clearCatchAll(domain)}
-															>
-																Clear
-															</button>
+															>{' '}{t("Clear")}{' '}</button>
 														{/if}
 													</form>
-													<p class="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">
-														One catch-all per domain. It receives mail for unknown local
-														addresses; single-recipient aliases are managed per mailbox below.
-													</p>
+													<p class="mt-1 text-[11px] leading-4 text-slate-500 dark:text-slate-400">{' '}{t("One catch-all per domain. It receives mail for unknown local addresses; single-recipient aliases are managed per mailbox below.")}{' '}</p>
 												</details>
 											</td>
 											<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
@@ -2633,12 +2767,10 @@
 			</section>
 
 			{#if overview?.stalwart_configured}
-				<section class="{cardClass} mt-5">
+				<section id="mailboxes" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Mailboxes</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							User mailboxes are stored in Stalwart. Administrator accounts are not listed here.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Mailboxes")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("User mailboxes are stored in Stalwart. Administrator accounts are not listed here.")}{' '}</p>
 					</div>
 
 					{#if mailboxesError}
@@ -2688,7 +2820,7 @@
 							novalidate
 						>
 							<div>
-								<label for="new-mailbox-name" class={labelClass}>Mailbox name</label>
+								<label for="new-mailbox-name" class={labelClass}>{t("Mailbox name")}</label>
 								<input
 									id="new-mailbox-name"
 									name="mailbox-name"
@@ -2696,17 +2828,15 @@
 									autocomplete="off"
 									autocapitalize="none"
 									spellcheck="false"
-									placeholder="alice"
+									placeholder={t("alice")}
 									bind:value={newMailboxName}
 									class={inputClass}
 									disabled={creatingMailbox}
 								/>
-								<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-									The local part before @, for example alice.
-								</p>
+								<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("The local part before @, for example alice.")}{' '}</p>
 							</div>
 							<div>
-								<label for="new-mailbox-domain" class={labelClass}>Domain</label>
+								<label for="new-mailbox-domain" class={labelClass}>{t("Domain")}</label>
 								<select
 									id="new-mailbox-domain"
 									name="mailbox-domain"
@@ -2715,7 +2845,7 @@
 									disabled={creatingMailbox || domains.length === 0}
 								>
 									{#if domains.length === 0}
-										<option value="">No domains available</option>
+										<option value="">{t("No domains available")}</option>
 									{:else}
 										{#each domains as domain (domain.id)}
 											<option value={domain.id}>{domain.name}</option>
@@ -2724,34 +2854,34 @@
 								</select>
 							</div>
 							<div>
-								<label for="new-mailbox-display" class={labelClass}>Display name (optional)</label>
+								<label for="new-mailbox-display" class={labelClass}>{t("Display name (optional)")}</label>
 								<input
 									id="new-mailbox-display"
 									name="mailbox-display"
 									type="text"
 									autocomplete="off"
 									maxlength="200"
-									placeholder="Alice Doe"
+									placeholder={t("Alice Doe")}
 									bind:value={newMailboxDescription}
 									class={inputClass}
 									disabled={creatingMailbox}
 								/>
 							</div>
 							<div>
-								<label for="new-mailbox-password" class={labelClass}>Password</label>
+								<label for="new-mailbox-password" class={labelClass}>{t("Password")}</label>
 								<input
 									id="new-mailbox-password"
 									name="mailbox-password"
 									type="password"
 									autocomplete="new-password"
-									placeholder="At least 12 characters"
+									placeholder={t("At least 12 characters")}
 									bind:value={newMailboxPassword}
 									class={inputClass}
 									disabled={creatingMailbox}
 								/>
 							</div>
 							<div>
-								<label for="new-mailbox-quota" class={labelClass}>Quota (MB)</label>
+								<label for="new-mailbox-quota" class={labelClass}>{t("Quota (MB)")}</label>
 								<input
 									id="new-mailbox-quota"
 									name="mailbox-quota"
@@ -2770,31 +2900,29 @@
 									class="{primaryButtonClass} w-full"
 									disabled={creatingMailbox || domains.length === 0}
 								>
-									{creatingMailbox ? 'Creating…' : 'Add mailbox'}
+									{creatingMailbox ? t("Creating…") : t("Add mailbox")}
 								</button>
 							</div>
 							{#if domains.length === 0}
-								<p class="text-xs text-amber-700 sm:col-span-2 lg:col-span-3 dark:text-amber-300">
-									Add a domain before creating a mailbox.
-								</p>
+								<p class="text-xs text-amber-700 sm:col-span-2 lg:col-span-3 dark:text-amber-300">{' '}{t("Add a domain before creating a mailbox.")}{' '}</p>
 							{/if}
 						</form>
 
 						{#if mailboxes.length === 0}
-							<p class="mt-5 text-sm text-slate-600 dark:text-slate-300">
-								No mailboxes yet. Add your first mailbox above.
-							</p>
+							<div class="{emptyStateClass} mt-5" role="status">{t("No mailboxes yet. Add your first mailbox above.")}</div>
 						{:else}
-							<div class="mt-5 overflow-x-auto">
-								<table class="min-w-full text-left text-sm">
-									<thead class="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
+							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+							<div class="mt-5 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800" tabindex="0" role="region" aria-label={t("Mailbox list")}>
+								<table class="min-w-[58rem] text-left text-sm">
+									<caption class="sr-only">{t("Mailboxes")}</caption>
+									<thead class="border-b border-slate-200 bg-slate-50/70 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:bg-slate-950/30 dark:text-slate-400">
 										<tr>
-											<th scope="col" class="px-3 py-2 font-semibold">Mailbox</th>
-											<th scope="col" class="px-3 py-2 font-semibold">Domain</th>
-											<th scope="col" class="px-3 py-2 font-semibold">Status</th>
-											<th scope="col" class="px-3 py-2 font-semibold">Storage</th>
-											<th scope="col" class="px-3 py-2 font-semibold">Created</th>
-											<th scope="col" class="px-3 py-2 text-right font-semibold">Actions</th>
+											<th scope="col" class="px-3 py-2 font-semibold">{t("Mailbox")}</th>
+											<th scope="col" class="px-3 py-2 font-semibold">{t("Domain")}</th>
+											<th scope="col" class="px-3 py-2 font-semibold">{t("Status")}</th>
+											<th scope="col" class="px-3 py-2 font-semibold">{t("Storage")}</th>
+											<th scope="col" class="px-3 py-2 font-semibold">{t("Created")}</th>
+											<th scope="col" class="px-3 py-2 text-right font-semibold">{t("Actions")}</th>
 										</tr>
 									</thead>
 									<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -2812,10 +2940,10 @@
 												<td class="px-3 py-3">
 													<span
 														class={mailbox.active
-															? 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
-															: 'rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-300'}
+															? badgeSuccess
+															: badgeDanger}
 													>
-														{mailbox.active ? 'Active' : 'Suspended'}
+														{mailbox.active ? t("Active") : t("Suspended")}
 													</span>
 												</td>
 												<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
@@ -2831,7 +2959,7 @@
 														aria-expanded={managedMailboxId === mailbox.id}
 														onclick={() => toggleManageMailbox(mailbox)}
 													>
-														{managedMailboxId === mailbox.id ? 'Close' : 'Manage'}
+														{managedMailboxId === mailbox.id ? t("Close") : t("Manage")}
 													</button>
 												</td>
 											</tr>
@@ -2844,17 +2972,13 @@
 																onsubmit={(event) => void resetMailboxPassword(event, mailbox)}
 																novalidate
 															>
-																<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
-																	Reset password
-																</h3>
-																<label for="manage-password-{mailbox.id}" class="{labelClass} mt-3">
-																	New password
-																</label>
+																<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Reset password")}{' '}</h3>
+																<label for="manage-password-{mailbox.id}" class="{labelClass} mt-3">{' '}{t("New password")}{' '}</label>
 																<input
 																	id="manage-password-{mailbox.id}"
 																	type="password"
 																	autocomplete="new-password"
-																	placeholder="At least 12 characters"
+																	placeholder={t("At least 12 characters")}
 																	bind:value={managePassword}
 																	class={inputClass}
 																	disabled={mailboxActionBusy !== null}
@@ -2864,7 +2988,7 @@
 																	class="{primaryButtonClass} mt-3 px-4 py-2 text-xs"
 																	disabled={mailboxActionBusy !== null}
 																>
-																	{mailboxActionBusy === 'password' ? 'Updating…' : 'Reset password'}
+																	{mailboxActionBusy === 'password' ? t("Updating…") : t('Reset password')}
 																</button>
 															</form>
 
@@ -2873,12 +2997,8 @@
 																onsubmit={(event) => void updateMailboxQuota(event, mailbox)}
 																novalidate
 															>
-																<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
-																	Mailbox quota
-																</h3>
-																<label for="manage-quota-{mailbox.id}" class="{labelClass} mt-3">
-																	Quota (MB)
-																</label>
+																<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Mailbox quota")}{' '}</h3>
+																<label for="manage-quota-{mailbox.id}" class="{labelClass} mt-3">{' '}{t("Quota (MB)")}{' '}</label>
 																<input
 																	id="manage-quota-{mailbox.id}"
 																	type="number"
@@ -2894,18 +3014,14 @@
 																	class="{primaryButtonClass} mt-3 px-4 py-2 text-xs"
 																	disabled={mailboxActionBusy !== null}
 																>
-																	{mailboxActionBusy === 'quota' ? 'Updating…' : 'Update quota'}
+																	{mailboxActionBusy === 'quota' ? t("Updating…") : t("Update quota")}
 																</button>
 															</form>
 														</div>
 
 														<div class="mt-5 rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900/60">
-															<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
-																Alias addresses
-															</h3>
-															<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-																Aliases deliver mail to this mailbox without a separate account.
-															</p>
+															<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Alias addresses")}{' '}</h3>
+															<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Aliases deliver mail to this mailbox without a separate account.")}{' '}</p>
 															{#if aliasError}
 																<div
 																	role="alert"
@@ -2923,9 +3039,7 @@
 																</div>
 															{/if}
 															{#if mailbox.aliases.length === 0}
-																<p class="mt-3 text-sm text-slate-600 dark:text-slate-300">
-																	No aliases on this mailbox yet.
-																</p>
+																<div class="{emptyStateClass} mt-3 py-3" role="status">{t("No aliases on this mailbox yet.")}</div>
 															{:else}
 																<ul class="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
 																	{#each mailbox.aliases as alias (alias.key)}
@@ -2946,7 +3060,7 @@
 																				disabled={aliasBusy !== null}
 																				onclick={() => void removeAlias(mailbox, alias)}
 																			>
-																				{aliasBusy === alias.key ? 'Removing…' : 'Remove alias'}
+																				{aliasBusy === alias.key ? t("Removing…") : t("Remove alias")}
 																			</button>
 																		</li>
 																	{/each}
@@ -2958,21 +3072,21 @@
 																novalidate
 															>
 																<div>
-																	<label for="alias-name-{mailbox.id}" class={labelClass}>Alias name</label>
+																	<label for="alias-name-{mailbox.id}" class={labelClass}>{t("Alias name")}</label>
 																	<input
 																		id="alias-name-{mailbox.id}"
 																		type="text"
 																		autocomplete="off"
 																		autocapitalize="none"
 																		spellcheck="false"
-																		placeholder="sales"
+																		placeholder={t("sales")}
 																		bind:value={aliasName}
 																		class={inputClass}
 																		disabled={aliasBusy !== null}
 																	/>
 																</div>
 																<div>
-																	<label for="alias-domain-{mailbox.id}" class={labelClass}>Domain</label>
+																	<label for="alias-domain-{mailbox.id}" class={labelClass}>{t("Domain")}</label>
 																	<select
 																		id="alias-domain-{mailbox.id}"
 																		bind:value={aliasDomainId}
@@ -2985,13 +3099,13 @@
 																	</select>
 																</div>
 																<div>
-																	<label for="alias-description-{mailbox.id}" class={labelClass}>Description (optional)</label>
+																	<label for="alias-description-{mailbox.id}" class={labelClass}>{t("Description (optional)")}</label>
 																	<input
 																		id="alias-description-{mailbox.id}"
 																		type="text"
 																		autocomplete="off"
 																		maxlength="200"
-																		placeholder="Sales team"
+																		placeholder={t("Sales team")}
 																		bind:value={aliasDescription}
 																		class={inputClass}
 																		disabled={aliasBusy !== null}
@@ -3003,7 +3117,7 @@
 																		class="{primaryButtonClass} w-full px-4 py-2 text-xs"
 																		disabled={aliasBusy !== null || domains.length === 0}
 																	>
-																		{aliasBusy === 'add' ? 'Adding…' : 'Add alias'}
+																		{aliasBusy === 'add' ? t("Adding…") : t("Add alias")}
 																	</button>
 																</div>
 															</form>
@@ -3017,10 +3131,10 @@
 																onclick={() => void toggleMailboxActive(mailbox)}
 															>
 																{mailboxActionBusy === 'status'
-																	? 'Updating…'
+																	? t("Updating…")
 																	: mailbox.active
-																		? 'Suspend mailbox'
-																		: 'Activate mailbox'}
+																		? t("Suspend mailbox")
+																		: t("Activate mailbox")}
 															</button>
 
 															{#if pendingDeleteId === mailbox.id}
@@ -3030,33 +3144,26 @@
 																	disabled={mailboxActionBusy !== null}
 																	onclick={() => void confirmDeleteMailbox(mailbox)}
 																>
-																	{mailboxActionBusy === 'delete' ? 'Deleting…' : 'Confirm delete'}
+																	{mailboxActionBusy === 'delete' ? t("Deleting…") : t("Confirm delete")}
 																</button>
 																<button
 																	type="button"
 																	class="{secondaryButtonClass} px-4 py-2 text-xs"
 																	disabled={mailboxActionBusy !== null}
 																	onclick={() => (pendingDeleteId = null)}
-																>
-																	Cancel
-																</button>
+																>{' '}{t("Cancel")}{' '}</button>
 															{:else}
 																<button
 																	type="button"
 																	class="inline-flex items-center justify-center rounded-xl border border-red-300 px-4 py-2 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
 																	disabled={mailboxActionBusy !== null}
 																	onclick={() => void confirmDeleteMailbox(mailbox)}
-																>
-																	Delete mailbox
-																</button>
+																>{' '}{t("Delete mailbox")}{' '}</button>
 															{/if}
 														</div>
 
 														{#if pendingDeleteId === mailbox.id}
-															<p class="mt-2 text-xs text-red-700 dark:text-red-300">
-																Deleting removes the account from Stalwart. Its data is queued for
-																permanent deletion and cannot be restored from Dmail.
-															</p>
+															<p class="mt-2 text-xs text-red-700 dark:text-red-300">{' '}{t("Deleting removes the account from Stalwart. Its data is queued for permanent deletion and cannot be restored from Dmail.")}{' '}</p>
 														{/if}
 													</td>
 												</tr>
@@ -3069,16 +3176,10 @@
 					{/if}
 				</section>
 
-				<section class="{cardClass} mt-5">
+				<section id="lists" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">
-							Mailing lists &amp; distribution groups
-						</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							One address that delivers to several recipients. Lists have no mailbox of their
-							own; each recipient receives a copy. For a single destination, use a mailbox alias
-							above.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{' '}{t("Mailing lists & distribution groups")}{' '}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("One address that delivers to several recipients. Lists have no mailbox of their own; each recipient receives a copy. For a single destination, use a mailbox alias above.")}{' '}</p>
 					</div>
 
 					{#if mailingListsError}
@@ -3128,24 +3229,22 @@
 							novalidate
 						>
 							<div>
-								<label for="new-list-name" class={labelClass}>List name</label>
+								<label for="new-list-name" class={labelClass}>{t("List name")}</label>
 								<input
 									id="new-list-name"
 									type="text"
 									autocomplete="off"
 									autocapitalize="none"
 									spellcheck="false"
-									placeholder="team"
+									placeholder={t("team")}
 									bind:value={newListName}
 									class={inputClass}
 									disabled={creatingList}
 								/>
-								<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-									The local part before @, for example team.
-								</p>
+								<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("The local part before @, for example team.")}{' '}</p>
 							</div>
 							<div>
-								<label for="new-list-domain" class={labelClass}>Domain</label>
+								<label for="new-list-domain" class={labelClass}>{t("Domain")}</label>
 								<select
 									id="new-list-domain"
 									bind:value={newListDomainId}
@@ -3153,7 +3252,7 @@
 									disabled={creatingList || domains.length === 0}
 								>
 									{#if domains.length === 0}
-										<option value="">No domains available</option>
+										<option value="">{t("No domains available")}</option>
 									{:else}
 										{#each domains as domain (domain.id)}
 											<option value={domain.id}>{domain.name}</option>
@@ -3162,22 +3261,20 @@
 								</select>
 							</div>
 							<div>
-								<label for="new-list-description" class={labelClass}>Description (optional)</label>
+								<label for="new-list-description" class={labelClass}>{t("Description (optional)")}</label>
 								<input
 									id="new-list-description"
 									type="text"
 									autocomplete="off"
 									maxlength="200"
-									placeholder="Team announcements"
+									placeholder={t("Team announcements")}
 									bind:value={newListDescription}
 									class={inputClass}
 									disabled={creatingList}
 								/>
 							</div>
 							<div class="sm:col-span-2">
-								<label for="new-list-recipients" class={labelClass}>
-									Recipients (one email per line, or comma separated)
-								</label>
+								<label for="new-list-recipients" class={labelClass}>{' '}{t("Recipients (one email per line, or comma separated)")}{' '}</label>
 								<textarea
 									id="new-list-recipients"
 									rows="3"
@@ -3196,20 +3293,16 @@
 									class="{primaryButtonClass} w-full"
 									disabled={creatingList || domains.length === 0}
 								>
-									{creatingList ? 'Creating…' : 'Add mailing list'}
+									{creatingList ? t("Creating…") : t("Add mailing list")}
 								</button>
 							</div>
 							{#if domains.length === 0}
-								<p class="text-xs text-amber-700 sm:col-span-2 lg:col-span-3 dark:text-amber-300">
-									Add a domain before creating a mailing list.
-								</p>
+								<p class="text-xs text-amber-700 sm:col-span-2 lg:col-span-3 dark:text-amber-300">{' '}{t("Add a domain before creating a mailing list.")}{' '}</p>
 							{/if}
 						</form>
 
 						{#if mailingLists.length === 0}
-							<p class="mt-5 text-sm text-slate-600 dark:text-slate-300">
-								No mailing lists yet.
-							</p>
+							<div class="{emptyStateClass} mt-5" role="status">{t("No mailing lists yet.")}</div>
 						{:else}
 							<ul class="mt-5 space-y-4">
 								{#each mailingLists as list (list.id)}
@@ -3229,7 +3322,7 @@
 													disabled={listActionBusy !== null}
 													onclick={() => toggleEditMailingList(list)}
 												>
-													{editingListId === list.id ? 'Close' : 'Edit'}
+													{editingListId === list.id ? t("Close") : t("Edit")}
 												</button>
 												{#if pendingDeleteListId === list.id}
 													<button
@@ -3238,42 +3331,35 @@
 														disabled={listActionBusy !== null}
 														onclick={() => void confirmDeleteMailingList(list)}
 													>
-														{listActionBusy === 'delete' ? 'Deleting…' : 'Confirm delete'}
+														{listActionBusy === 'delete' ? t("Deleting…") : t("Confirm delete")}
 													</button>
 													<button
 														type="button"
 														class="{secondaryButtonClass} px-3 py-1.5 text-xs"
 														disabled={listActionBusy !== null}
 														onclick={() => (pendingDeleteListId = null)}
-													>
-														Cancel
-													</button>
+													>{' '}{t("Cancel")}{' '}</button>
 												{:else}
 													<button
 														type="button"
 														class="inline-flex items-center justify-center rounded-xl border border-red-300 px-3 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
 														disabled={listActionBusy !== null}
 														onclick={() => void confirmDeleteMailingList(list)}
-													>
-														Delete list
-													</button>
+													>{' '}{t("Delete list")}{' '}</button>
 												{/if}
 											</div>
 										</div>
 										<div class="mt-3 flex flex-wrap gap-1.5">
 											{#each list.recipients as recipient (recipient)}
 												<span
-													class="rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+													class={badgeNeutral}
 												>
 													{recipient}
 												</span>
 											{/each}
 										</div>
 										{#if pendingDeleteListId === list.id}
-											<p class="mt-2 text-xs text-red-700 dark:text-red-300">
-												Deleting removes this address from Stalwart. Recipient mailboxes are not
-												affected.
-											</p>
+											<p class="mt-2 text-xs text-red-700 dark:text-red-300">{' '}{t("Deleting removes this address from Stalwart. Recipient mailboxes are not affected.")}{' '}</p>
 										{/if}
 										{#if editingListId === list.id}
 											<form
@@ -3282,9 +3368,7 @@
 												novalidate
 											>
 												<div>
-													<label for="edit-list-description-{list.id}" class={labelClass}>
-														Description (optional)
-													</label>
+													<label for="edit-list-description-{list.id}" class={labelClass}>{' '}{t("Description (optional)")}{' '}</label>
 													<input
 														id="edit-list-description-{list.id}"
 														type="text"
@@ -3296,9 +3380,7 @@
 													/>
 												</div>
 												<div class="sm:col-span-2">
-													<label for="edit-list-recipients-{list.id}" class={labelClass}>
-														Recipients (one email per line, or comma separated)
-													</label>
+													<label for="edit-list-recipients-{list.id}" class={labelClass}>{' '}{t("Recipients (one email per line, or comma separated)")}{' '}</label>
 													<textarea
 														id="edit-list-recipients-{list.id}"
 														rows="3"
@@ -3316,16 +3398,14 @@
 														class="{primaryButtonClass} px-4 py-2 text-xs"
 														disabled={listActionBusy !== null}
 													>
-														{listActionBusy === 'update' ? 'Saving…' : 'Save changes'}
+														{listActionBusy === 'update' ? t("Saving…") : t("Save changes")}
 													</button>
 													<button
 														type="button"
 														class="{secondaryButtonClass} px-4 py-2 text-xs"
 														disabled={listActionBusy !== null}
 														onclick={() => (editingListId = null)}
-													>
-														Cancel
-													</button>
+													>{' '}{t("Cancel")}{' '}</button>
 												</div>
 											</form>
 										{/if}
@@ -3337,18 +3417,11 @@
 				</section>
 			{/if}
 
-			<section id="updates" class="{cardClass} mt-5">
+			<section id="updates" class={sectionClass}>
 				<div class="flex flex-wrap items-start justify-between gap-3">
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Updates</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Check the official GitHub repository for newer stable Dmail releases, review
-							release notes and the signed release manifest, configure notify-only or opt-in
-							auto-apply within a maintenance window (UTC), and see update history. Dmail never
-							talks to Docker Engine: only the host-side dmail-updater service can install an
-							update. When the updater is unavailable or a release is manual-only, the panel
-							shows manual update instructions and does not attempt an automatic install.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Updates")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Check the official GitHub repository for newer stable Dmail releases, review release notes and the signed release manifest, configure notify-only or opt-in auto-apply within a maintenance window (UTC), and see update history. Dmail never talks to Docker Engine: only the host-side dmail-updater service can install an update. When the updater is unavailable or a release is manual-only, the panel shows manual update instructions and does not attempt an automatic install.")}{' '}</p>
 					</div>
 					{#if isSuperadmin}
 						<button
@@ -3357,7 +3430,7 @@
 							disabled={updatesChecking}
 							onclick={() => void handleCheckUpdates()}
 						>
-							{updatesChecking ? 'Checking…' : 'Check for updates now'}
+							{updatesChecking ? t("Checking…") : t('Check for updates now')}
 						</button>
 					{/if}
 				</div>
@@ -3389,46 +3462,42 @@
 
 					<div class="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
 						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
-							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Running version</p>
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Running version")}</p>
 							<p class="mt-1 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">{updates.current_version}</p>
 						</div>
 						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
-							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Latest stable release</p>
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Latest stable release")}</p>
 							<p class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-								{latestUpdate ? `v${latestUpdate.version}` : 'None known'}
+								{latestUpdate ? `v${latestUpdate.version}` : t("None known")}
 							</p>
 							{#if latestUpdate}
 								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-									{latestUpdate.install_ready ? 'Ready to install' : 'Manual update required'}
+									{latestUpdate.install_ready ? t("Ready to install") : t('Manual update required')}
 								</p>
 							{:else}
-								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">No newer stable release</p>
+								<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{t("No newer stable release")}</p>
 							{/if}
 						</div>
 						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
-							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Updater service</p>
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Updater service")}</p>
 							<p class="mt-1 text-sm font-semibold {updates.updater.available ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}">
-								{updates.updater.available ? 'Available' : updates.updater.status === 'unavailable' ? 'Unavailable' : 'Error'}
+								{updates.updater.available ? t("Available") : updates.updater.status === 'unavailable' ? t("Unavailable") : t('Error')}
 							</p>
 							<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-								{#if updates.updater.version}
-									dmail-updater {updates.updater.version}
+								{#if updates.updater.version}{' '}{t("dmail-updater")}{' '}{updates.updater.version}
 								{:else if updates.updater.message}
 									{updates.updater.message}
-								{:else}
-									Host-side updater not detected
-								{/if}
+								{:else}{' '}{t("Host-side updater not detected")}{' '}{/if}
 							</p>
 						</div>
 						<div class="rounded-xl border border-slate-200 p-3 dark:border-slate-700">
-							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Last check</p>
+							<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Last check")}</p>
 							<p class="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
 								{formatDate(updates.state.last_checked_at)}
 							</p>
 							<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-								{updates.state.last_check_status ?? 'Never checked'}
-								{#if updates.state.backoff_until}
-									· backoff until {formatDate(updates.state.backoff_until)}
+								{updates.state.last_check_status ?? t("Never checked")}
+								{#if updates.state.backoff_until}{' '}{t("· backoff until")}{' '}{formatDate(updates.state.backoff_until)}
 								{/if}
 							</p>
 						</div>
@@ -3438,78 +3507,69 @@
 						<div
 							role="alert"
 							class="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
-						>
-							Last check problem: {updates.state.last_check_error}
+						>{' '}{t("Last check problem:")}{' '}{updates.state.last_check_error}
 						</div>
 					{/if}
 
-					<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
-						Policy: {updates.policy.enabled ? 'enabled' : 'disabled'} ·
-						{updates.policy.mode === 'auto_apply' ? 'auto-apply' : 'notify-only'} ·
-						check every {updates.policy.check_interval_hours}h ·
-						maintenance {String(updates.policy.maintenance_start_hour).padStart(2, '0')}:00–{String(updates.policy.maintenance_end_hour).padStart(2, '0')}:00 UTC
-						({updates.maintenance_window_open ? 'window open now' : 'window closed now'})
+					<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Policy:")}{' '}{updates.policy.enabled ? t('enabled') : t('disabled')} ·
+						{updates.policy.mode === 'auto_apply' ? t('auto-apply') : t('notify-only')}{' '}{t("· check every")}{' '}{updates.policy.check_interval_hours}{t("h · maintenance")}{' '}{String(updates.policy.maintenance_start_hour).padStart(2, '0')}:00–{String(updates.policy.maintenance_end_hour).padStart(2, '0')}{t(":00 UTC (")}{updates.maintenance_window_open ? t("window open now") : t("window closed now")})
 					</p>
 
 					{#if latestUpdate}
 						<div class="mt-5 rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
 							<div class="flex flex-wrap items-start justify-between gap-3">
 								<div>
-									<h3 class="text-sm font-semibold text-slate-950 dark:text-white">
-										Dmail {latestUpdate.version} <span class="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">{latestUpdate.tag}</span>
+									<h3 class="text-sm font-semibold text-slate-950 dark:text-white">{' '}{t("Dmail")}{' '}{latestUpdate.version} <span class="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">{latestUpdate.tag}</span>
 									</h3>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Published {formatDate(latestUpdate.published_at)} ·
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Published")}{' '}{formatDate(latestUpdate.published_at)} ·
 										<a
 											href={latestUpdate.release_url}
 											target="_blank"
 											rel="noopener noreferrer"
 											class="font-medium text-blue-700 underline underline-offset-2 hover:text-blue-900 dark:text-blue-300 dark:hover:text-blue-200"
-										>
-											Release notes
-										</a>
+										>{' '}{t("Release notes")}{' '}</a>
 									</p>
 								</div>
 								<div class="flex flex-wrap gap-1.5 text-xs">
-									<span class={latestUpdate.eligible ? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200' : 'rounded-full bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'}>
-										{latestUpdate.eligible ? 'Release eligible' : 'Manual-only'}
+									<span class={latestUpdate.eligible ? badgeSuccess : badgeWarning}>
+										{latestUpdate.eligible ? t("Release eligible") : t("Manual-only")}
 									</span>
-									<span class={latestUpdate.install_ready ? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200' : 'rounded-full bg-slate-100 px-2.5 py-0.5 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300'}>
-										{latestUpdate.install_ready ? 'Updater ready' : 'Install blocked'}
+									<span class={latestUpdate.install_ready ? badgeSuccess : badgeNeutral}>
+										{latestUpdate.install_ready ? t("Updater ready") : t("Install blocked")}
 									</span>
 								</div>
 							</div>
 
 							{#if latestUpdate.notes}
 								<div class="mt-3">
-									<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Release notes (plain text)</p>
+									<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Release notes (plain text)")}</p>
 									<pre class="mt-1.5 max-h-64 overflow-auto whitespace-pre-wrap rounded-xl bg-slate-50 p-3 text-xs leading-5 text-slate-700 dark:bg-slate-950/70 dark:text-slate-200">{latestUpdate.notes}</pre>
 								</div>
 							{/if}
 
 							{#if latestUpdate.manifest}
 								<div class="mt-3 rounded-xl bg-slate-50 p-3 dark:bg-slate-950/70">
-									<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Verified release manifest</p>
+									<p class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">{t("Verified release manifest")}</p>
 									<dl class="mt-2 grid gap-2 text-xs sm:grid-cols-2">
 										<div>
-											<dt class="font-medium text-slate-600 dark:text-slate-300">Image digest</dt>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">{t("Image digest")}</dt>
 											<dd class="break-all font-mono text-slate-800 dark:text-slate-200">{latestUpdate.manifest.image_digest}</dd>
 										</div>
 										<div>
-											<dt class="font-medium text-slate-600 dark:text-slate-300">Commit</dt>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">{t("Commit")}</dt>
 											<dd class="font-mono text-slate-800 dark:text-slate-200">{latestUpdate.manifest.commit}</dd>
 										</div>
 										<div>
-											<dt class="font-medium text-slate-600 dark:text-slate-300">Tested Stalwart / Compose schema</dt>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">{t("Tested Stalwart / Compose schema")}</dt>
 											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.stalwart.version} / {latestUpdate.manifest.compose_schema}</dd>
 										</div>
 										<div>
-											<dt class="font-medium text-slate-600 dark:text-slate-300">Minimum updater</dt>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">{t("Minimum updater")}</dt>
 											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.min_updater_version}</dd>
 										</div>
 										<div>
-											<dt class="font-medium text-slate-600 dark:text-slate-300">Auto-update safe / migration reversible</dt>
-											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.auto_update_safe ? 'yes' : 'no'} / {latestUpdate.manifest.migration_reversible ? 'yes' : 'no'}</dd>
+											<dt class="font-medium text-slate-600 dark:text-slate-300">{t("Auto-update safe / migration reversible")}</dt>
+											<dd class="text-slate-800 dark:text-slate-200">{latestUpdate.manifest.auto_update_safe ? t('yes') : t('no')} / {latestUpdate.manifest.migration_reversible ? t('yes') : t('no')}</dd>
 										</div>
 									</dl>
 								</div>
@@ -3528,23 +3588,19 @@
 										type="button"
 										class="{primaryButtonClass} px-4 py-2 text-xs"
 										disabled={updatesApplying || !latestUpdate.install_ready}
-										title={latestUpdate.install_ready ? 'Request a verified update through dmail-updater' : (latestUpdate.install_block_reason ?? 'Manual update required')}
+										title={latestUpdate.install_ready ? t("Request a verified update through dmail-updater") : (latestUpdate.install_block_reason ?? 'Manual update required')}
 										onclick={() => void handleApplyUpdate()}
 									>
-										{updatesApplying ? 'Requesting update…' : 'Install update'}
+										{updatesApplying ? t("Requesting update…") : t("Install update")}
 									</button>
 									<span class="text-xs text-slate-500 dark:text-slate-400">
-										{#if latestUpdate.install_ready}
-											dmail-updater verifies the manifest, image digest, backup, healthcheck, and rollback.
-										{:else}
-											{latestUpdate.install_block_reason ?? 'Manual update required.'}
+										{#if latestUpdate.install_ready}{' '}{t("dmail-updater verifies the manifest, image digest, backup, healthcheck, and rollback.")}{' '}{:else}
+											{latestUpdate.install_block_reason ?? t("Manual update required.")}
 										{/if}
 									</span>
 								</div>
 							{:else}
-								<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
-									Only superadmins can change update policy or request updates.
-								</p>
+								<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Only superadmins can change update policy or request updates.")}{' '}</p>
 							{/if}
 
 							{#if updates.manual_update.required}
@@ -3552,7 +3608,7 @@
 									role="status"
 									class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
 								>
-									<p class="font-semibold">Manual update required</p>
+									<p class="font-semibold">{t("Manual update required")}</p>
 									{#if updates.manual_update.reason}
 										<p class="mt-1">{updates.manual_update.reason}</p>
 									{/if}
@@ -3564,9 +3620,7 @@
 								</div>
 							{:else}
 								<details class="mt-4 rounded-xl border border-slate-200 px-4 py-3 text-xs dark:border-slate-700">
-									<summary class="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">
-										Manual update steps
-									</summary>
+									<summary class="cursor-pointer font-semibold text-slate-700 dark:text-slate-200">{' '}{t("Manual update steps")}{' '}</summary>
 									<ol class="mt-2 list-decimal space-y-1 pl-5 text-slate-600 dark:text-slate-300">
 										{#each updates.manual_update.instructions as instruction}
 											<li>{instruction}</li>
@@ -3576,11 +3630,7 @@
 							{/if}
 						</div>
 					{:else}
-						<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">
-							No newer stable release is known yet. Use <strong>Check for updates now</strong> or wait
-							for the next scheduled check (only stable releases newer than the running version are
-							considered; pre-releases are ignored).
-						</p>
+						<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">{' '}{t("No newer stable release is known yet. Use")}{' '}<strong>{t("Check for updates now")}</strong>{' '}{t("or wait for the next scheduled check (only stable releases newer than the running version are considered; pre-releases are ignored).")}{' '}</p>
 					{/if}
 
 					{#if isSuperadmin}
@@ -3610,25 +3660,23 @@
 										class="h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
 										disabled={updatesSaving}
 									/>
-									<span>Enable automatic stable-release checks</span>
+									<span>{t("Enable automatic stable-release checks")}</span>
 								</label>
 								<div>
-									<label for="updates-mode" class={labelClass}>Update mode</label>
+									<label for="updates-mode" class={labelClass}>{t("Update mode")}</label>
 									<select
 										id="updates-mode"
 										bind:value={updatesMode}
 										class={inputClass}
 										disabled={updatesSaving}
 									>
-										<option value="notify_only">Notify only (default)</option>
-										<option value="auto_apply">Auto-apply eligible updates (opt-in)</option>
+										<option value="notify_only">{t("Notify only (default)")}</option>
+										<option value="auto_apply">{t("Auto-apply eligible updates (opt-in)")}</option>
 									</select>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Auto-apply installs only eligible patch/minor stable releases during the maintenance window when dmail-updater is available.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Auto-apply installs only eligible patch/minor stable releases during the maintenance window when dmail-updater is available.")}{' '}</p>
 								</div>
 								<div>
-									<label for="updates-interval" class={labelClass}>Check interval (hours)</label>
+									<label for="updates-interval" class={labelClass}>{t("Check interval (hours)")}</label>
 									<input
 										id="updates-interval"
 										type="number"
@@ -3639,11 +3687,11 @@
 										class={inputClass}
 										disabled={updatesSaving}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours; default 6</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–168 hours; default 6")}</p>
 								</div>
 								<div class="grid grid-cols-2 gap-3">
 									<div>
-										<label for="updates-start-hour" class={labelClass}>Window start UTC</label>
+										<label for="updates-start-hour" class={labelClass}>{t("Window start UTC")}</label>
 										<input
 											id="updates-start-hour"
 											type="number"
@@ -3656,7 +3704,7 @@
 										/>
 									</div>
 									<div>
-										<label for="updates-end-hour" class={labelClass}>Window end UTC</label>
+										<label for="updates-end-hour" class={labelClass}>{t("Window end UTC")}</label>
 										<input
 											id="updates-end-hour"
 											type="number"
@@ -3670,18 +3718,13 @@
 									</div>
 								</div>
 							</div>
-							<p class="text-xs leading-5 text-slate-500 dark:text-slate-400">
-								Pre-releases, major versions, releases marked manual-only, Stalwart engine upgrades,
-								and releases with irreversible migrations are never installed automatically.
-								Maintenance windows may cross midnight UTC; start and end hours must differ.
-							</p>
+							<p class="text-xs leading-5 text-slate-500 dark:text-slate-400">{' '}{t("Pre-releases, major versions, releases marked manual-only, Stalwart engine upgrades, and releases with irreversible migrations are never installed automatically. Maintenance windows may cross midnight UTC; start and end hours must differ.")}{' '}</p>
 							<div class="flex flex-wrap items-center gap-3">
 								<button type="submit" class={primaryButtonClass} disabled={updatesSaving}>
-									{updatesSaving ? 'Saving…' : 'Save update policy'}
+									{updatesSaving ? t("Saving…") : t("Save update policy")}
 								</button>
 								{#if updates.policy.updated_at}
-									<span class="text-xs text-slate-500 dark:text-slate-400">
-										Updated {formatDate(updates.policy.updated_at)}
+									<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Updated")}{' '}{formatDate(updates.policy.updated_at)}
 									</span>
 								{/if}
 							</div>
@@ -3690,7 +3733,7 @@
 
 					{#if updates.runs.length > 0}
 						<div class="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
-							<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Update history</h3>
+							<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">{t("Update history")}</h3>
 							<ul class="mt-3 space-y-2">
 								{#each updates.runs as run (run.id)}
 									<li class="rounded-xl border border-slate-200 px-3.5 py-3 text-xs dark:border-slate-700">
@@ -3698,27 +3741,24 @@
 											<div class="flex flex-wrap items-center gap-2">
 												<span
 													class={run.status === 'success'
-														? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+														? badgeSuccess
 														: run.status === 'failed' || run.status === 'rolled_back' || run.status === 'rejected'
-															? 'rounded-full bg-red-100 px-2.5 py-0.5 font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'
-															: 'rounded-full bg-blue-100 px-2.5 py-0.5 font-semibold text-blue-800 dark:bg-blue-950/60 dark:text-blue-200'}
+															? badgeDanger
+															: badgeInfo}
 												>
 													{updateRunStatusLabel(run.status)}
 												</span>
 												<span class="font-medium text-slate-900 dark:text-slate-100">
 													#{run.id} {run.from_version} → {run.to_version}
 												</span>
-												<span class="text-slate-500 dark:text-slate-400">via {run.trigger}</span>
+												<span class="text-slate-500 dark:text-slate-400">{t("via")}{' '}{run.trigger}</span>
 											</div>
 											<span class="text-slate-500 dark:text-slate-400">
 												{formatDate(run.started_at)}
 											</span>
 										</div>
-										<p class="mt-1.5 text-slate-500 dark:text-slate-400">
-											Duration: {formatBackupDuration(run.duration_ms)} ·
-											signature verified: {run.signature_verified ? 'yes' : 'no'}
-											{#if run.rollback_attempted}
-												· rollback attempted ({run.rollback_succeeded ? 'succeeded' : 'did not succeed'})
+										<p class="mt-1.5 text-slate-500 dark:text-slate-400">{' '}{t("Duration:")}{' '}{formatBackupDuration(run.duration_ms)}{' '}{t("· signature verified:")}{' '}{run.signature_verified ? t('yes') : t('no')}
+											{#if run.rollback_attempted}{' '}{t("· rollback attempted (")}{run.rollback_succeeded ? t("succeeded") : t("did not succeed")})
 											{/if}
 										</p>
 										{#if run.image_digest}
@@ -3733,21 +3773,15 @@
 						</div>
 					{/if}
 				{:else}
-					<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">Loading update settings…</p>
+					<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">{t("Loading update settings…")}</p>
 				{/if}
 			</section>
 
 			{#if isSuperadmin}
-				<section class="{cardClass} mt-5">
+				<section id="security" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Security policy</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Tune admin and mailbox session duration, idle timeout, failed-login lockout,
-							and minimum password length. Changes apply to new logins, lockout calculations,
-							password creation/change, and the next request's idle-session check; existing
-							sessions keep their original absolute expiry until they sign in again. Admin TOTP
-							remains mandatory.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Security policy")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Tune admin and mailbox session duration, idle timeout, failed-login lockout, and minimum password length. Changes apply to new logins, lockout calculations, password creation/change, and the next request's idle-session check; existing sessions keep their original absolute expiry until they sign in again. Admin TOTP remains mandatory.")}{' '}</p>
 					</div>
 					{#if securityError}
 						<div
@@ -3775,12 +3809,10 @@
 						{/if}
 						<form class="mt-4 space-y-5" onsubmit={handleSaveSecurityPolicy} novalidate>
 							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									Admin sessions and lockout
-								</legend>
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Admin sessions and lockout")}{' '}</legend>
 								<div class="mt-2 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 									<div>
-										<label for="security-admin-session-hours" class={labelClass}>Admin session hours</label>
+										<label for="security-admin-session-hours" class={labelClass}>{t("Admin session hours")}</label>
 										<input
 											id="security-admin-session-hours"
 											type="number"
@@ -3791,10 +3823,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–168 hours")}</p>
 									</div>
 									<div>
-										<label for="security-admin-idle-minutes" class={labelClass}>Admin idle timeout (minutes)</label>
+										<label for="security-admin-idle-minutes" class={labelClass}>{t("Admin idle timeout (minutes)")}</label>
 										<input
 											id="security-admin-idle-minutes"
 											type="number"
@@ -3805,10 +3837,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">5–1440 minutes</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("5–1440 minutes")}</p>
 									</div>
 									<div>
-										<label for="security-admin-max-failed" class={labelClass}>Admin max failed attempts</label>
+										<label for="security-admin-max-failed" class={labelClass}>{t("Admin max failed attempts")}</label>
 										<input
 											id="security-admin-max-failed"
 											type="number"
@@ -3819,10 +3851,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–20 attempts</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–20 attempts")}</p>
 									</div>
 									<div>
-										<label for="security-admin-lockout-minutes" class={labelClass}>Admin lockout (minutes)</label>
+										<label for="security-admin-lockout-minutes" class={labelClass}>{t("Admin lockout (minutes)")}</label>
 										<input
 											id="security-admin-lockout-minutes"
 											type="number"
@@ -3833,17 +3865,15 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–1440 minutes</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–1440 minutes")}</p>
 									</div>
 								</div>
 							</fieldset>
 							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									Mailbox sessions and lockout
-								</legend>
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Mailbox sessions and lockout")}{' '}</legend>
 								<div class="mt-2 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 									<div>
-										<label for="security-mailbox-session-hours" class={labelClass}>Mailbox session hours</label>
+										<label for="security-mailbox-session-hours" class={labelClass}>{t("Mailbox session hours")}</label>
 										<input
 											id="security-mailbox-session-hours"
 											type="number"
@@ -3854,10 +3884,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–168 hours")}</p>
 									</div>
 									<div>
-										<label for="security-mailbox-idle-minutes" class={labelClass}>Mailbox idle timeout (minutes)</label>
+										<label for="security-mailbox-idle-minutes" class={labelClass}>{t("Mailbox idle timeout (minutes)")}</label>
 										<input
 											id="security-mailbox-idle-minutes"
 											type="number"
@@ -3868,10 +3898,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">5–1440 minutes</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("5–1440 minutes")}</p>
 									</div>
 									<div>
-										<label for="security-mailbox-max-failed" class={labelClass}>Mailbox max failed attempts</label>
+										<label for="security-mailbox-max-failed" class={labelClass}>{t("Mailbox max failed attempts")}</label>
 										<input
 											id="security-mailbox-max-failed"
 											type="number"
@@ -3882,10 +3912,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–20 attempts</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–20 attempts")}</p>
 									</div>
 									<div>
-										<label for="security-mailbox-lockout-minutes" class={labelClass}>Mailbox lockout (minutes)</label>
+										<label for="security-mailbox-lockout-minutes" class={labelClass}>{t("Mailbox lockout (minutes)")}</label>
 										<input
 											id="security-mailbox-lockout-minutes"
 											type="number"
@@ -3896,17 +3926,15 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–1440 minutes</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–1440 minutes")}</p>
 									</div>
 								</div>
 							</fieldset>
 							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									Password length
-								</legend>
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Password length")}{' '}</legend>
 								<div class="mt-2 grid gap-4 sm:grid-cols-2">
 									<div>
-										<label for="security-min-admin-password" class={labelClass}>Minimum admin password length</label>
+										<label for="security-min-admin-password" class={labelClass}>{t("Minimum admin password length")}</label>
 										<input
 											id="security-min-admin-password"
 											type="number"
@@ -3917,10 +3945,10 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">8–128 characters; applies to new admins, setup, and break-glass resets</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("8–128 characters; applies to new admins, setup, and break-glass resets")}</p>
 									</div>
 									<div>
-										<label for="security-min-mailbox-password" class={labelClass}>Minimum mailbox password length</label>
+										<label for="security-min-mailbox-password" class={labelClass}>{t("Minimum mailbox password length")}</label>
 										<input
 											id="security-min-mailbox-password"
 											type="number"
@@ -3931,12 +3959,12 @@
 											class={inputClass}
 											disabled={securitySaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">8–128 characters; applies to mailbox creation, admin resets, and self-service changes</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("8–128 characters; applies to mailbox creation, admin resets, and self-service changes")}</p>
 									</div>
 								</div>
 							</fieldset>
 							<button type="submit" class={primaryButtonClass} disabled={securitySaving}>
-								{securitySaving ? 'Saving…' : 'Save security policy'}
+								{securitySaving ? t("Saving…") : t("Save security policy")}
 							</button>
 						</form>
 					{/if}
@@ -3944,15 +3972,10 @@
 			{/if}
 
 			{#if overview?.stalwart_configured}
-				<section class="{cardClass} mt-5">
+				<section id="antispam" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Antispam settings</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Configure Stalwart's native spam filter thresholds, trusted-sender rules, and
-							Dmail-managed blocked/trusted domain lists. Messages at or above the spam
-							threshold go to Junk; reject and discard thresholds are disabled at 0. Dmail
-							does not include an antivirus scanner.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Antispam settings")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Configure Stalwart's native spam filter thresholds, trusted-sender rules, and Dmail-managed blocked/trusted domain lists. Messages at or above the spam threshold go to Junk; reject and discard thresholds are disabled at 0. Dmail does not include an antivirus scanner.")}{' '}</p>
 					</div>
 					{#if antispamError}
 						<div
@@ -3988,16 +4011,13 @@
 									disabled={antispamSaving}
 								/>
 								<span>
-									<span class="block font-medium text-slate-900 dark:text-slate-100">Enable spam filter</span>
-									<span class="mt-0.5 block text-xs leading-5 text-slate-600 dark:text-slate-300">
-										Stalwart evaluates unauthenticated incoming mail with its native rules and
-										classifier; per-user Mark spam / Not spam feedback trains the classifier.
-									</span>
+									<span class="block font-medium text-slate-900 dark:text-slate-100">{t("Enable spam filter")}</span>
+									<span class="mt-0.5 block text-xs leading-5 text-slate-600 dark:text-slate-300">{' '}{t("Stalwart evaluates unauthenticated incoming mail with its native rules and classifier; per-user Mark spam / Not spam feedback trains the classifier.")}{' '}</span>
 								</span>
 							</label>
 							<div class="mt-4 grid gap-4 sm:grid-cols-3">
 								<div>
-									<label for="antispam-score-spam" class={labelClass}>Spam threshold</label>
+									<label for="antispam-score-spam" class={labelClass}>{t("Spam threshold")}</label>
 									<input
 										id="antispam-score-spam"
 										type="number"
@@ -4008,12 +4028,10 @@
 										class={inputClass}
 										disabled={antispamSaving}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Default 5. At or above this score, mail goes to Junk.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Default 5. At or above this score, mail goes to Junk.")}{' '}</p>
 								</div>
 								<div>
-									<label for="antispam-score-reject" class={labelClass}>Reject threshold</label>
+									<label for="antispam-score-reject" class={labelClass}>{t("Reject threshold")}</label>
 									<input
 										id="antispam-score-reject"
 										type="number"
@@ -4024,12 +4042,10 @@
 										class={inputClass}
 										disabled={antispamSaving}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										0 disables. At or above this score, mail is rejected at SMTP time.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("0 disables. At or above this score, mail is rejected at SMTP time.")}{' '}</p>
 								</div>
 								<div>
-									<label for="antispam-score-discard" class={labelClass}>Discard threshold</label>
+									<label for="antispam-score-discard" class={labelClass}>{t("Discard threshold")}</label>
 									<input
 										id="antispam-score-discard"
 										type="number"
@@ -4040,9 +4056,7 @@
 										class={inputClass}
 										disabled={antispamSaving}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										0 disables. Rejection takes precedence when both are set.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("0 disables. Rejection takes precedence when both are set.")}{' '}</p>
 								</div>
 							</div>
 							<div class="mt-4 grid gap-3 sm:grid-cols-2">
@@ -4054,7 +4068,7 @@
 										class="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
 										disabled={antispamSaving}
 									/>
-									<span>Trust messages from address-book contacts</span>
+									<span>{t("Trust messages from address-book contacts")}</span>
 								</label>
 								<label class="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-200">
 									<input
@@ -4064,14 +4078,12 @@
 										class="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500 dark:border-slate-600 dark:bg-slate-950"
 										disabled={antispamSaving}
 									/>
-									<span>Trust replies in conversations the user has sent to</span>
+									<span>{t("Trust replies in conversations the user has sent to")}</span>
 								</label>
 							</div>
 							<div class="mt-4 grid gap-4 sm:grid-cols-2">
 								<div>
-									<label for="antispam-blocked-domains" class={labelClass}>
-										Blocked domains (one domain or *.domain per line)
-									</label>
+									<label for="antispam-blocked-domains" class={labelClass}>{' '}{t("Blocked domains (one domain or *.domain per line)")}{' '}</label>
 									<textarea
 										id="antispam-blocked-domains"
 										rows="5"
@@ -4083,15 +4095,10 @@
 										class={inputClass}
 										disabled={antispamSaving}
 									></textarea>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Messages whose sender domain matches are rejected by Stalwart's
-										blocked-domains list (up to 100 entries).
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Messages whose sender domain matches are rejected by Stalwart's blocked-domains list (up to 100 entries).")}{' '}</p>
 								</div>
 								<div>
-									<label for="antispam-trusted-domains" class={labelClass}>
-										Trusted domains (one domain or *.domain per line)
-									</label>
+									<label for="antispam-trusted-domains" class={labelClass}>{' '}{t("Trusted domains (one domain or *.domain per line)")}{' '}</label>
 									<textarea
 										id="antispam-trusted-domains"
 										rows="5"
@@ -4103,14 +4110,11 @@
 										class={inputClass}
 										disabled={antispamSaving}
 									></textarea>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Adds domains to trusted-domains; authenticated mail from them scores lower and
-										skips DNS blocklist checks (up to 100 entries). Max 100 entries per list.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Adds domains to trusted-domains; authenticated mail from them scores lower and skips DNS blocklist checks (up to 100 entries). Max 100 entries per list.")}{' '}</p>
 								</div>
 							</div>
 							<button type="submit" class="{primaryButtonClass} mt-4" disabled={antispamSaving}>
-								{antispamSaving ? 'Saving…' : 'Save antispam settings'}
+								{antispamSaving ? t("Saving…") : t("Save antispam settings")}
 							</button>
 						</form>
 					{/if}
@@ -4118,14 +4122,10 @@
 			{/if}
 
 			{#if overview?.stalwart_configured && isSuperadmin}
-				<section class="{cardClass} mt-5">
+				<section id="outbound" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Outbound mail</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Deliver directly to recipient MX servers or send all remote mail through an
-							authenticated SMTP relay. Relay passwords are encrypted at rest, passed to
-							Stalwart, and never shown again. Only superadmins can change this setting.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Outbound mail")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Deliver directly to recipient MX servers or send all remote mail through an authenticated SMTP relay. Relay passwords are encrypted at rest, passed to Stalwart, and never shown again. Only superadmins can change this setting.")}{' '}</p>
 					</div>
 					{#if outboundError}
 						<div
@@ -4153,7 +4153,7 @@
 						{/if}
 						<form class="mt-4" onsubmit={handleSaveOutbound} novalidate>
 							<fieldset class="rounded-2xl border border-slate-200 bg-slate-50 p-5 dark:border-slate-700 dark:bg-slate-950/40">
-								<legend class="text-sm font-semibold text-slate-900 dark:text-slate-100">Delivery mode</legend>
+								<legend class="text-sm font-semibold text-slate-900 dark:text-slate-100">{t("Delivery mode")}</legend>
 								<div class="mt-3 grid gap-3 sm:grid-cols-2">
 									<label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900/60">
 										<input
@@ -4165,10 +4165,8 @@
 											disabled={outboundSaving || outboundTesting}
 										/>
 										<span>
-											<span class="block font-semibold text-slate-900 dark:text-slate-100">Direct delivery</span>
-											<span class="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">
-												Stalwart looks up each recipient domain's MX records and connects directly on port 25.
-											</span>
+											<span class="block font-semibold text-slate-900 dark:text-slate-100">{t("Direct delivery")}</span>
+											<span class="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">{' '}{t("Stalwart looks up each recipient domain's MX records and connects directly on port 25.")}{' '}</span>
 										</span>
 									</label>
 									<label class="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900/60">
@@ -4181,10 +4179,8 @@
 											disabled={outboundSaving || outboundTesting}
 										/>
 										<span>
-											<span class="block font-semibold text-slate-900 dark:text-slate-100">SMTP relay</span>
-											<span class="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">
-												Send remote mail through a smart host using TLS. Local domain delivery stays local.
-											</span>
+											<span class="block font-semibold text-slate-900 dark:text-slate-100">{t("SMTP relay")}</span>
+											<span class="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">{' '}{t("Send remote mail through a smart host using TLS. Local domain delivery stays local.")}{' '}</span>
 										</span>
 									</label>
 								</div>
@@ -4193,21 +4189,21 @@
 							{#if outboundMode === 'relay'}
 								<div class="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
 									<div class="sm:col-span-2 lg:col-span-1">
-										<label for="outbound-host" class={labelClass}>Relay host</label>
+										<label for="outbound-host" class={labelClass}>{t("Relay host")}</label>
 										<input
 											id="outbound-host"
 											type="text"
 											autocomplete="off"
 											autocapitalize="none"
 											spellcheck="false"
-											placeholder="smtp.provider.example"
+											placeholder={t("smtp.provider.example")}
 											bind:value={outboundHost}
 											class={inputClass}
 											disabled={outboundSaving || outboundTesting}
 										/>
 									</div>
 									<div>
-										<label for="outbound-port" class={labelClass}>Relay port</label>
+										<label for="outbound-port" class={labelClass}>{t("Relay port")}</label>
 										<input
 											id="outbound-port"
 											type="number"
@@ -4220,49 +4216,46 @@
 										/>
 									</div>
 									<div>
-										<label for="outbound-tls" class={labelClass}>TLS mode</label>
+										<label for="outbound-tls" class={labelClass}>{t("TLS mode")}</label>
 										<select
 											id="outbound-tls"
 											bind:value={outboundTls}
 											class={inputClass}
 											disabled={outboundSaving || outboundTesting}
 										>
-											<option value="starttls">STARTTLS (usually port 587)</option>
-											<option value="implicit">Implicit TLS (usually port 465)</option>
+											<option value="starttls">{t("STARTTLS (usually port 587)")}</option>
+											<option value="implicit">{t("Implicit TLS (usually port 465)")}</option>
 										</select>
 									</div>
 									<div>
-										<label for="outbound-username" class={labelClass}>Relay username (optional)</label>
+										<label for="outbound-username" class={labelClass}>{t("Relay username (optional)")}</label>
 										<input
 											id="outbound-username"
 											type="text"
 											autocomplete="off"
 											autocapitalize="none"
 											spellcheck="false"
-											placeholder="relay-user"
+											placeholder={t("relay-user")}
 											bind:value={outboundUsername}
 											class={inputClass}
 											disabled={outboundSaving || outboundTesting}
 										/>
 									</div>
 									<div class="sm:col-span-2 lg:col-span-2">
-										<label for="outbound-password" class={labelClass}>Relay password</label>
+										<label for="outbound-password" class={labelClass}>{t("Relay password")}</label>
 										<input
 											id="outbound-password"
 											type="password"
 											autocomplete="new-password"
 											placeholder={outboundPasswordSet
-												? 'Leave blank to keep the stored password'
-												: 'Required when a relay username is set'}
+												? t("Leave blank to keep the stored password")
+												: t("Required when a relay username is set")}
 											bind:value={outboundPassword}
 											class={inputClass}
 											disabled={outboundSaving || outboundTesting}
 										/>
 										{#if outboundPasswordSet}
-											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-												A relay password is stored encrypted. Leaving this blank keeps it when the
-												relay host, port, TLS mode, and username stay the same.
-											</p>
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("A relay password is stored encrypted. Leaving this blank keeps it when the relay host, port, TLS mode, and username stay the same.")}{' '}</p>
 										{/if}
 									</div>
 								</div>
@@ -4281,7 +4274,7 @@
 
 							<div class="mt-4 flex flex-wrap items-center gap-3">
 								<button type="submit" class={primaryButtonClass} disabled={outboundSaving || outboundTesting}>
-									{outboundSaving ? 'Saving…' : 'Save outbound settings'}
+									{outboundSaving ? t("Saving…") : t("Save outbound settings")}
 								</button>
 								{#if outboundMode === 'relay'}
 									<button
@@ -4290,12 +4283,11 @@
 										disabled={outboundSaving || outboundTesting}
 										onclick={() => void handleTestOutbound()}
 									>
-										{outboundTesting ? 'Testing relay…' : 'Test relay connection'}
+										{outboundTesting ? t("Testing relay…") : t("Test relay connection")}
 									</button>
 								{/if}
 								{#if outbound.updated_at}
-									<span class="text-xs text-slate-500 dark:text-slate-400">
-										Updated {formatDate(outbound.updated_at)}
+									<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Updated")}{' '}{formatDate(outbound.updated_at)}
 									</span>
 								{/if}
 							</div>
@@ -4305,15 +4297,10 @@
 			{/if}
 
 			{#if overview?.stalwart_configured && isSuperadmin}
-				<section class="{cardClass} mt-5">
+				<section id="backup" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Backup &amp; restore</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Each run saves a consistent Stalwart data-store backup and a Dmail SQLite snapshot
-							using the shared backup volume or S3-compatible storage. S3 credentials are encrypted
-							at rest and never shown again; only superadmins can change backup settings. See the
-							restore runbook in docs/INSTALL.md before relying on backups.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Backup & restore")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Each run saves a consistent Stalwart data-store backup and a Dmail SQLite snapshot using the shared backup volume or S3-compatible storage. S3 credentials are encrypted at rest and never shown again; only superadmins can change backup settings. See the restore runbook in docs/INSTALL.md before relying on backups.")}{' '}</p>
 					</div>
 					{#if backupError}
 						<div
@@ -4362,27 +4349,25 @@
 											disabled={backupSaving || backupTesting}
 										/>
 										<span>
-											<span class="block font-medium">Scheduled backups</span>
-											<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
-												Manual backups still work when this is off.
-											</span>
+											<span class="block font-medium">{t("Scheduled backups")}</span>
+											<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">{' '}{t("Manual backups still work when this is off.")}{' '}</span>
 										</span>
 									</label>
 								</div>
 								<div>
-									<label for="backup-target" class={labelClass}>Destination</label>
+									<label for="backup-target" class={labelClass}>{t("Destination")}</label>
 									<select
 										id="backup-target"
 										bind:value={backupTarget}
 										class={inputClass}
 										disabled={backupSaving || backupTesting}
 									>
-										<option value="local">Local shared volume</option>
-										<option value="s3">S3-compatible storage</option>
+										<option value="local">{t("Local shared volume")}</option>
+										<option value="s3">{t("S3-compatible storage")}</option>
 									</select>
 								</div>
 								<div>
-									<label for="backup-schedule-hours" class={labelClass}>Schedule every (hours)</label>
+									<label for="backup-schedule-hours" class={labelClass}>{t("Schedule every (hours)")}</label>
 									<input
 										id="backup-schedule-hours"
 										type="number"
@@ -4393,10 +4378,10 @@
 										class={inputClass}
 										disabled={backupSaving || backupTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–168 hours; default 6</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–168 hours; default 6")}</p>
 								</div>
 								<div>
-									<label for="backup-retention-count" class={labelClass}>Retention (successful runs)</label>
+									<label for="backup-retention-count" class={labelClass}>{t("Retention (successful runs)")}</label>
 									<input
 										id="backup-retention-count"
 										type="number"
@@ -4407,16 +4392,12 @@
 										class={inputClass}
 										disabled={backupSaving || backupTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										1–365; older Stalwart + Dmail artifacts are pruned after a successful run
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("1–365; older Stalwart + Dmail artifacts are pruned after a successful run")}{' '}</p>
 								</div>
 							</div>
 
 							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									Client-side backup encryption
-								</legend>
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Client-side backup encryption")}{' '}</legend>
 								<label
 									for="backup-encryption-enabled"
 									class="flex items-start gap-3 text-sm text-slate-700 dark:text-slate-200"
@@ -4429,18 +4410,13 @@
 										disabled={backupSaving || backupTesting}
 									/>
 									<span>
-										<span class="block font-medium">Encrypt backups before storage</span>
-										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
-											Encrypts every Stalwart backup file and Dmail SQLite snapshot with
-											ChaCha20-Poly1305 (DMENC1) before writing to the local volume or S3.
-											Keep the key somewhere safe outside the server: without it, encrypted
-											backups cannot be restored.
-										</span>
+										<span class="block font-medium">{t("Encrypt backups before storage")}</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">{' '}{t("Encrypts every Stalwart backup file and Dmail SQLite snapshot with ChaCha20-Poly1305 (DMENC1) before writing to the local volume or S3. Keep the key somewhere safe outside the server: without it, encrypted backups cannot be restored.")}{' '}</span>
 									</span>
 								</label>
 								<div class="mt-4 grid gap-4 sm:grid-cols-2">
 									<div class="sm:col-span-2">
-										<label for="backup-encryption-key" class={labelClass}>Encryption key (64 hex characters)</label>
+										<label for="backup-encryption-key" class={labelClass}>{t("Encryption key (64 hex characters)")}</label>
 										<div class="flex flex-wrap gap-2">
 											<input
 												id="backup-encryption-key"
@@ -4449,7 +4425,7 @@
 												autocapitalize="none"
 												spellcheck="false"
 												placeholder={backupEncryptionKeySet
-													? 'Leave blank to keep the stored key'
+													? t("Leave blank to keep the stored key")
 													: '64 hex characters (openssl rand -hex 32)'}
 												bind:value={backupEncryptionKey}
 												class="min-w-0 flex-1 {inputClass}"
@@ -4460,98 +4436,82 @@
 												class={secondaryButtonClass}
 												disabled={backupSaving || backupTesting}
 												onclick={generateBackupEncryptionKey}
-											>
-												Generate key
-											</button>
+											>{' '}{t("Generate key")}{' '}</button>
 										</div>
 										{#if backupEncryptionKeySet}
-											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-												A backup encryption key is stored encrypted with the Dmail master key.
-												Leaving this blank keeps it. Rotating the key only affects future runs;
-												older backups still need the previous key.
-											</p>
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("A backup encryption key is stored encrypted with the Dmail master key. Leaving this blank keeps it. Rotating the key only affects future runs; older backups still need the previous key.")}{' '}</p>
 										{/if}
 									</div>
 								</div>
 							</fieldset>
 
 							{#if backupTarget === 'local'}
-								<div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs leading-5 text-slate-600 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-300">
-									Local backups use the shared <code>dmail-backups</code> Docker volume:
-									Stalwart writes to <code>/backups/stalwart</code> and Dmail stores SQLite snapshots
-									in <code>/backups/dmail</code>. Keep the volume on storage with enough free space for
-									the current data plus the retained copies.
-								</div>
+								<div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs leading-5 text-slate-600 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-300">{' '}{t("Local backups use the shared")}{' '}<code>{t("dmail-backups")}</code>{' '}{t("Docker volume: Stalwart writes to")}{' '}<code>{t("/backups/stalwart")}</code>{' '}{t("and Dmail stores SQLite snapshots in")}{' '}<code>{t("/backups/dmail")}</code>{t(". Keep the volume on storage with enough free space for the current data plus the retained copies.")}{' '}</div>
 							{:else}
 								<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-									<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-										S3-compatible storage
-									</legend>
+									<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("S3-compatible storage")}{' '}</legend>
 									<div class="mt-2 grid gap-4 sm:grid-cols-2">
 										<div class="sm:col-span-2">
-											<label for="backup-s3-endpoint" class={labelClass}>Endpoint URL</label>
+											<label for="backup-s3-endpoint" class={labelClass}>{t("Endpoint URL")}</label>
 											<input
 												id="backup-s3-endpoint"
 												type="url"
 												autocomplete="off"
 												autocapitalize="none"
 												spellcheck="false"
-												placeholder="https://s3.example.com"
+												placeholder={t("https://s3.example.com")}
 												bind:value={backupS3Endpoint}
 												class={inputClass}
 												disabled={backupSaving || backupTesting}
 											/>
-											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-												HTTP(S) endpoint; path-style addressing is used. Do not include a bucket or path here.
-											</p>
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("HTTP(S) endpoint; path-style addressing is used. Do not include a bucket or path here.")}{' '}</p>
 										</div>
 										<div>
-											<label for="backup-s3-region" class={labelClass}>Region</label>
+											<label for="backup-s3-region" class={labelClass}>{t("Region")}</label>
 											<input
 												id="backup-s3-region"
 												type="text"
 												autocomplete="off"
 												autocapitalize="none"
 												spellcheck="false"
-												placeholder="us-east-1"
+												placeholder={t("us-east-1")}
 												bind:value={backupS3Region}
 												class={inputClass}
 												disabled={backupSaving || backupTesting}
 											/>
 										</div>
 										<div>
-											<label for="backup-s3-bucket" class={labelClass}>Bucket</label>
+											<label for="backup-s3-bucket" class={labelClass}>{t("Bucket")}</label>
 											<input
 												id="backup-s3-bucket"
 												type="text"
 												autocomplete="off"
 												autocapitalize="none"
 												spellcheck="false"
-												placeholder="dmail-backups"
+												placeholder={t("dmail-backups")}
 												bind:value={backupS3Bucket}
 												class={inputClass}
 												disabled={backupSaving || backupTesting}
 											/>
 										</div>
 										<div>
-											<label for="backup-s3-prefix" class={labelClass}>Key prefix</label>
+											<label for="backup-s3-prefix" class={labelClass}>{t("Key prefix")}</label>
 											<input
 												id="backup-s3-prefix"
 												type="text"
 												autocomplete="off"
 												autocapitalize="none"
 												spellcheck="false"
-												placeholder="dmail/"
+												placeholder={t("dmail/")}
 												bind:value={backupS3Prefix}
 												class={inputClass}
 												disabled={backupSaving || backupTesting}
 											/>
-											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-												Stalwart backups use <code>&lt;prefix&gt;stalwart/</code> and Dmail snapshots use <code>&lt;prefix&gt;dmail/</code>
+											<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Stalwart backups use")}{' '}<code>{t("<prefix>stalwart/")}</code>{' '}{t("and Dmail snapshots use")}{' '}<code>{t("<prefix>dmail/")}</code>
 											</p>
 										</div>
 										<div>
-											<label for="backup-s3-access-key" class={labelClass}>Access key ID</label>
+											<label for="backup-s3-access-key" class={labelClass}>{t("Access key ID")}</label>
 											<input
 												id="backup-s3-access-key"
 												type="text"
@@ -4564,30 +4524,24 @@
 											/>
 										</div>
 										<div class="sm:col-span-2">
-											<label for="backup-s3-secret-key" class={labelClass}>Secret access key</label>
+											<label for="backup-s3-secret-key" class={labelClass}>{t("Secret access key")}</label>
 											<input
 												id="backup-s3-secret-key"
 												type="password"
 												autocomplete="new-password"
 												placeholder={backupS3SecretSet
-													? 'Leave blank to keep the stored secret'
-													: 'Required'}
+													? t("Leave blank to keep the stored secret")
+													: t("Required")}
 												bind:value={backupS3SecretKey}
 												class={inputClass}
 												disabled={backupSaving || backupTesting}
 											/>
 											{#if backupS3SecretSet}
-												<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-													A secret key is stored encrypted. Leaving this blank keeps it when testing or saving.
-												</p>
+												<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("A secret key is stored encrypted. Leaving this blank keeps it when testing or saving.")}{' '}</p>
 											{/if}
 										</div>
 									</div>
-									<p class="mt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">
-										The bucket must already exist. Credentials need permission to list the bucket,
-										put objects, and delete objects so Dmail can test connectivity and enforce retention.
-										S3 backups do not include the <code>.env</code> secrets or master key; store those separately.
-									</p>
+									<p class="mt-3 text-xs leading-5 text-slate-500 dark:text-slate-400">{' '}{t("The bucket must already exist. Credentials need permission to list the bucket, put objects, and delete objects so Dmail can test connectivity and enforce retention. S3 backups do not include the")}{' '}<code>{t(".env")}</code>{' '}{t("secrets or master key; store those separately.")}{' '}</p>
 								</fieldset>
 							{/if}
 
@@ -4608,7 +4562,7 @@
 									class={primaryButtonClass}
 									disabled={backupSaving || backupTesting || backupStartingRun}
 								>
-									{backupSaving ? 'Saving…' : 'Save backup settings'}
+									{backupSaving ? t("Saving…") : t("Save backup settings")}
 								</button>
 								{#if backupTarget === 's3'}
 									<button
@@ -4617,7 +4571,7 @@
 										disabled={backupSaving || backupTesting || backupStartingRun}
 										onclick={() => void handleTestBackup()}
 									>
-										{backupTesting ? 'Testing connection…' : 'Test S3 connection'}
+										{backupTesting ? t("Testing connection…") : t("Test S3 connection")}
 									</button>
 								{/if}
 								<button
@@ -4626,11 +4580,10 @@
 									disabled={backup.running || backupSaving || backupTesting || backupStartingRun}
 									onclick={() => void handleRunBackupNow()}
 								>
-									{backup.running || backupStartingRun ? 'Backup running…' : 'Backup now'}
+									{backup.running || backupStartingRun ? t("Backup running…") : t('Backup now')}
 								</button>
 								{#if backup.settings.updated_at}
-									<span class="text-xs text-slate-500 dark:text-slate-400">
-										Updated {formatDate(backup.settings.updated_at)}
+									<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Updated")}{' '}{formatDate(backup.settings.updated_at)}
 									</span>
 								{/if}
 							</div>
@@ -4638,29 +4591,25 @@
 
 						<div class="mt-4 grid gap-2 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-3">
 							<p>
-								<span class="font-medium text-slate-800 dark:text-slate-100">Last successful backup:</span>
+								<span class="font-medium text-slate-800 dark:text-slate-100">{t("Last successful backup:")}</span>
 								{formatDate(backup.last_success_at)}
 							</p>
 							<p>
-								<span class="font-medium text-slate-800 dark:text-slate-100">Next scheduled backup:</span>
-								{backup.settings.enabled ? formatDate(backup.next_run_at) : 'Disabled'}
+								<span class="font-medium text-slate-800 dark:text-slate-100">{t("Next scheduled backup:")}</span>
+								{backup.settings.enabled ? formatDate(backup.next_run_at) : t('Disabled')}
 							</p>
 							<p>
-								<span class="font-medium text-slate-800 dark:text-slate-100">Retention:</span>
-								keep newest {backup.settings.retention_count} successful run{backup.settings.retention_count === 1 ? '' : 's'}
+								<span class="font-medium text-slate-800 dark:text-slate-100">{t("Retention:")}</span>{' '}{t("keep newest {count} successful runs", { count: backup.settings.retention_count })}
 							</p>
 						</div>
 
 						<div class="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
 							<div class="flex flex-wrap items-center justify-between gap-2">
-								<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Backup history</h3>
-								<span class="text-xs text-slate-500 dark:text-slate-400">Newest first · last 50 runs</span>
+								<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">{t("Backup history")}</h3>
+								<span class="text-xs text-slate-500 dark:text-slate-400">{t("Newest first · last 50 runs")}</span>
 							</div>
 							{#if backup.runs.length === 0}
-								<p class="mt-3 text-sm text-slate-500 dark:text-slate-400">
-									No backups have run yet. Use <strong>Backup now</strong> after saving the settings,
-									then verify the history shows a successful run.
-								</p>
+								<div class="{emptyStateClass} mt-3">{t("No backups have run yet. Use")} <strong>{t("Backup now")}</strong> {t("after saving the settings, then verify the history shows a successful run.")}</div>
 							{:else}
 								<ul class="mt-3 space-y-3">
 									{#each backup.runs as run (run.id)}
@@ -4669,26 +4618,24 @@
 												<div class="flex flex-wrap items-center gap-2">
 													<span
 														class={run.status === 'success'
-															? 'rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+															? badgeSuccess
 															: run.status === 'failed'
-																? 'rounded-full bg-red-100 px-2.5 py-1 text-xs font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'
-																: 'rounded-full bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'}
+																? badgeDanger
+																: badgeWarning}
 													>
 														{run.status === 'success'
 															? 'Success'
 															: run.status === 'failed'
 																? 'Failed'
-																: 'Running'}
+																: t("Running")}
 													</span>
 													<span class="text-sm font-medium text-slate-900 dark:text-slate-100">
-														Run #{run.id} · {run.trigger === 'manual' ? 'Manual' : 'Scheduled'} · {run.target === 'local'
-															? 'Local'
-															: 'S3'}
+														{t('Run')} #{run.id} · {run.trigger === 'manual' ? t("Manual") : t('Scheduled')} · {run.target === 'local'
+															? t("Local")
+															: t('S3')}
 													</span>
 													{#if run.artifact_pruned}
-														<span class="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-															Pruned by retention
-														</span>
+														<span class={badgeNeutral}>{' '}{t("Pruned by retention")}{' '}</span>
 													{/if}
 												</div>
 												<span class="text-xs text-slate-500 dark:text-slate-400">
@@ -4702,28 +4649,26 @@
 											{:else if run.status === 'success'}
 												<div class="mt-3 grid gap-2 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-2 lg:grid-cols-4">
 													<p>
-														<span class="font-medium text-slate-800 dark:text-slate-100">Stalwart backup:</span>
+														<span class="font-medium text-slate-800 dark:text-slate-100">{t("Stalwart backup:")}</span>
 														{run.stalwart_backup_name ?? '—'}
 														{run.stalwart_size_bytes !== null ? ` (${formatBytes(run.stalwart_size_bytes)})` : ''}
 													</p>
 													<p>
-														<span class="font-medium text-slate-800 dark:text-slate-100">Dmail snapshot:</span>
+														<span class="font-medium text-slate-800 dark:text-slate-100">{t("Dmail snapshot:")}</span>
 														{run.sqlite_backup_name ?? '—'}
 														{run.sqlite_size_bytes !== null ? ` (${formatBytes(run.sqlite_size_bytes)})` : ''}
 													</p>
 													<p>
-														<span class="font-medium text-slate-800 dark:text-slate-100">Duration:</span>
+														<span class="font-medium text-slate-800 dark:text-slate-100">{t("Duration:")}</span>
 														{formatBackupDuration(run.duration_ms)}
 													</p>
 													<p>
-														<span class="font-medium text-slate-800 dark:text-slate-100">Finished:</span>
+														<span class="font-medium text-slate-800 dark:text-slate-100">{t("Finished:")}</span>
 														{formatDate(run.finished_at)}
 													</p>
 												</div>
 											{:else}
-												<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">
-													Snapshotting Dmail and waiting for the Stalwart backup task to finish…
-												</p>
+												<p class="mt-3 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Snapshotting Dmail and waiting for the Stalwart backup task to finish…")}{' '}</p>
 											{/if}
 										</li>
 									{/each}
@@ -4735,17 +4680,10 @@
 			{/if}
 
 			{#if isSuperadmin}
-				<section class="{cardClass} mt-5">
+				<section id="notifications" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Failure notifications</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Send alerts to an administrator email address and/or a webhook when a backup fails,
-							free disk space is low, the TLS certificate is nearing expiry, the mail queue is
-							above its threshold, or Stalwart becomes unreachable. Delivery is retried up to three
-							times with a per-event cooldown; payloads contain event metadata only, never email
-							content, passwords, or tokens. Webhook redirects are not followed. Dmail cannot
-							notify while its own container is stopped, so use an external watchdog for that case.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Failure notifications")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Send alerts to an administrator email address and/or a webhook when a backup fails, free disk space is low, the TLS certificate is nearing expiry, the mail queue is above its threshold, or Stalwart becomes unreachable. Delivery is retried up to three times with a per-event cooldown; payloads contain event metadata only, never email content, passwords, or tokens. Webhook redirects are not followed. Dmail cannot notify while its own container is stopped, so use an external watchdog for that case.")}{' '}</p>
 					</div>
 					{#if notificationsError}
 						<div
@@ -4785,10 +4723,8 @@
 										disabled={notificationsSaving || notificationsTesting}
 									/>
 									<span>
-										<span class="block font-medium">Enable background monitors</span>
-										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
-											Checks disk, Stalwart, queue, certificate, and backup failures
-										</span>
+										<span class="block font-medium">{t("Enable background monitors")}</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">{' '}{t("Checks disk, Stalwart, queue, certificate, and backup failures")}{' '}</span>
 									</span>
 								</label>
 								<label
@@ -4803,10 +4739,8 @@
 										disabled={notificationsSaving || notificationsTesting}
 									/>
 									<span>
-										<span class="block font-medium">Email administrator</span>
-										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
-											Sent through Stalwart's local SMTP listener inside the Compose network
-										</span>
+										<span class="block font-medium">{t("Email administrator")}</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">{' '}{t("Sent through Stalwart's local SMTP listener inside the Compose network")}{' '}</span>
 									</span>
 								</label>
 								<label
@@ -4821,87 +4755,79 @@
 										disabled={notificationsSaving || notificationsTesting}
 									/>
 									<span>
-										<span class="block font-medium">Webhook</span>
-										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
-											HTTP POST JSON with optional HMAC-SHA256 signature
-										</span>
+										<span class="block font-medium">{t("Webhook")}</span>
+										<span class="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">{' '}{t("HTTP POST JSON with optional HMAC-SHA256 signature")}{' '}</span>
 									</span>
 								</label>
 							</div>
 
 							<div class="grid gap-4 rounded-2xl border border-slate-200 p-4 dark:border-slate-700 sm:grid-cols-2">
 								<div>
-									<label for="notifications-email-recipient" class={labelClass}>Administrator email</label>
+									<label for="notifications-email-recipient" class={labelClass}>{t("Administrator email")}</label>
 									<input
 										id="notifications-email-recipient"
 										type="email"
 										autocomplete="off"
 										autocapitalize="none"
 										spellcheck="false"
-										placeholder="admin@example.com"
+										placeholder={t("admin@example.com")}
 										bind:value={notificationsEmailRecipient}
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
 								</div>
 								<div>
-									<label for="notifications-email-sender" class={labelClass}>From address (optional)</label>
+									<label for="notifications-email-sender" class={labelClass}>{t("From address (optional)")}</label>
 									<input
 										id="notifications-email-sender"
 										type="email"
 										autocomplete="off"
 										autocapitalize="none"
 										spellcheck="false"
-										placeholder="dmail-notifications@mail.example.com"
+										placeholder={t("dmail-notifications@mail.example.com")}
 										bind:value={notificationsEmailSender}
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Leave blank to derive from DMAIL_MAIL_HOSTNAME.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Leave blank to derive from DMAIL_MAIL_HOSTNAME.")}{' '}</p>
 								</div>
 								<div class="sm:col-span-2">
-									<label for="notifications-webhook-url" class={labelClass}>Webhook URL</label>
+									<label for="notifications-webhook-url" class={labelClass}>{t("Webhook URL")}</label>
 									<input
 										id="notifications-webhook-url"
 										type="url"
 										autocomplete="off"
 										autocapitalize="none"
 										spellcheck="false"
-										placeholder="https://hooks.example.com/dmail"
+										placeholder={t("https://hooks.example.com/dmail")}
 										bind:value={notificationsWebhookUrl}
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										HTTP or HTTPS only; credentials in the URL, link-local targets, and redirects are rejected.
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("HTTP or HTTPS only; credentials in the URL, link-local targets, and redirects are rejected.")}{' '}</p>
 								</div>
 								<div class="sm:col-span-2">
-									<label for="notifications-webhook-secret" class={labelClass}>Webhook signing secret (optional)</label>
+									<label for="notifications-webhook-secret" class={labelClass}>{t("Webhook signing secret (optional)")}</label>
 									<input
 										id="notifications-webhook-secret"
 										type="password"
 										autocomplete="new-password"
 										placeholder={notificationsWebhookSecretSet
-											? 'Leave blank to keep the stored signing secret'
-											: 'Optional; sent as X-Dmail-Signature: sha256=...'}
+											? t("Leave blank to keep the stored signing secret")
+											: t("Optional; sent as X-Dmail-Signature: sha256=...")}
 										bind:value={notificationsWebhookSecret}
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
 									{#if notificationsWebhookSecretSet}
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-											A signing secret is stored encrypted and is never shown again.
-										</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("A signing secret is stored encrypted and is never shown again.")}{' '}</p>
 									{/if}
 								</div>
 							</div>
 
 							<div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 								<div>
-									<label for="notifications-disk-percent" class={labelClass}>Low disk free-space (%)</label>
+									<label for="notifications-disk-percent" class={labelClass}>{t("Low disk free-space (%)")}</label>
 									<input
 										id="notifications-disk-percent"
 										type="number"
@@ -4912,10 +4838,10 @@
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Alert when free space is at or below this</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("Alert when free space is at or below this")}</p>
 								</div>
 								<div>
-									<label for="notifications-cert-days" class={labelClass}>Certificate expiry (days)</label>
+									<label for="notifications-cert-days" class={labelClass}>{t("Certificate expiry (days)")}</label>
 									<input
 										id="notifications-cert-days"
 										type="number"
@@ -4926,12 +4852,10 @@
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-										Checks DMAIL_MAIL_HOSTNAME on port 993
-									</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Checks DMAIL_MAIL_HOSTNAME on port 993")}{' '}</p>
 								</div>
 								<div>
-									<label for="notifications-queue-threshold" class={labelClass}>Queue alert threshold</label>
+									<label for="notifications-queue-threshold" class={labelClass}>{t("Queue alert threshold")}</label>
 									<input
 										id="notifications-queue-threshold"
 										type="number"
@@ -4942,10 +4866,10 @@
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Queued message count</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("Queued message count")}</p>
 								</div>
 								<div>
-									<label for="notifications-cooldown-minutes" class={labelClass}>Cooldown (minutes)</label>
+									<label for="notifications-cooldown-minutes" class={labelClass}>{t("Cooldown (minutes)")}</label>
 									<input
 										id="notifications-cooldown-minutes"
 										type="number"
@@ -4956,7 +4880,7 @@
 										class={inputClass}
 										disabled={notificationsSaving || notificationsTesting}
 									/>
-									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Minimum gap per event type</p>
+									<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("Minimum gap per event type")}</p>
 								</div>
 							</div>
 
@@ -4971,7 +4895,7 @@
 									<ul class="mt-1 space-y-1 text-xs">
 										{#each notificationsTestResult.results as result}
 											<li>
-												{result.channel}: {result.ok ? 'success' : 'failed'} after {result.attempts} attempt{result.attempts === 1 ? '' : 's'}{#if result.error} — {result.error}{/if}
+												{result.channel}: {result.ok ? t('success') : t('failed')} · {result.attempts} {result.attempts === 1 ? t('attempt') : t('attempts')}{#if result.error} — {result.error}{/if}
 											</li>
 										{/each}
 									</ul>
@@ -4984,7 +4908,7 @@
 									class={primaryButtonClass}
 									disabled={notificationsSaving || notificationsTesting}
 								>
-									{notificationsSaving ? 'Saving…' : 'Save notification settings'}
+									{notificationsSaving ? t("Saving…") : t("Save notification settings")}
 								</button>
 								<button
 									type="button"
@@ -4995,14 +4919,11 @@
 											!notifications.settings.webhook_enabled)}
 									onclick={() => void handleTestNotifications()}
 								>
-									{notificationsTesting ? 'Sending test…' : 'Send test notification'}
+									{notificationsTesting ? t("Sending test…") : t('Send test notification')}
 								</button>
-								<span class="text-xs text-slate-500 dark:text-slate-400">
-									Test uses the last saved configuration.
-								</span>
+								<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Test uses the last saved configuration.")}{' '}</span>
 								{#if notifications.settings.updated_at}
-									<span class="text-xs text-slate-500 dark:text-slate-400">
-										Updated {formatDate(notifications.settings.updated_at)}
+									<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Updated")}{' '}{formatDate(notifications.settings.updated_at)}
 									</span>
 								{/if}
 							</div>
@@ -5010,14 +4931,11 @@
 
 						<div class="mt-6 border-t border-slate-200 pt-5 dark:border-slate-800">
 							<div class="flex flex-wrap items-center justify-between gap-2">
-								<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">Recent deliveries</h3>
-								<span class="text-xs text-slate-500 dark:text-slate-400">Newest first · last 25 attempts</span>
+								<h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">{t("Recent deliveries")}</h3>
+								<span class="text-xs text-slate-500 dark:text-slate-400">{t("Newest first · last 25 attempts")}</span>
 							</div>
 							{#if notifications.deliveries.length === 0}
-								<p class="mt-3 text-sm text-slate-500 dark:text-slate-400">
-									No notifications have been sent yet. Configure a channel, save, and use
-									<strong>Send test notification</strong>.
-								</p>
+								<div class="{emptyStateClass} mt-3">{t("No notifications have been sent yet. Configure a channel, save, and use")} <strong>{t("Send test notification")}</strong>.</div>
 							{:else}
 								<ul class="mt-3 space-y-2">
 									{#each notifications.deliveries as delivery (delivery.id)}
@@ -5026,16 +4944,15 @@
 												<div class="flex flex-wrap items-center gap-2">
 													<span
 														class={delivery.status === 'success'
-															? 'rounded-full bg-emerald-100 px-2.5 py-0.5 font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
-															: 'rounded-full bg-red-100 px-2.5 py-0.5 font-semibold text-red-800 dark:bg-red-950/60 dark:text-red-200'}
+															? badgeSuccess
+															: badgeDanger}
 													>
-														{delivery.status === 'success' ? 'Delivered' : 'Failed'}
+														{delivery.status === 'success' ? t("Delivered") : t('Failed')}
 													</span>
 													<span class="font-medium text-slate-900 dark:text-slate-100">
 														{notificationEventLabel(delivery.event_type)}
 													</span>
-													<span class="text-slate-500 dark:text-slate-400">
-														via {delivery.channel} · {delivery.attempts} attempt{delivery.attempts === 1 ? '' : 's'}
+													<span class="text-slate-500 dark:text-slate-400">{' '}{t("via")}{' '}{delivery.channel} · {delivery.attempts} {delivery.attempts === 1 ? t('attempt') : t('attempts')}
 													</span>
 												</div>
 												<span class="text-slate-500 dark:text-slate-400">
@@ -5055,16 +4972,10 @@
 			{/if}
 
 			{#if overview?.stalwart_configured && isSuperadmin}
-				<section class="{cardClass} mt-5">
+				<section id="antiabuse" class={sectionClass}>
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Anti-abuse limits</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Limit outbound sending per authenticated mailbox user and sender domain, maximum
-							recipients, message size, attachment size, and attachment count. Limits are applied
-							to Stalwart's SMTP/Submission pipeline (inbound throttles, RCPT stage, DATA stage,
-							and stored-message limits) and to webmail before submission. Public self-registration
-							does not exist by design; accounts are created only by signed-in administrators.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Anti-abuse limits")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Limit outbound sending per authenticated mailbox user and sender domain, maximum recipients, message size, attachment size, and attachment count. Limits are applied to Stalwart's SMTP/Submission pipeline (inbound throttles, RCPT stage, DATA stage, and stored-message limits) and to webmail before submission. Public self-registration does not exist by design; accounts are created only by signed-in administrators.")}{' '}</p>
 					</div>
 					{#if antiabuseError}
 						<div
@@ -5095,20 +5006,17 @@
 								role="alert"
 								class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
 							>
-								Queue spike warning: {antiabuse.queue_total ?? 0} queued message{antiabuse.queue_total === 1 ? '' : 's'}
+								{t('Queue spike warning: {count} queued messages', { count: antiabuse.queue_total ?? 0 })}
 								{antiabuse.queue_warning_threshold !== null
 									? ` meets or exceeds the notification threshold of ${antiabuse.queue_warning_threshold}`
-									: ''}. Check the Mail queue and Failure notifications settings.
-							</div>
+									: ''}{t(". Check the Mail queue and Failure notifications settings.")}{' '}</div>
 						{/if}
 						<form class="mt-4 space-y-5" onsubmit={handleSaveAntiAbuse} novalidate>
 							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									Sending rate (per authenticated user / sender domain)
-								</legend>
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Sending rate (per authenticated user / sender domain)")}{' '}</legend>
 								<div class="mt-2 grid gap-4 sm:grid-cols-2">
 									<div>
-										<label for="antiabuse-user-rate" class={labelClass}>Max sends per hour per user</label>
+										<label for="antiabuse-user-rate" class={labelClass}>{t("Max sends per hour per user")}</label>
 										<input
 											id="antiabuse-user-rate"
 											type="number"
@@ -5119,12 +5027,10 @@
 											class={inputClass}
 											disabled={antiabuseSaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-											1–100000; enforced at MAIL FROM for authenticated SMTP/JMAP sessions (HTTP 452 / 429 rate-limit error)
-										</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("1–100000; enforced at MAIL FROM for authenticated SMTP/JMAP sessions (HTTP 452 / 429 rate-limit error)")}{' '}</p>
 									</div>
 									<div>
-										<label for="antiabuse-domain-rate" class={labelClass}>Max sends per hour per sender domain</label>
+										<label for="antiabuse-domain-rate" class={labelClass}>{t("Max sends per hour per sender domain")}</label>
 										<input
 											id="antiabuse-domain-rate"
 											type="number"
@@ -5135,19 +5041,15 @@
 											class={inputClass}
 											disabled={antiabuseSaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-											1–100000; aggregated across authenticated senders in each domain
-										</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("1–100000; aggregated across authenticated senders in each domain")}{' '}</p>
 									</div>
 								</div>
 							</fieldset>
 							<fieldset class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
-								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-									Message and attachment caps
-								</legend>
+								<legend class="px-1 text-sm font-semibold text-slate-900 dark:text-slate-100">{' '}{t("Message and attachment caps")}{' '}</legend>
 								<div class="mt-2 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
 									<div>
-										<label for="antiabuse-max-recipients" class={labelClass}>Max recipients per message</label>
+										<label for="antiabuse-max-recipients" class={labelClass}>{t("Max recipients per message")}</label>
 										<input
 											id="antiabuse-max-recipients"
 											type="number"
@@ -5158,10 +5060,10 @@
 											class={inputClass}
 											disabled={antiabuseSaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–1000; SMTP RCPT + webmail</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–1000; SMTP RCPT + webmail")}</p>
 									</div>
 									<div>
-										<label for="antiabuse-message-size" class={labelClass}>Max message size (MB)</label>
+										<label for="antiabuse-message-size" class={labelClass}>{t("Max message size (MB)")}</label>
 										<input
 											id="antiabuse-message-size"
 											type="number"
@@ -5172,10 +5074,10 @@
 											class={inputClass}
 											disabled={antiabuseSaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–100 MB; SMTP DATA + stored email + webmail</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–100 MB; SMTP DATA + stored email + webmail")}</p>
 									</div>
 									<div>
-										<label for="antiabuse-attachment-size" class={labelClass}>Max attachment size (MB)</label>
+										<label for="antiabuse-attachment-size" class={labelClass}>{t("Max attachment size (MB)")}</label>
 										<input
 											id="antiabuse-attachment-size"
 											type="number"
@@ -5186,10 +5088,10 @@
 											class={inputClass}
 											disabled={antiabuseSaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–20 MB; cannot exceed message size; webmail total limit too</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–20 MB; cannot exceed message size; webmail total limit too")}</p>
 									</div>
 									<div>
-										<label for="antiabuse-max-attachments" class={labelClass}>Max attachments</label>
+										<label for="antiabuse-max-attachments" class={labelClass}>{t("Max attachments")}</label>
 										<input
 											id="antiabuse-max-attachments"
 											type="number"
@@ -5200,38 +5102,31 @@
 											class={inputClass}
 											disabled={antiabuseSaving}
 										/>
-										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">1–50; enforced by webmail compose/drafts</p>
+										<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{t("1–50; enforced by webmail compose/drafts")}</p>
 									</div>
 								</div>
 							</fieldset>
 							<div class="grid gap-2 text-xs text-slate-600 dark:text-slate-300 sm:grid-cols-3">
 								<p>
-									<span class="font-medium text-slate-800 dark:text-slate-100">Queued messages:</span>
-									{antiabuse.queue_total === null ? 'Unavailable' : antiabuse.queue_total}
+									<span class="font-medium text-slate-800 dark:text-slate-100">{t("Queued messages:")}</span>
+									{antiabuse.queue_total === null ? t("Unavailable") : antiabuse.queue_total}
 								</p>
 								<p>
-									<span class="font-medium text-slate-800 dark:text-slate-100">Queue warning threshold:</span>
-									{antiabuse.queue_warning_threshold ?? 'Not configured'}
+									<span class="font-medium text-slate-800 dark:text-slate-100">{t("Queue warning threshold:")}</span>
+									{antiabuse.queue_warning_threshold ?? t('Not configured')}
 								</p>
 								<p>
-									<span class="font-medium text-slate-800 dark:text-slate-100">Public registration:</span>
-									{antiabuse.public_registration ? 'Enabled' : 'Disabled by design'}
+									<span class="font-medium text-slate-800 dark:text-slate-100">{t("Public registration:")}</span>
+									{antiabuse.public_registration ? t('Enabled') : t("Disabled by design")}
 								</p>
 							</div>
-							<p class="text-xs leading-5 text-slate-500 dark:text-slate-400">
-								Stalwart returns temporary 452 errors for throttles and queue limits, 455 for too many
-								recipients, and 552 for oversized messages; webmail surfaces rate-limit violations as
-								HTTP 429 and size/recipient limits as clear HTTP 400 validation errors. Queue spikes are
-								also sent to the failure notification channels when the queue reaches the threshold in
-								<strong>Failure notifications</strong>. Note: no antivirus/content scanning is added.
-							</p>
+							<p class="text-xs leading-5 text-slate-500 dark:text-slate-400">{' '}{t("Stalwart returns temporary 452 errors for throttles and queue limits, 455 for too many recipients, and 552 for oversized messages; webmail surfaces rate-limit violations as HTTP 429 and size/recipient limits as clear HTTP 400 validation errors. Queue spikes are also sent to the failure notification channels when the queue reaches the threshold in")}{' '}<strong>{t("Failure notifications")}</strong>{t(". Note: no antivirus/content scanning is added.")}{' '}</p>
 							<div class="flex flex-wrap items-center gap-3">
 								<button type="submit" class={primaryButtonClass} disabled={antiabuseSaving}>
-									{antiabuseSaving ? 'Saving…' : 'Save anti-abuse limits'}
+									{antiabuseSaving ? t("Saving…") : t("Save anti-abuse limits")}
 								</button>
 								{#if antiabuse.updated_at}
-									<span class="text-xs text-slate-500 dark:text-slate-400">
-										Updated {formatDate(antiabuse.updated_at)}
+									<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Updated")}{' '}{formatDate(antiabuse.updated_at)}
 									</span>
 								{/if}
 							</div>
@@ -5241,41 +5136,33 @@
 			{/if}
 
 			{#if overview?.stalwart_configured}
-				<section class="{cardClass} mt-5">
+				<section id="queue" class={sectionClass}>
 					<div class="flex flex-wrap items-start justify-between gap-3">
 						<div class="max-w-3xl">
-							<h2 class="text-base font-semibold text-slate-950 dark:text-white">Mail queue</h2>
-							<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-								Outbound messages waiting for delivery. Inspect recipient errors, retry a message
-								after fixing a relay or DNS problem, or cancel delivery. Envelope addresses and
-								remote error replies are shown only to signed-in administrators.
-							</p>
+							<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Mail queue")}</h2>
+							<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Outbound messages waiting for delivery. Inspect recipient errors, retry a message after fixing a relay or DNS problem, or cancel delivery. Envelope addresses and remote error replies are shown only to signed-in administrators.")}{' '}</p>
 						</div>
 						<button
 							type="button"
 							class="{secondaryButtonClass} px-3 py-2 text-xs"
 							disabled={queueBusyId !== null}
 							onclick={() => void loadQueue()}
-						>
-							Refresh queue
-						</button>
+						>{' '}{t("Refresh queue")}{' '}</button>
 					</div>
 
 					<form class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end" onsubmit={handleSearchQueue} novalidate>
 						<div class="flex-1">
-							<label for="queue-search" class={labelClass}>Search queue</label>
+							<label for="queue-search" class={labelClass}>{t("Search queue")}</label>
 							<input
 								id="queue-search"
 								type="search"
 								autocomplete="off"
-								placeholder="Sender or recipient, for example alice@example.com"
+								placeholder={t("Sender or recipient, for example alice@example.com")}
 								bind:value={queueSearch}
 								class={inputClass}
 							/>
 						</div>
-						<button type="submit" class="{secondaryButtonClass} shrink-0" disabled={queueBusyId !== null}>
-							Search queue
-						</button>
+						<button type="submit" class="{secondaryButtonClass} shrink-0" disabled={queueBusyId !== null}>{' '}{t("Search queue")}{' '}</button>
 					</form>
 
 					{#if queueError}
@@ -5303,28 +5190,24 @@
 							</div>
 						{/if}
 						{#if queueItems.length === 0}
-							<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
-								{queueSearch.trim() ? 'No queued messages match this search.' : 'The outbound queue is empty.'}
-							</p>
+							<div class="{emptyStateClass} mt-4" role="status">
+							{queueSearch.trim() ? t("No queued messages match this search.") : t("The outbound queue is empty.")}
+						</div>
 						{:else}
 							<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
-								Showing {queueItems.length} of {queueTotal} queued message{queueTotal === 1 ? '' : 's'}.
+								{t("Showing {shown} of {total} queued messages.", { shown: queueItems.length, total: queueTotal })}
 							</p>
 							<ul class="mt-3 space-y-4">
 								{#each queueItems as message (message.id)}
 									<li class="rounded-2xl border border-slate-200 p-4 dark:border-slate-700">
 										<div class="flex flex-wrap items-start justify-between gap-3">
 											<div class="min-w-0">
-												<p class="break-all font-medium text-slate-900 dark:text-slate-100">
-													From {message.return_path || 'unknown sender'}
+												<p class="break-all font-medium text-slate-900 dark:text-slate-100">{' '}{t("From")}{' '}{message.return_path || t("unknown sender")}
 												</p>
-												<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-													Queued {formatDate(message.created_at)} · {formatBytes(message.size)}
-													{#if message.priority !== 0}
-														· priority {message.priority}
+												<p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Queued")}{' '}{formatDate(message.created_at)} · {formatBytes(message.size)}
+													{#if message.priority !== 0}{' '}{t("· priority")}{' '}{message.priority}
 													{/if}
-													{#if message.next_retry}
-														· next attempt {formatDate(message.next_retry)}
+													{#if message.next_retry}{' '}{t("· next attempt")}{' '}{formatDate(message.next_retry)}
 													{/if}
 												</p>
 											</div>
@@ -5335,7 +5218,7 @@
 													disabled={queueBusyId !== null}
 													onclick={() => void handleRetryQueueMessage(message)}
 												>
-													{queueBusyId === message.id ? 'Working…' : 'Retry delivery'}
+													{queueBusyId === message.id ? t("Working…") : t("Retry delivery")}
 												</button>
 												{#if queueConfirmDeleteId === message.id}
 													<button
@@ -5344,33 +5227,26 @@
 														disabled={queueBusyId !== null}
 														onclick={() => void handleDeleteQueueMessage(message)}
 													>
-														{queueBusyId === message.id ? 'Deleting…' : 'Confirm delete'}
+														{queueBusyId === message.id ? t("Deleting…") : t("Confirm delete")}
 													</button>
 													<button
 														type="button"
 														class="{secondaryButtonClass} px-3 py-1.5 text-xs"
 														disabled={queueBusyId !== null}
 														onclick={() => (queueConfirmDeleteId = null)}
-													>
-														Cancel
-													</button>
+													>{' '}{t("Cancel")}{' '}</button>
 												{:else}
 													<button
 														type="button"
 														class="inline-flex items-center justify-center rounded-xl border border-red-300 px-3 py-1.5 text-xs font-semibold text-red-700 transition hover:bg-red-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 disabled:cursor-not-allowed disabled:opacity-60 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
 														disabled={queueBusyId !== null}
 														onclick={() => void handleDeleteQueueMessage(message)}
-													>
-														Delete message
-													</button>
+													>{' '}{t("Delete message")}{' '}</button>
 												{/if}
 											</div>
 										</div>
 										{#if queueConfirmDeleteId === message.id}
-											<p class="mt-2 text-xs text-red-700 dark:text-red-300">
-												Deleting cancels delivery for every recipient of this message. This cannot be
-												undone from Dmail.
-											</p>
+											<p class="mt-2 text-xs text-red-700 dark:text-red-300">{' '}{t("Deleting cancels delivery for every recipient of this message. This cannot be undone from Dmail.")}{' '}</p>
 										{/if}
 										<ul class="mt-3 space-y-2">
 											{#each message.recipients as recipient (recipient.address)}
@@ -5383,13 +5259,10 @@
 															{queueStatusLabel(recipient.status)}
 														</span>
 													</div>
-													<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-														Attempts: {recipient.retry_count}
-														{#if recipient.queue_name}
-															· queue {recipient.queue_name}
+													<p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Attempts:")}{' '}{recipient.retry_count}
+														{#if recipient.queue_name}{' '}{t("· queue")}{' '}{recipient.queue_name}
 														{/if}
-														{#if recipient.retry_due}
-															· next attempt {formatDate(recipient.retry_due)}
+														{#if recipient.retry_due}{' '}{t("· next attempt")}{' '}{formatDate(recipient.retry_due)}
 														{/if}
 													</p>
 													{#if recipient.last_error}
@@ -5409,42 +5282,39 @@
 			{/if}
 
 			{#if overview?.stalwart_configured}
-				<section class="{cardClass} mt-5">
+				<section id="logs" class={sectionClass}>
 					<div class="max-w-3xl">
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Server and delivery logs</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Search recent Stalwart server and delivery events. Logs may contain envelope addresses
-							and delivery errors, but not message bodies. Treat them as administrator-sensitive.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Server and delivery logs")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Search recent Stalwart server and delivery events. Logs may contain envelope addresses and delivery errors, but not message bodies. Treat them as administrator-sensitive.")}{' '}</p>
 					</div>
 
 					<form class="mt-4 flex flex-col gap-3 sm:flex-row sm:items-end" onsubmit={handleSearchLogs} novalidate>
 						<div class="flex-1">
-							<label for="log-search" class={labelClass}>Search logs</label>
+							<label for="log-search" class={labelClass}>{t("Search logs")}</label>
 							<input
 								id="log-search"
 								type="search"
 								autocomplete="off"
 								maxlength="100"
-								placeholder="queueId, delivery, relay, error…"
+								placeholder={t("queueId, delivery, relay, error…")}
 								bind:value={logsSearch}
 								class={inputClass}
 								disabled={logsLoading}
 							/>
 						</div>
 						<div class="sm:w-52">
-							<label for="log-level" class={labelClass}>Log level</label>
+							<label for="log-level" class={labelClass}>{t("Log level")}</label>
 							<select id="log-level" bind:value={logsLevel} class={inputClass} disabled={logsLoading}>
-								<option value="">All levels</option>
-								<option value="error">Error</option>
-								<option value="warn">Warning</option>
-								<option value="info">Info</option>
-								<option value="debug">Debug</option>
-								<option value="trace">Trace</option>
+								<option value="">{t("All levels")}</option>
+								<option value="error">{t("Error")}</option>
+								<option value="warn">{t("Warning")}</option>
+								<option value="info">{t("Info")}</option>
+								<option value="debug">{t("Debug")}</option>
+								<option value="trace">{t("Trace")}</option>
 							</select>
 						</div>
 						<button type="submit" class="{secondaryButtonClass} shrink-0" disabled={logsLoading}>
-							{logsLoading ? 'Searching…' : 'Search logs'}
+							{logsLoading ? t("Searching…") : t('Search logs')}
 						</button>
 					</form>
 
@@ -5456,9 +5326,9 @@
 							{logsError}
 						</div>
 					{:else if logEntries.length === 0}
-						<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
-							{logsLoading ? 'Loading logs…' : 'No log entries match.'}
-						</p>
+						<div class="{emptyStateClass} mt-4" role="status">
+							{logsLoading ? t("Loading logs…") : t("No log entries match.")}
+						</div>
 					{:else}
 						<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
 							{#each logEntries as entry (entry.id)}
@@ -5477,22 +5347,15 @@
 							{/each}
 						</ul>
 					{/if}
-					<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">
-						Stalwart rotates log files daily. Dmail returns only the newest 50 matching entries.
-					</p>
+					<p class="mt-4 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Stalwart rotates log files daily. Dmail returns only the newest 50 matching entries.")}{' '}</p>
 				</section>
 			{/if}
 
-			<section class="{cardClass} mt-5">
+			<section id="doctor" class={sectionClass}>
 				<div class="flex flex-wrap items-start justify-between gap-3">
 					<div class="max-w-3xl">
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Dmail Doctor</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Non-destructive checks for the Stalwart API, DNS records (A/AAAA, MX, SPF, DKIM,
-							DMARC, PTR), mail ports, TLS expiry, clock, disk, and memory. Secrets and message
-							content are never included. The diagnostics bundle adds redacted Dmail/Stalwart
-							logs, system info, the Doctor report, and recent audit summaries for bug reports.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Dmail Doctor")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Non-destructive checks for the Stalwart API, DNS records (A/AAAA, MX, SPF, DKIM, DMARC, PTR), mail ports, TLS expiry, clock, disk, and memory. Secrets and message content are never included. The diagnostics bundle adds redacted Dmail/Stalwart logs, system info, the Doctor report, and recent audit summaries for bug reports.")}{' '}</p>
 					</div>
 					<div class="flex flex-wrap gap-2">
 						<button
@@ -5501,22 +5364,20 @@
 							disabled={doctorLoading}
 							onclick={() => void runDoctor()}
 						>
-							{doctorLoading ? 'Running checks…' : 'Run Dmail Doctor'}
+							{doctorLoading ? t("Running checks…") : t("Run Dmail Doctor")}
 						</button>
 						<a
 							href="/api/v1/admin/diagnostics"
 							download
 							class="{secondaryButtonClass} px-4 py-2 text-xs"
-						>
-							Download diagnostics bundle
-						</a>
+						>{' '}{t("Download diagnostics bundle")}{' '}</a>
 						{#if doctorReport}
 							<button
 								type="button"
 								class="{secondaryButtonClass} px-4 py-2 text-xs"
 								onclick={() => void copyDoctorReport()}
 							>
-								{doctorCopied ? 'Copied' : 'Copy report'}
+								{doctorCopied ? t("Copied") : t('Copy report')}
 							</button>
 						{/if}
 					</div>
@@ -5532,13 +5393,11 @@
 				{#if doctorReport}
 					<div class="mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm dark:border-slate-700 dark:bg-slate-950/40">
 						<span class={doctorStatusClass(doctorReport.summary.status as DoctorCheck['status'])}>
-							{doctorReport.summary.status}
+							{doctorStatusLabel(doctorReport.summary.status)}
 						</span>
 						<span class="text-slate-700 dark:text-slate-200">
-							{doctorReport.summary.ok} ok · {doctorReport.summary.warning} warning · {doctorReport.summary.error} error · {doctorReport.summary.skipped} skipped
-						</span>
-						<span class="text-xs text-slate-500 dark:text-slate-400">
-							Generated {formatDate(doctorReport.generated_at)}
+							{doctorReport.summary.ok}{' '}{t("ok ·")}{' '}{doctorReport.summary.warning}{' '}{t("warning ·")}{' '}{doctorReport.summary.error}{' '}{t("error ·")}{' '}{doctorReport.summary.skipped}{' '}{t("skipped")}{' '}</span>
+						<span class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Generated")}{' '}{formatDate(doctorReport.generated_at)}
 						</span>
 					</div>
 					<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
@@ -5561,46 +5420,40 @@
 											</p>
 										{/if}
 										{#if check.remediation}
-											<p class="mt-1 text-xs text-blue-700 dark:text-blue-300">
-												Fix: {check.remediation}
+											<p class="mt-1 text-xs text-blue-700 dark:text-blue-300">{' '}{t("Fix:")}{' '}{check.remediation}
 											</p>
 										{/if}
 									</div>
 									<span class="{doctorStatusClass(check.status)} w-fit shrink-0">
-										{check.status}
+										{doctorStatusLabel(check.status)}
 									</span>
 								</div>
 							</li>
 						{/each}
 					</ul>
 				{:else if !doctorLoading && !doctorError}
-					<p class="mt-4 text-sm text-slate-500 dark:text-slate-400">
-						Run the checks, or use <code class="font-mono text-xs">dmail doctor --json</code> in
-						the Dmail container.
-					</p>
+					<div class="{emptyStateClass} mt-4">{t("Run the checks, or use")} <code class="font-mono text-xs">{t("dmail doctor --json")}</code> {t("in the Dmail container.")}</div>
 				{/if}
 			</section>
 
 			<div class="mt-5 grid gap-5 lg:grid-cols-2">
-				<section class={cardClass}>
-					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Account security</h2>
+				<section id="account-security" class="{cardClass} scroll-mt-32">
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Account security")}</h2>
 					<dl class="mt-4 space-y-3 text-sm">
 						<div class="flex items-center justify-between gap-4">
-							<dt class="text-slate-600 dark:text-slate-300">Administrator</dt>
+							<dt class="text-slate-600 dark:text-slate-300">{t("Administrator")}</dt>
 							<dd class="text-right font-medium">{admin.email}</dd>
 						</div>
 						<div class="flex items-center justify-between gap-4">
-							<dt class="text-slate-600 dark:text-slate-300">Role</dt>
+							<dt class="text-slate-600 dark:text-slate-300">{t("Role")}</dt>
 							<dd class="font-medium capitalize">{admin.role}</dd>
 						</div>
 						<div class="flex items-center justify-between gap-4">
-							<dt class="text-slate-600 dark:text-slate-300">Two-factor authentication</dt>
+							<dt class="text-slate-600 dark:text-slate-300">{t("Two-factor authentication")}</dt>
 							<dd>
 								<span
-									class="inline-flex items-center rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-600/20 dark:text-emerald-300"
-								>
-									Enabled
-								</span>
+									class={badgeSuccess}
+								>{' '}{t("Enabled")}{' '}</span>
 							</dd>
 						</div>
 					</dl>
@@ -5610,48 +5463,37 @@
 						disabled={actionInProgress !== null}
 						onclick={() => void handleLogout('all')}
 					>
-						{actionInProgress === 'all' ? 'Signing out everywhere…' : 'Sign out of all sessions'}
+						{actionInProgress === 'all' ? t("Signing out everywhere…") : t("Sign out of all sessions")}
 					</button>
 				</section>
 
-				<section class={cardClass}>
-					<h2 class="text-base font-semibold text-slate-950 dark:text-white">Coming next</h2>
-					<ul class="mt-4 space-y-3 text-sm leading-6 text-slate-600 dark:text-slate-300">
-						<li class="flex gap-3">
-							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Antispam controls and DNS record verification helpers
-						</li>
-						<li class="flex gap-3">
-							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Backups to S3-compatible storage and failure notifications
-						</li>
-						<li class="flex gap-3">
-							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Webmail and self-service for mailbox users
-						</li>
-						<li class="flex gap-3">
-							<span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600"></span>
-							Verified automatic updates with the host-side updater
-						</li>
-					</ul>
+				<section id="quick-actions" class="{cardClass} scroll-mt-32">
+					<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Quick actions")}</h2>
+					<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{t("Jump to the most common administrative tasks.")}</p>
+					<div class="mt-4 grid gap-2 sm:grid-cols-2">
+						{#each quickLinks as link (link.id)}
+							<a href={`#${link.id}`} class={quickLinkClass}>
+								<span>{t(link.label)}</span>
+								<span aria-hidden="true" class="text-blue-600 dark:text-blue-300">→</span>
+							</a>
+						{/each}
+					</div>
 				</section>
 			</div>
 
 			{#if isSuperadmin}
-				<section class="{cardClass} mt-5">
+				<section id="admins" class={sectionClass}>
 					<div class="flex flex-wrap items-center justify-between gap-3">
 						<div>
-							<h2 class="text-base font-semibold text-slate-950 dark:text-white">Administrators</h2>
-							<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-								Superadmins can add accounts. New administrators enroll TOTP on first sign-in.
-							</p>
+							<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Administrators")}</h2>
+							<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Superadmins can add accounts. New administrators enroll TOTP on first sign-in.")}{' '}</p>
 						</div>
 						<button
 							type="button"
 							class="{primaryButtonClass} px-4 py-2 text-xs"
 							onclick={toggleAddForm}
 						>
-							{formOpen ? 'Close form' : 'Add administrator'}
+							{formOpen ? t("Close form") : t("Add administrator")}
 						</button>
 					</div>
 
@@ -5679,7 +5521,7 @@
 								</div>
 							{/if}
 							<div>
-								<label for="new-admin-name" class={labelClass}>Name</label>
+								<label for="new-admin-name" class={labelClass}>{t("Name")}</label>
 								<input
 									id="new-admin-name"
 									type="text"
@@ -5692,7 +5534,7 @@
 								/>
 							</div>
 							<div>
-								<label for="new-admin-email" class={labelClass}>Email</label>
+								<label for="new-admin-email" class={labelClass}>{t("Email")}</label>
 								<input
 									id="new-admin-email"
 									type="email"
@@ -5705,7 +5547,7 @@
 								/>
 							</div>
 							<div>
-								<label for="new-admin-password" class={labelClass}>Temporary password</label>
+								<label for="new-admin-password" class={labelClass}>{t("Temporary password")}</label>
 								<input
 									id="new-admin-password"
 									type="password"
@@ -5715,46 +5557,46 @@
 									maxlength="128"
 									bind:value={newPassword}
 									class={inputClass}
-									placeholder="At least 12 characters"
+									placeholder={t("At least 12 characters")}
 									disabled={creating}
 								/>
 							</div>
 							<div>
-								<label for="new-admin-role" class={labelClass}>Role</label>
+								<label for="new-admin-role" class={labelClass}>{t("Role")}</label>
 								<select
 									id="new-admin-role"
 									bind:value={newRole}
 									class={inputClass}
 									disabled={creating}
 								>
-									<option value="admin">Admin</option>
-									<option value="superadmin">Superadmin</option>
+									<option value="admin">{t("Admin")}</option>
+									<option value="superadmin">{t("Superadmin")}</option>
 								</select>
 							</div>
 							<div class="flex flex-wrap gap-3 sm:col-span-2">
 								<button type="submit" class={primaryButtonClass} disabled={creating}>
-									{creating ? 'Creating…' : 'Create administrator'}
+									{creating ? t("Creating…") : t("Create administrator")}
 								</button>
 								<button
 									type="button"
 									class={secondaryButtonClass}
 									disabled={creating}
 									onclick={toggleAddForm}
-								>
-									Cancel
-								</button>
+								>{' '}{t("Cancel")}{' '}</button>
 							</div>
 						</form>
 					{/if}
 
-					<div class="mt-5 overflow-x-auto">
-						<table class="min-w-full text-left text-sm">
-							<thead class="border-b border-slate-200 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:text-slate-400">
+					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+					<div class="mt-5 overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800" tabindex="0" role="region" aria-label={t("Administrator list")}>
+						<table class="min-w-[40rem] text-left text-sm">
+							<caption class="sr-only">{t("Administrators")}</caption>
+							<thead class="border-b border-slate-200 bg-slate-50/70 text-xs uppercase tracking-wide text-slate-500 dark:border-slate-700 dark:bg-slate-950/30 dark:text-slate-400">
 								<tr>
-									<th scope="col" class="px-3 py-2 font-semibold">Administrator</th>
-									<th scope="col" class="px-3 py-2 font-semibold">Role</th>
-									<th scope="col" class="px-3 py-2 font-semibold">2FA</th>
-									<th scope="col" class="px-3 py-2 font-semibold">Last sign-in</th>
+									<th scope="col" class="px-3 py-2 font-semibold">{t("Administrator")}</th>
+									<th scope="col" class="px-3 py-2 font-semibold">{t("Role")}</th>
+									<th scope="col" class="px-3 py-2 font-semibold">{t("2FA")}</th>
+									<th scope="col" class="px-3 py-2 font-semibold">{t("Last sign-in")}</th>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -5764,23 +5606,23 @@
 											<p class="font-medium text-slate-900 dark:text-slate-100">
 												{item.name}
 												{#if item.id === admin.id}
-													<span class="ml-1 text-xs font-normal text-slate-500 dark:text-slate-400">(you)</span>
+													<span class="ml-1 text-xs font-normal text-slate-500 dark:text-slate-400">{t("(you)")}</span>
 												{/if}
 											</p>
 											<p class="text-xs text-slate-500 dark:text-slate-400">{item.email}</p>
 										</td>
 										<td class="px-3 py-3">
-											<span class="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold capitalize text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+											<span class="{badgeNeutral} capitalize">
 												{item.role}
 											</span>
 										</td>
 										<td class="px-3 py-3">
 											<span
 												class={item.totp_enabled
-													? 'rounded-full bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300'
-													: 'rounded-full bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300'}
+													? badgeSuccess
+													: badgeWarning}
 											>
-												{item.totp_enabled ? 'Enabled' : 'Pending'}
+												{item.totp_enabled ? t('Enabled') : t('Pending')}
 											</span>
 										</td>
 										<td class="px-3 py-3 text-slate-600 dark:text-slate-300">
@@ -5794,37 +5636,30 @@
 				</section>
 			{/if}
 
-			<section class="{cardClass} mt-5">
+			<section id="audit" class={sectionClass}>
 				<div class="flex flex-wrap items-center justify-between gap-3">
 					<div>
-						<h2 class="text-base font-semibold text-slate-950 dark:text-white">Security audit log</h2>
-						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
-							Search, filter, and export sign-in, admin, mailbox, backup, update, DNS, and DKIM
-							events. Exports use the active filters (max 10,000 events) and are audited.
-						</p>
+						<h2 class="text-base font-semibold text-slate-950 dark:text-white">{t("Security audit log")}</h2>
+						<p class="mt-1 text-sm text-slate-600 dark:text-slate-300">{' '}{t("Search, filter, and export sign-in, admin, mailbox, backup, update, DNS, and DKIM events. Exports use the active filters (max 10,000 events) and are audited.")}{' '}</p>
 					</div>
 					<div class="flex flex-wrap items-center gap-2">
 						<a
 							href={auditExportUrl('csv')}
 							download
 							class="{secondaryButtonClass} px-3 py-2 text-xs"
-						>
-							Export CSV
-						</a>
+						>{' '}{t("Export CSV")}{' '}</a>
 						<a
 							href={auditExportUrl('json')}
 							download
 							class="{secondaryButtonClass} px-3 py-2 text-xs"
-						>
-							Export JSON
-						</a>
+						>{' '}{t("Export JSON")}{' '}</a>
 						<button
 							type="button"
 							class="{secondaryButtonClass} px-3 py-2 text-xs"
 							disabled={auditLoading || dashboardLoading}
 							onclick={() => void loadAuditLogs()}
 						>
-							{auditLoading ? 'Refreshing…' : 'Refresh'}
+							{auditLoading ? t("Refreshing…") : t('Refresh')}
 						</button>
 					</div>
 				</div>
@@ -5833,20 +5668,20 @@
 					onsubmit={(event) => void applyAuditFilters(event)}
 				>
 					<div>
-						<label for="audit-search" class={labelClass}>Search</label>
+						<label for="audit-search" class={labelClass}>{t("Search")}</label>
 						<input
 							id="audit-search"
 							name="audit-search"
 							type="search"
 							autocomplete="off"
-							placeholder="Action, actor, target, or metadata"
+							placeholder={t("Action, actor, target, or metadata")}
 							bind:value={auditSearch}
 							disabled={auditLoading}
 							class={inputClass}
 						/>
 					</div>
 					<div>
-						<label for="audit-result" class={labelClass}>Result</label>
+						<label for="audit-result" class={labelClass}>{t("Result")}</label>
 						<select
 							id="audit-result"
 							value={auditResult}
@@ -5854,14 +5689,14 @@
 							disabled={auditLoading}
 							class={inputClass}
 						>
-							<option value="">All results</option>
-							<option value="success">Success</option>
-							<option value="failed">Failed</option>
-							<option value="failure">Failure only</option>
+							<option value="">{t("All results")}</option>
+							<option value="success">{t("Success")}</option>
+							<option value="failed">{t("Failed")}</option>
+							<option value="failure">{t("Failure only")}</option>
 						</select>
 					</div>
 					<div>
-						<label for="audit-actor" class={labelClass}>Actor</label>
+						<label for="audit-actor" class={labelClass}>{t("Actor")}</label>
 						<select
 							id="audit-actor"
 							value={auditActor}
@@ -5869,12 +5704,12 @@
 							disabled={auditLoading}
 							class={inputClass}
 						>
-							<option value="">All actors</option>
-							<option value="admin">Administrator</option>
-							<option value="mailbox">Mailbox user</option>
-							<option value="system">Dmail</option>
-							<option value="break_glass">Break-glass CLI</option>
-							<option value="anonymous">Unauthenticated</option>
+							<option value="">{t("All actors")}</option>
+							<option value="admin">{t("Administrator")}</option>
+							<option value="mailbox">{t("Mailbox user")}</option>
+							<option value="system">{t("Dmail")}</option>
+							<option value="break_glass">{t("Break-glass CLI")}</option>
+							<option value="anonymous">{t("Unauthenticated")}</option>
 						</select>
 					</div>
 					<div class="flex gap-2">
@@ -5882,17 +5717,13 @@
 							type="submit"
 							class="{primaryButtonClass} px-3 py-2 text-xs"
 							disabled={auditLoading}
-						>
-							Apply filters
-						</button>
+						>{' '}{t("Apply filters")}{' '}</button>
 						<button
 							type="button"
 							class="{secondaryButtonClass} px-3 py-2 text-xs"
 							disabled={auditLoading}
 							onclick={() => void clearAuditFilters()}
-						>
-							Clear
-						</button>
+						>{' '}{t("Clear")}{' '}</button>
 					</div>
 				</form>
 				{#if isSuperadmin}
@@ -5901,7 +5732,7 @@
 						onsubmit={(event) => void saveAuditRetention(event)}
 					>
 						<div>
-							<label for="audit-retention" class={labelClass}>Audit retention (days)</label>
+							<label for="audit-retention" class={labelClass}>{t("Audit retention (days)")}</label>
 							<input
 								id="audit-retention"
 								type="number"
@@ -5918,12 +5749,10 @@
 							class="{primaryButtonClass} px-3 py-2 text-xs"
 							disabled={auditSettingsSaving}
 						>
-							{auditSettingsSaving ? 'Saving…' : 'Save retention'}
+							{auditSettingsSaving ? t("Saving…") : t("Save retention")}
 						</button>
 						{#if auditSettings}
-							<p class="pb-2 text-xs text-slate-500 dark:text-slate-400">
-								Current: {auditSettings.retention_days} days · updated
-								{formatDate(auditSettings.updated_at)}
+							<p class="pb-2 text-xs text-slate-500 dark:text-slate-400">{' '}{t("Current:")}{' '}{auditSettings.retention_days}{' '}{t("days · updated")}{' '}{formatDate(auditSettings.updated_at)}
 							</p>
 						{/if}
 					</form>
@@ -5953,11 +5782,7 @@
 					</div>
 				{/if}
 				<div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-					<p class="text-xs text-slate-500 dark:text-slate-400">
-						Showing {auditRangeStart}–{auditRangeEnd} of {auditTotal} audit events
-						{#if auditSearch.trim() || auditResult || auditActor}
-							· filtered
-						{/if}
+					<p class="text-xs text-slate-500 dark:text-slate-400">{' '}{t("Showing")}{' '}{auditRangeStart}–{auditRangeEnd}{' '}{t("of")}{' '}{auditTotal}{' '}{t("audit events")}{' '}{#if auditSearch.trim() || auditResult || auditActor}{' '}{t("· filtered")}{' '}{/if}
 					</p>
 					<div class="flex items-center gap-2">
 						<button
@@ -5965,23 +5790,17 @@
 							class="{secondaryButtonClass} px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
 							disabled={!auditHasPrevious || auditLoading}
 							onclick={() => void changeAuditPage(auditOffset - AUDIT_PAGE_SIZE)}
-						>
-							Previous
-						</button>
+						>{' '}{t("Previous")}{' '}</button>
 						<button
 							type="button"
 							class="{secondaryButtonClass} px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-50"
 							disabled={!auditHasNext || auditLoading}
 							onclick={() => void changeAuditPage(auditOffset + AUDIT_PAGE_SIZE)}
-						>
-							Next
-						</button>
+						>{' '}{t("Next")}{' '}</button>
 					</div>
 				</div>
 				{#if auditLogs.length === 0 && !auditLoading}
-					<p class="mt-4 text-sm text-slate-600 dark:text-slate-300">
-						No audit events match these filters.
-					</p>
+					<div class="{emptyStateClass} mt-4" role="status">{t("No audit events match these filters.")}</div>
 				{:else}
 					<ul class="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
 						{#each auditLogs as entry (entry.id)}
