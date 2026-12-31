@@ -123,11 +123,11 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --no-tags origin "${BASE_REF}"
-          if git diff --name-only "origin/${BASE_REF}...HEAD" | grep -qx 'CHANGELOG.md'; then
+          if grep -qx 'CHANGELOG.md' < <(git diff --name-only "origin/${BASE_REF}...HEAD"); then
             echo "CHANGELOG.md was updated."
             exit 0
           fi
-          if gh pr view "${PR_NUMBER}" --json labels --jq '.labels[].name' | grep -qx 'skip-changelog'; then
+          if grep -qx 'skip-changelog' < <(gh pr view "${PR_NUMBER}" --json labels --jq '.labels[].name'); then
             echo "skip-changelog label is present."
             exit 0
           fi

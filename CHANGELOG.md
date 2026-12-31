@@ -18,6 +18,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.32] - 2026-12-31
+
+### Added
+
+- Finish the **CloudPanel U1 findings follow-up** in docs and regression coverage:
+  - Add [`docs/cloudpanel-tutorial.md`](docs/cloudpanel-tutorial.md): a step-by-step CloudPanel installation tutorial using only angle-bracket placeholders (`<mail-host>`, `<domain>`, `<IPv4>`, `<IPv6>`, `<admin-email>`, `<site-user>`, `<strong-password>`, loopback ports). Covers PTR-aligned hostname selection, preserving/stopping Postfix queue, preflight, prebuilt-image setup with automatic port selection, vhost SSE/upload directives, certificate deployment/renewal, DNS records/DNS-only Cloudflare, negative-cache flush + Dmail restart, UFW + `DOCKER-USER` optional-port rules, first-run setup, verification, safe `clpctl site:delete`-before-cert uninstall order, and all U1 troubleshooting items.
+  - Synchronize `docs/INSTALL.md`: fix the stale current-pre-release banner, link the placeholder tutorial, add `postqueue -p` queue preservation and local-`sendmail` relay warning, explicit UFW and `DOCKER-USER` (`995,4190`) example, CloudPanel site deletion order, and tutorial link in troubleshooting/uninstall.
+  - Link the tutorial from `README.md` and `deploy/cloudpanel/README.md`; note that current `setup.sh`, vhost template, and docs include all U1 follow-up fixes.
+  - Add `scripts/u1_findings_test.py` with 4 regression tests covering placeholder-only tutorial content, no private/non-loopback addresses, U1 finding coverage, INSTALL/runbook synchronization, and workspace version banner consistency across `Cargo.toml`, README, INSTALL, threat model, and updates docs. Python suite is now 88 tests; Rust suite remains 166 tests. CPU/source-build limits remain unchanged.
+- Live validation: built the `0.4.0-alpha.32` image and ran a fresh local stack under the hardened Compose settings (`read_only`, `/tmp` tmpfs, `cap_drop: ALL`, `no-new-privileges`); setup succeeded, `/healthz` reported the version, benchmark seeding worked, and 120 read-only requests completed with 0 errors. The benchmark report (`docs/benchmarks/0.4.0-alpha.32-local-rootless.{md,json}`) measured idle **116.20 MiB** (Stalwart 110.60 + Dmail 5.60), load **120.63 MiB** (Stalwart 112.22 + Dmail 8.41), peak **121.24 MiB**; all soft budgets/load checks passed and the report became the new baseline after review of documented Stalwart/Dmail active-cache variance.
+- Verification also passed `python3 scripts/secret_scan.py` and `--history`, `npm audit --audit-level=high`, actionlint, ShellCheck, and the 88 Python tests. CPU/source-build limits remain unchanged.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.32`.
+
 ## [0.4.0-alpha.31] - 2026-12-31
 
 ### Added

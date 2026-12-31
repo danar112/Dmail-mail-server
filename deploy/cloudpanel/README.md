@@ -4,7 +4,15 @@ These steps were validated on a real Ubuntu 26.04.1 LTS + CloudPanel 6.0.8
 server with Docker Engine 29.1.3 and Docker Compose 2.40.3 (Dmail
 `0.4.0-alpha.22` + Stalwart `1.3.2`). Use generic placeholders: `<mail-host>`
 must match the PTR record, `<domain>` is the email domain, and `<site-user>` is
-the CloudPanel site user.
+the CloudPanel site user. For a copy-paste step-by-step tutorial using only
+angle-bracket placeholders, see
+[`docs/cloudpanel-tutorial.md`](../../docs/cloudpanel-tutorial.md).
+
+The current `scripts/setup.sh`, vhost template, and documentation include the
+follow-up fixes identified during U1: automatic loopback port selection,
+Stalwart hostname sync/restart, loopback-only optional ports, required SSE/upload
+vhost settings, DNS cache flush guidance, firewall/DOCKER-USER guidance, and the
+safe CloudPanel site-then-certificate uninstall order.
 
 ## 1. Preflight and hostname choices
 

@@ -1,7 +1,7 @@
 # Threat Model
 
 This threat model covers the Dmail Mail Server repository, container stack, and
-host-side updater as of `0.4.0-alpha.31`. It is intentionally practical: each
+host-side updater as of `0.4.0-alpha.32`. It is intentionally practical: each
 item lists the relevant assets, trust boundary, mitigations already implemented,
 and residual risk. It is reviewed when a new privileged feature, integration,
 or release channel is added.
