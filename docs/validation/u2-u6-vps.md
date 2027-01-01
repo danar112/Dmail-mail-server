@@ -30,9 +30,18 @@
 - **Duplicate/conflicting reverse-proxy security headers:** `deploy/nginx/dmail.conf` and `deploy/Caddyfile` added their own security headers after Dmail began emitting global headers, producing duplicate `Strict-Transport-Security`/`X-Content-Type-Options`/`X-Frame-Options` and an overriding `Referrer-Policy: strict-origin-when-cross-origin` instead of Dmail's `no-referrer`. U4 initially failed on `/healthz` for this reason. Both example configs now rely on Dmail's headers, `deploy/README.md` documents the requirement, and `scripts/u4_validation_test.py` has a regression test. The live Nginx test site was updated and U4 then passed 23/23.
 - **Stale `--if-changed` certificate state after Stalwart data reset:** after recreating the Stalwart data volume while keeping the same certificate file, the fingerprint-only `--if-changed` state skipped deployment and IMAPS temporarily served the default self-signed `localhost` certificate. `deploy-stalwart-cert.sh` now verifies the matching certificate is still deployed and default in Stalwart before skipping and redeploys automatically after a reset/restore; the fix has deterministic tests and was re-checked on the live VPS with the Let's Encrypt certificate covering `<mail-host>`.
 
+
+## Follow-up public checks (after ports 143/465/587/993 were opened)
+
+- External TCP scan from outside the VPS: **80/143/443/465/587/993 open**; **25/995/4190/8080/8081/8443 closed**. Optional POP3S/ManageSieve remain loopback-only by design, and admin/Stalwart HTTP ports are not exposed.
+- Public TLS on **IMAPS 993**, **SMTPS 465**, and **STARTTLS on 143/587** validated against the Let's Encrypt certificate for `<mail-host>` with SANs covering mail/autoconfig/autodiscover; TLS 1.3 negotiated successfully.
+- Public `autoconfig.<test-domain>` XML and `autodiscover.<test-domain>` XML responses returned expected client settings over HTTPS.
+- Published the Stalwart-generated DKIM TXT records for the active test domains plus MX/SPF/DMARC for the soak test domain. `dmail doctor --json` then reported **21 ok, 2 warnings, 0 errors, 2 skipped**; the only warnings are IPv4 PTR mismatch and inbound port 25 unreachable. IPv6/PTR remains skipped/unconfigured.
+- Inbound port **25** remains closed in the AWS Security Group; outbound TCP 25 remains blocked by the provider. These two items (plus PTR/IPv6 and the 24–72 hour soak/pilot/MX cutover) are the remaining real-server blockers.
+
 ## Blockers / remaining real-server work
 
-1. **AWS Security Group only exposes 22/80/443.** Inbound TCP 25/143/465/587/993 are closed externally; open them for the test VPS before external MX delivery, public port scanning, or client connectivity validation.
+1. **AWS Security Group still closes inbound TCP 25.** Ports 80/143/443/465/587/993 are publicly reachable with valid TLS after follow-up SG changes; open TCP 25 before external MX delivery/inbound mail validation.
 2. **AWS outbound TCP 25 is blocked.** Gmail/Outlook direct delivery cannot be tested from this instance until provider port-25 egress is allowed or an SMTP relay is configured.
 3. **Public PTR/rDNS is the AWS default** (`ec2-...compute.amazonaws.com`), not `<mail-host>`, and the instance has no public IPv6 address/AAAA/PTR. Configure an Elastic IP/PTR (IPv4) and IPv6 if required, or accept/document these as provider limitations for the pilot.
 4. **24–72 hour soak, real limited-team pilot, and MX cutover are pending.** The VPS soak harness supports `--duration 24h`/`72h`; the current run is a 5-minute validation.

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Add [`docs/quality-gate.md`](docs/quality-gate.md), the R1 §17.2 release checklist with current evidence/status for tests/CI, memory, restore, secrets, security sign-off, clean-machine documentation testing, and real-server U1–U6 blockers; link it from `CONTRIBUTING.md`.
+- Record follow-up real-VPS checks in `docs/validation/u2-u6-vps.md`: ports 143/465/587/993 are publicly reachable with valid Let's Encrypt TLS, autoconfig/autodiscover XML works over HTTPS, DKIM/MX/SPF/DMARC records were published for the active test domains, and `dmail doctor` reports 21 ok / 2 warnings (PTR and port 25) / 0 errors. Update README/INSTALL notes accordingly.
+
+### Changed
+
+
 - Add **CI and release supply-chain hardening**:
   - Release checkpoints now require 7 commits since the previous release tag unless the release notes include `[hotfix]`; the release workflow waits for green required checks on the tagged commit, smoke-tests each platform image, and scans it with Trivy before publishing signed manifests.
   - CI/Security add `cargo-deny`, `npm audit`, full-history `scripts/secret_scan.py --history`, actionlint, pinned Rust 1.100.1 / Node 26 / Python 3.13 toolchains, SHA-pinned GitHub Actions, a tracked pre-push hook, and Dmail-only Compose hardening (`no-new-privileges`, `cap_drop: ALL`, read-only rootfs with `/tmp` tmpfs).

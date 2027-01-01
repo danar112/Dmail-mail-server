@@ -110,7 +110,7 @@ Pull requests are not merged until CI passes and a maintainer has reviewed them.
 
 [CHANGELOG.md](CHANGELOG.md) follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Add your entry under `Unreleased` in one of the standard categories (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`). Describe the impact on operators and users, not internal implementation details.
 
-More detail on versioning and releases is maintained in the project PRD and release checklist.
+More detail on versioning and releases is maintained in the project PRD and [quality gate checklist](docs/quality-gate.md).
 
 ## Security expectations
 
