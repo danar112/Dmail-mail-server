@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Validate Dmail on a **fresh real Ubuntu 26.04 VPS** (AWS EC2, 2 vCPU, 3.9 GiB RAM, 48 GB disk; Docker 29.1.3, Compose 2.40.3, Nginx 1.28.3, Certbot 4.0.0, Let's Encrypt HTTPS, Cloudflare DNS-only test subdomain) with image `0.4.0-alpha.35`:
   - **U2 26/26**, **U3 local-flow 16/16**, **U4 23/23**, **U5 20/20**, and a **5-minute U6 real-VPS soak 15/15** (3 pilot mailboxes, 4 webmail workers, 1,185 requests / 0 errors, 10/10 pilot mail probes, stable containers, 135.80 MiB mean / 146.00 MiB peak total memory within soft budgets, -11.39% growth, host disk free 92.71%).
   - Record findings, metrics, and blockers in `docs/validation/u2-u6-vps.md` plus `docs/validation/u6-vps-soak.{md,json}`. Blockers documented: AWS Security Group only exposes 22/80/443 (mail ports closed), AWS outbound TCP 25 blocked, default AWS PTR/no public IPv6, and 24–72 hour soak/pilot/MX cutover pending.
-  - Add `deploy/README.md` guidance and a regression test in `scripts/u4_validation_test.py` and updated repository trust assertions (Python suite now 107 tests) ensuring reverse-proxy examples do not duplicate Dmail's security headers.
+  - Add `deploy/README.md` guidance and a regression test in `scripts/u4_validation_test.py` and updated repository trust assertions (Python suite now 108 tests) ensuring reverse-proxy examples do not duplicate Dmail's security headers.
+  - Make `scripts/u6_validation.py` suitable for 24–72 hour runs: it raises the disposable test stack's admin/mailbox absolute session-hour policy only as needed (capped at 168 h) so static validation sessions do not expire after the default 12 hours, while leaving idle timeouts and other security settings unchanged. Added a unit test; Python suite is now 108 tests.
 
 ### Fixed
 

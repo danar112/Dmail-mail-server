@@ -374,6 +374,55 @@ def wait_for_stalwart_admin_api(admin: ApiClient, timeout: float = 60.0) -> None
     raise ValidationError(f"Stalwart-dependent admin API was not ready (HTTP {last_status})")
 
 
+def soak_session_hours(duration_seconds: float) -> int:
+    """Session lifetime needed by static validation sessions, capped at 168h."""
+    return min(168, max(1, int(math.ceil(duration_seconds / 3600.0)) + 1))
+
+
+def extend_soak_session_policy(admin: ApiClient, duration_seconds: float) -> None:
+    """Raise only admin/mailbox session hours on the disposable test stack.
+
+    Workers keep sessions active, but the default 12-hour absolute session
+    lifetime would expire during a 24-72 hour soak. Idle timeouts and all other
+    security settings stay unchanged; nothing is relaxed on production stacks.
+    """
+    _, response = admin.request("GET", "/api/v1/admin/security", expected={200})
+    if not isinstance(response, dict):
+        raise ValidationError("security policy response is not a JSON object")
+    fields = (
+        "admin_session_hours",
+        "admin_idle_minutes",
+        "admin_max_failed_attempts",
+        "admin_lockout_minutes",
+        "mailbox_session_hours",
+        "mailbox_idle_minutes",
+        "mailbox_max_failed_attempts",
+        "mailbox_lockout_minutes",
+        "min_admin_password_length",
+        "min_mailbox_password_length",
+    )
+    payload = {field: response.get(field) for field in fields}
+    if not all(isinstance(value, int) for value in payload.values()):
+        raise ValidationError("security policy response is missing numeric policy fields")
+    target = soak_session_hours(duration_seconds)
+    admin_hours = max(int(payload["admin_session_hours"]), target)
+    mailbox_hours = max(int(payload["mailbox_session_hours"]), target)
+    if (
+        admin_hours == payload["admin_session_hours"]
+        and mailbox_hours == payload["mailbox_session_hours"]
+    ):
+        return
+    payload["admin_session_hours"] = admin_hours
+    payload["mailbox_session_hours"] = mailbox_hours
+    admin.request(
+        "PUT",
+        "/api/v1/admin/security",
+        payload,
+        csrf_cookie="dmail_csrf",
+        expected={200},
+    )
+
+
 def evaluate_soak_report(
     report: dict,
     *,
@@ -796,17 +845,25 @@ def run_validation(
         raise ValidationError("--think-ms must not be negative")
 
     checks: list[Check] = []
+    session_hours = soak_session_hours(duration)
     notes = [
         "Local validation only: a real 24-72 hour VPS soak, real limited-team pilot, and MX cutover remain real-server U6 steps requiring access/permission.",
         "Resource figures are Docker working-set/CPU/PID/volume measurements on the local host; Stalwart active file cache can affect working-set memory. No hard RAM ceiling is enforced; soft load budgets from docs/benchmarks/budgets.json and growth thresholds are reported.",
         "No external network traffic, public DNS/PTR verification, TLS certificate trust validation, or destructive disk-full testing is performed by this script.",
     ]
+    if session_hours > 12:
+        notes.append(
+            f"Disposable-stack admin/mailbox session-hour policy was raised to cover at least "
+            f"{session_hours}h for the long soak (capped at 168h); idle timeouts and other "
+            "security settings remain unchanged."
+        )
 
     admin, _admin_email, _admin_password, _recovery_codes = setup_fresh_admin(
         base_url=base_url, env=env, domain=domain
     )
     checks.append(Check("admin_setup", True, "fresh setup, TOTP, and recovery codes created"))
     wait_for_stalwart_admin_api(admin)
+    extend_soak_session_policy(admin, duration)
     checks.append(Check("stalwart_ready", True, "Stalwart management API reachable through Dmail"))
 
     _, created_domain = admin.request(

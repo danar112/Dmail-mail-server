@@ -180,6 +180,13 @@ class U6ValidationHelperTests(unittest.TestCase):
             with self.assertRaises(u6.ValidationError):
                 u6.parse_duration(value)
 
+    def test_soak_session_hours_covers_long_runs_and_caps_at_168(self) -> None:
+        self.assertEqual(u6.soak_session_hours(120), 2)
+        self.assertEqual(u6.soak_session_hours(12 * 3600), 13)
+        self.assertEqual(u6.soak_session_hours(24 * 3600), 25)
+        self.assertEqual(u6.soak_session_hours(72 * 3600), 73)
+        self.assertEqual(u6.soak_session_hours(200 * 3600), 168)
+
     def test_parse_percent_and_docker_stats_row(self) -> None:
         self.assertEqual(u6.parse_percent("12.5%"), 12.5)
         self.assertEqual(u6.parse_percent("0.00%"), 0.0)
