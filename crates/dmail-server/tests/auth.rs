@@ -9722,6 +9722,34 @@ async fn wait_for_webhook_event(fake: &FakeWebhook, event: &str) -> Value {
     panic!("webhook event {event} was not delivered");
 }
 
+async fn wait_for_notification_delivery(
+    app: &mut TestApp,
+    event: &str,
+    channel: &str,
+    expected_status: &str,
+) -> Value {
+    for _ in 0..80 {
+        let dashboard = app
+            .send(Method::GET, "/api/v1/admin/notifications", None, &[])
+            .await;
+        if let Some(delivery) = dashboard.json["deliveries"]
+            .as_array()
+            .and_then(|items| {
+                items.iter().find(|delivery| {
+                    delivery["event_type"] == event
+                        && delivery["channel"] == channel
+                        && delivery["status"] == expected_status
+                })
+            })
+            .cloned()
+        {
+            return delivery;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("notification delivery {event}/{channel}/{expected_status} was not recorded");
+}
+
 #[tokio::test]
 async fn notification_settings_validate_secret_and_superadmin_access() {
     let (stalwart_url, _fake) = spawn_fake_stalwart_with_state().await;
@@ -10257,14 +10285,9 @@ async fn backup_failure_triggers_webhook_notification_without_leaking_secrets() 
             .contains("simulated backup outage")
     );
     assert!(!payload.to_string().contains("backup-webhook-secret"));
-    let dashboard = app
-        .send(Method::GET, "/api/v1/admin/notifications", None, &[])
-        .await;
-    assert!(dashboard.json["deliveries"].as_array().unwrap().iter().any(
-        |delivery| delivery["event_type"] == "backup.failed"
-            && delivery["channel"] == "webhook"
-            && delivery["status"] == "success"
-    ));
+    let delivery =
+        wait_for_notification_delivery(&mut app, "backup.failed", "webhook", "success").await;
+    assert_eq!(delivery["event_type"], "backup.failed");
     let _ = std::fs::remove_dir_all(&backup_root);
 }
 

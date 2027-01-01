@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Remove duplicate/conflicting security headers from `deploy/nginx/dmail.conf` and `deploy/Caddyfile` after U4 real-server testing found inherited proxy headers overriding Dmail's `Referrer-Policy: no-referrer` and duplicating HSTS/nosniff/frame-options. Dmail now remains the single source of its global headers.
 - Fix `deploy-stalwart-cert.sh --if-changed` after real-server reset testing found a matching local fingerprint could skip deployment when Stalwart's data store had been recreated without the certificate. The hook now verifies the matching certificate is still deployed (and default) in Stalwart before skipping, re-deploys automatically after a reset/restore, and keeps the same secret-free `0600` fingerprint state; added reset/regression tests.
+- Stabilize the backup-failure webhook integration test by waiting for the success delivery row to be recorded instead of racing the webhook response, preventing intermittent CI-only failures.
 
 ### Changed
 
