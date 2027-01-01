@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Add [`docs/quality-gate.md`](docs/quality-gate.md), the R1 §17.2 release checklist with current evidence/status for tests/CI, memory, restore, secrets, security sign-off, clean-machine documentation testing, and real-server U1–U6 blockers; link it from `CONTRIBUTING.md`.
 - Record follow-up real-VPS checks in `docs/validation/u2-u6-vps.md`: ports 143/465/587/993 are publicly reachable with valid Let's Encrypt TLS, autoconfig/autodiscover XML works over HTTPS, DKIM/MX/SPF/DMARC records were published for the active test domains, and `dmail doctor` reports 21 ok / 2 warnings (PTR and port 25) / 0 errors. Update README/INSTALL notes accordingly.
+- Record **7/7 public mail-client checks** on the test VPS: SMTPS 465, submission 587 STARTTLS, IMAPS 993, and IMAP 143 STARTTLS with valid Let's Encrypt TLS, authenticated send/fetch, DKIM-Signature present, anonymous relay rejected (503), and temporary accounts cleaned up.
 
 ### Changed
 

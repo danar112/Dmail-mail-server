@@ -39,6 +39,19 @@
 - Published the Stalwart-generated DKIM TXT records for the active test domains plus MX/SPF/DMARC for the soak test domain. `dmail doctor --json` then reported **21 ok, 2 warnings, 0 errors, 2 skipped**; the only warnings are IPv4 PTR mismatch and inbound port 25 unreachable. IPv6/PTR remains skipped/unconfigured.
 - Inbound port **25** remains closed in the AWS Security Group; outbound TCP 25 remains blocked by the provider. These two items (plus PTR/IPv6 and the 24–72 hour soak/pilot/MX cutover) are the remaining real-server blockers.
 
+## Follow-up public mail-client checks
+
+Using two temporary accounts in the active test domain (created through Stalwart's management API and removed afterward), the real VPS passed **7/7** public client checks over the internet:
+
+- **SMTPS 465:** verified Let's Encrypt TLS with system CA validation, authenticated, and sent a local message.
+- **Submission 587:** verified STARTTLS/TLS, authenticated, and sent a local message.
+- **IMAPS 993:** authenticated and fetched the SMTPS-delivered message; `DKIM-Signature` was present.
+- **IMAP 143:** verified STARTTLS/TLS, authenticated, and fetched the submission-delivered message; `DKIM-Signature` was present.
+- **Anonymous relay:** unauthenticated external relay attempt on port 587 was rejected (`MAIL`/`RCPT` returned 503 auth required).
+- Temporary test accounts were removed after the run; no passwords or message content were stored in reports.
+
+This validates real public client connectivity and TLS/auth behavior. It does not replace external-provider delivery/inbound MX tests, which still require inbound port 25 and outbound port 25/relay.
+
 ## Blockers / remaining real-server work
 
 1. **AWS Security Group still closes inbound TCP 25.** Ports 80/143/443/465/587/993 are publicly reachable with valid TLS after follow-up SG changes; open TCP 25 before external MX delivery/inbound mail validation.
