@@ -140,8 +140,8 @@ The script validates the PEM pair, key match, hostname coverage, and expiry
 with OpenSSL, updates/creates the Stalwart certificate, sets the default
 certificate, and runs `ReloadTlsCertificates`. It never prints the key or API
 token. Configure renewal with `deploy/certbot-deploy-hook.sh` or the provided
-`deploy/dmail-cert-deploy.service` and `.timer` (use `--if-changed` so
-unchanged renewals skip API calls).
+`deploy/dmail-cert-deploy.service` and `.timer` (use `--if-changed`: it verifies
+Stalwart still has the matching certificate, then skips updates/reloads).
 
 Verify the mail listeners and banner:
 

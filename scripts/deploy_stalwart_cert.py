@@ -336,6 +336,63 @@ def get_certificate_metadata(
     raise DeployError(f"Stalwart did not return certificate {certificate_id} after deploy.")
 
 
+def certificate_already_deployed(
+    client: StalwartClient,
+    *,
+    hostname: str,
+    cert_pem: str,
+    set_default: bool,
+) -> str | None:
+    """Return the secret-free certificate id when the same cert is active.
+
+    ``--if-changed`` must not trust the local fingerprint alone: if Stalwart's
+    data store was reset or restored without the certificate, the state file is
+    stale and the certificate must be deployed again.
+    """
+    query = client.call("x:Certificate/query", {})
+    ids = [str(value) for value in query.get("ids", [])]
+    if not ids:
+        return None
+    fetched = client.call(
+        "x:Certificate/get",
+        {
+            "ids": ids,
+            "properties": ["id", "certificate", "subjectAlternativeNames"],
+        },
+    )
+    expected = state_fingerprint(cert_pem)
+    default_id: str | None = None
+    if set_default:
+        settings_result = client.call("x:SystemSettings/get", {"ids": ["singleton"]})
+        for item in settings_result.get("list", []):
+            if isinstance(item, dict) and item.get("id") == "singleton":
+                raw_default = item.get("defaultCertificateId")
+                if isinstance(raw_default, str) and raw_default:
+                    default_id = raw_default
+    for item in fetched.get("list", []):
+        if not isinstance(item, dict):
+            continue
+        raw_certificate = item.get("certificate")
+        value = (
+            raw_certificate.get("value")
+            if isinstance(raw_certificate, dict)
+            else None
+        )
+        if not isinstance(value, str) or state_fingerprint(value) != expected:
+            continue
+        if not any(
+            host_matches(hostname, name) for name in certificate_names(item)
+        ):
+            continue
+        certificate_id = str(item.get("id", ""))
+        if not certificate_id:
+            continue
+        if set_default and default_id != certificate_id:
+            continue
+        return certificate_id
+    return None
+
+
 def deploy_certificate(
     client: StalwartClient,
     *,
@@ -523,18 +580,13 @@ def main(argv: list[str] | None = None) -> int:
         validated = validate_certificate(args.cert, args.key, hostname)
         fingerprint = state_fingerprint(validated["cert_pem"])
         state_path = args.state_file
-        if args.if_changed:
-            if state_path is None:
-                state_path = ROOT / "run" / f"cert-deploy-{hostname}.sha256"
-            if read_state(state_path) == fingerprint:
-                payload = {"hostname": hostname, "unchanged": True, "skipped": True}
-                if args.json:
-                    print(json.dumps(payload, indent=2, sort_keys=True))
-                else:
-                    print(
-                        f"Certificate for {hostname} is unchanged; skipping Stalwart deploy."
-                    )
-                return 0
+        if args.if_changed and state_path is None:
+            state_path = ROOT / "run" / f"cert-deploy-{hostname}.sha256"
+        state_matches = bool(
+            args.if_changed
+            and state_path is not None
+            and read_state(state_path) == fingerprint
+        )
 
         if args.stalwart_url:
             url = args.stalwart_url
@@ -546,6 +598,39 @@ def main(argv: list[str] | None = None) -> int:
         credentials_path = args.admin_credentials or (ROOT / "secrets" / "stalwart-admin.json")
 
         last_auth_error: AuthError | None = None
+        if state_matches and state_path is not None:
+            for headers in auth_headers(env_values, credentials_path):
+                client = StalwartClient(url, headers)
+                try:
+                    existing_id = certificate_already_deployed(
+                        client,
+                        hostname=hostname,
+                        cert_pem=validated["cert_pem"],
+                        set_default=not args.no_set_default,
+                    )
+                except AuthError as exc:
+                    last_auth_error = exc
+                    continue
+                except DeployError:
+                    existing_id = None
+                if existing_id:
+                    payload = {
+                        "hostname": hostname,
+                        "unchanged": True,
+                        "skipped": True,
+                        "verified": True,
+                        "certificate_id": existing_id,
+                    }
+                    if args.json:
+                        print(json.dumps(payload, indent=2, sort_keys=True))
+                    else:
+                        print(
+                            f"Certificate for {hostname} is unchanged and still deployed; "
+                            "skipping Stalwart deploy."
+                        )
+                    return 0
+                break
+
         result: dict[str, Any] | None = None
         for headers in auth_headers(env_values, credentials_path):
             client = StalwartClient(url, headers)

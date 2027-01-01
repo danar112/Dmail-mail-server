@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "dmail-server"
-version = "0.4.0-alpha.35"
+version = "0.4.0-alpha.36"
 dependencies = [
  "ammonia",
  "argon2",

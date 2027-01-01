@@ -6,6 +6,11 @@ traffic to Dmail on loopback (`127.0.0.1:8080` by default), preserve the
 `Host` header, raise the request body limit for webmail attachments, and turn
 off response buffering for the SSE stream (`/api/v1/mail/events`).
 
+Dmail emits its global security headers (`X-Content-Type-Options`,
+`X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, HSTS, and
+`frame-ancestors` CSP) itself. Keep the proxy examples from adding or overriding
+those headers so clients receive a single, consistent set.
+
 ## Nginx
 
 1. Replace `mail.example.com` and the certificate paths in
@@ -68,8 +73,10 @@ sudo ./scripts/deploy-stalwart-cert.sh \
 Use `--json` for machine-readable output (certificate id, issuer, expiry, SANs,
 action `created`/`updated`, reload state). Add `--if-changed --state-file
 /var/lib/dmail-cert-deploy/mail.example.com.sha256 --json` for periodic timers;
-only a public SHA-256 certificate fingerprint is stored (mode `0600`), and an
-unchanged certificate skips API calls. Credentials come from `DMAIL_STALWART_TOKEN`
+only a public SHA-256 certificate fingerprint is stored (mode `0600`). On a
+matching fingerprint the script verifies the same certificate is still deployed
+(and default) in Stalwart, then skips writes/reload; after a Stalwart data reset
+or restore it deploys again automatically. Credentials come from `DMAIL_STALWART_TOKEN`
 in the env file, falling back to `secrets/stalwart-admin.json` if needed. The
 script requires `DMAIL_MAIL_HOSTNAME` (or `--hostname`) and `STALWART_HTTP_PORT`
 (default `8081`); `--stalwart-url` overrides the loopback URL.
@@ -104,7 +111,8 @@ journalctl -u dmail-cert-deploy.service -n 20 --no-pager
 ```
 
 The unit uses `--if-changed` and a state file under `/var/lib/dmail-cert-deploy`,
-so unchanged certificates do not trigger repeated API updates or reloads. Ensure
+so unchanged certificates skip repeated API updates/reloads after verifying
+Stalwart still has the matching deployed/default certificate. Ensure
 the certificate is issued for the same hostname configured in
 `DMAIL_MAIL_HOSTNAME`; a hostname mismatch fails fast before any API call.
 

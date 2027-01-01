@@ -186,7 +186,7 @@ class RepositoryTrustTests(unittest.TestCase):
             "proxy_pass http://127.0.0.1:8080;",
             "proxy_set_header Host $host;",
             "proxy_buffering off;",
-            "Strict-Transport-Security",
+            "Security headers are emitted by Dmail itself",
         ):
             self.assertIn(token, nginx)
 
@@ -197,13 +197,14 @@ class RepositoryTrustTests(unittest.TestCase):
             "max_size 32MB",
             "reverse_proxy 127.0.0.1:8080 {",
             "flush_interval -1",
-            "strict-origin-when-cross-origin",
-            "Strict-Transport-Security",
+            "-Server",
+            "Dmail emits its own security headers",
         ):
             self.assertIn(token, caddy)
 
         deploy_doc = (ROOT / "deploy/README.md").read_text()
         for token in (
+            "Dmail emits its global security headers",
             "config-v1.1.xml?emailaddress=",
             "/.well-known/autoconfig/mail/config-v1.1.xml",
             "/autodiscover/autodiscover.xml",

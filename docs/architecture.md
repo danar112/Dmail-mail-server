@@ -200,7 +200,8 @@ from `/theme.js`.
   is never printed or stored in Dmail's database or audit log.
 - `deploy/certbot-deploy-hook.sh`, `deploy/dmail-cert-deploy.service`, and
   `deploy/dmail-cert-deploy.timer` provide Certbot and timer/CloudPanel examples;
-  `--if-changed` stores only a certificate SHA-256 fingerprint.
+  `--if-changed` stores only a certificate SHA-256 fingerprint and verifies the
+  matching certificate is still deployed/default in Stalwart before skipping.
 
 ### Update flow
 

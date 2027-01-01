@@ -80,6 +80,25 @@ class U4ValidationHelperTests(unittest.TestCase):
 		self.assertEqual(directives["script-src"], ["'self'", "'sha256-x='"])
 		self.assertEqual(directives["img-src"], ["'self'", "data:"])
 
+	def test_reverse_proxy_examples_do_not_duplicate_security_headers(self) -> None:
+		root = pathlib.Path(__file__).resolve().parent.parent
+		disallowed = (
+			"Strict-Transport-Security",
+			"X-Content-Type-Options",
+			"Referrer-Policy",
+			"X-Frame-Options",
+			"Permissions-Policy",
+			"frame-ancestors",
+		)
+		for relative in (
+			"deploy/nginx/dmail.conf",
+			"deploy/Caddyfile",
+			"deploy/cloudpanel/nginx.conf",
+		):
+			content = (root / relative).read_text(encoding="utf-8")
+			for item in disallowed:
+				self.assertNotIn(item, content, f"{relative} duplicates Dmail header {item}")
+
 	def test_missing_env_file_exits_with_usage_error(self) -> None:
 		missing = pathlib.Path(tempfile.gettempdir()) / "dmail-u4-missing.env"
 		if missing.exists():

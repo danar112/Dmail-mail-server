@@ -18,6 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - `Dockerfile` accepts `CARGO_BUILD_JOBS` and `NODE_MAX_OLD_SPACE_MB` build args (Node heap defaults to 1024 MB, 512 MB on <2 GB RAM); Compose passes them through. `scripts/preflight.sh` reports CPU cores, memory recommendations, and the 1 GB trial path (prebuilt image + 2 GB swap + lightweight proxy, no CloudPanel).
   - Update `README.md`, `docs/INSTALL.md`, `docs/updates.md`, `docs/architecture.md`, `.env.example`, and manual update instructions for prebuilt-image installs/updates.
 
+## [0.4.0-alpha.36] - 2027-01-01
+
+### Added
+
+- Validate Dmail on a **fresh real Ubuntu 26.04 VPS** (AWS EC2, 2 vCPU, 3.9 GiB RAM, 48 GB disk; Docker 29.1.3, Compose 2.40.3, Nginx 1.28.3, Certbot 4.0.0, Let's Encrypt HTTPS, Cloudflare DNS-only test subdomain) with image `0.4.0-alpha.35`:
+  - **U2 26/26**, **U3 local-flow 16/16**, **U4 23/23**, **U5 20/20**, and a **5-minute U6 real-VPS soak 15/15** (3 pilot mailboxes, 4 webmail workers, 1,185 requests / 0 errors, 10/10 pilot mail probes, stable containers, 135.80 MiB mean / 146.00 MiB peak total memory within soft budgets, -11.39% growth, host disk free 92.71%).
+  - Record findings, metrics, and blockers in `docs/validation/u2-u6-vps.md` plus `docs/validation/u6-vps-soak.{md,json}`. Blockers documented: AWS Security Group only exposes 22/80/443 (mail ports closed), AWS outbound TCP 25 blocked, default AWS PTR/no public IPv6, and 24–72 hour soak/pilot/MX cutover pending.
+  - Add `deploy/README.md` guidance and a regression test in `scripts/u4_validation_test.py` and updated repository trust assertions (Python suite now 107 tests) ensuring reverse-proxy examples do not duplicate Dmail's security headers.
+
+### Fixed
+
+- Remove duplicate/conflicting security headers from `deploy/nginx/dmail.conf` and `deploy/Caddyfile` after U4 real-server testing found inherited proxy headers overriding Dmail's `Referrer-Policy: no-referrer` and duplicating HSTS/nosniff/frame-options. Dmail now remains the single source of its global headers.
+- Fix `deploy-stalwart-cert.sh --if-changed` after real-server reset testing found a matching local fingerprint could skip deployment when Stalwart's data store had been recreated without the certificate. The hook now verifies the matching certificate is still deployed (and default) in Stalwart before skipping, re-deploys automatically after a reset/restore, and keeps the same secret-free `0600` fingerprint state; added reset/regression tests.
+
+### Changed
+
+- Bump the workspace version to `0.4.0-alpha.36`.
+
 ## [0.4.0-alpha.35] - 2026-12-31
 
 ### Added

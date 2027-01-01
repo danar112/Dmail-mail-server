@@ -416,7 +416,7 @@ class DeployStalwartCertTests(unittest.TestCase):
         finally:
             fake.close()
 
-    def test_if_changed_writes_state_and_skips_without_network(self) -> None:
+    def test_if_changed_writes_state_and_skips_when_cert_remains_deployed(self) -> None:
         fake = FakeStalwart({"Bearer test-token"})
         state_file = self.workdir / "state" / "mail.sha256"
         try:
@@ -434,19 +434,35 @@ class DeployStalwartCertTests(unittest.TestCase):
             code, stdout, stderr = self.run_cli(args)
             self.assertEqual(code, 0, stderr)
             self.assertEqual(fake.reloads, 1)
+            certificate_id = fake.default_certificate_id
             fingerprint = state_file.read_text(encoding="utf-8").strip()
             self.assertEqual(len(fingerprint), 64)
             self.assertEqual(stat.S_IMODE(state_file.stat().st_mode), 0o600)
             before = fake.requests
-            args = [
-                "--cert",
-                str(self.cert),
-                "--key",
-                str(self.key),
-                "--env-file",
-                str(self.env_file),
-                "--stalwart-url",
-                "http://127.0.0.1:1",
+            code, stdout, stderr = self.run_cli(args)
+            self.assertEqual(code, 0, stderr)
+            self.assertGreater(fake.requests, before, "skip must verify Stalwart state")
+            self.assertEqual(fake.created, 1)
+            self.assertEqual(fake.updated, 0)
+            self.assertEqual(fake.reloads, 1)
+            result = json.loads(stdout)
+            self.assertTrue(result["unchanged"])
+            self.assertTrue(result["skipped"])
+            self.assertTrue(result["verified"])
+            self.assertEqual(result["certificate_id"], certificate_id)
+        finally:
+            fake.close()
+
+    def test_if_changed_redeploys_after_stalwart_certificate_reset(self) -> None:
+        fake = FakeStalwart({"Bearer test-token"})
+        state_file = self.workdir / "state" / "mail.sha256"
+        try:
+            write_env(
+                self.env_file,
+                DMAIL_MAIL_HOSTNAME="mail.example.test",
+                DMAIL_STALWART_TOKEN="test-token",
+            )
+            args = self.base_args(fake) + [
                 "--if-changed",
                 "--state-file",
                 str(state_file),
@@ -454,10 +470,20 @@ class DeployStalwartCertTests(unittest.TestCase):
             ]
             code, stdout, stderr = self.run_cli(args)
             self.assertEqual(code, 0, stderr)
-            self.assertEqual(fake.requests, before, "unchanged certificate should skip API")
+            self.assertEqual(fake.reloads, 1)
+            fake.certificates.clear()
+            fake.default_certificate_id = None
+            fake.created = 0
+            fake.reloads = 0
+            code, stdout, stderr = self.run_cli(args)
+            self.assertEqual(code, 0, stderr)
             result = json.loads(stdout)
-            self.assertTrue(result["unchanged"])
-            self.assertTrue(result["skipped"])
+            self.assertNotIn("skipped", result)
+            self.assertNotIn("unchanged", result)
+            self.assertEqual(result["action"], "created")
+            self.assertEqual(fake.created, 1)
+            self.assertEqual(fake.reloads, 1)
+            self.assertIsNotNone(fake.default_certificate_id)
         finally:
             fake.close()
 
