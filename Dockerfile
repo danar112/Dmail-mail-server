@@ -9,7 +9,7 @@ RUN npm ci --no-audit --no-fund
 COPY apps/web/ ./
 RUN npm run build
 
-FROM rust:1.100.1-bookworm AS server-builder
+FROM rust:1.101.0-bookworm AS server-builder
 ARG DMAIL_BUILD_COMMIT=dev
 ENV DMAIL_BUILD_COMMIT=${DMAIL_BUILD_COMMIT}
 ARG CARGO_BUILD_JOBS
